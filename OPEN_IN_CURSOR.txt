@@ -1,0 +1,9 @@
+Unzip this folder to:
+  /Users/sandeepsmac/Documents/agents/ops-agents
+
+Then:
+  cd /Users/sandeepsmac/Documents/agents/ops-agents
+  cp .env.example .env
+  docker compose up --build
+
+This is the backend. Leave it running on port 8847 before starting the UI.

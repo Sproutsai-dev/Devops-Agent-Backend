@@ -1,0 +1,233 @@
+# Service registry. Names come from Jenkins screenshots (section 17, table 33).
+# Rows with confirm: true are discovery gaps an admin must review (section 22).
+release_naming:
+  branch: "release/{major}.{minor}.{release}"
+  patch_tag: "{major}.{minor}.{release}.{patch:02d}"
+  release_tag: "release-{major}.{minor}.{release}"
+endpoints:
+  release_vm: sprouts-test-db
+  prometheus: https://prometheus.aiflow.net.in
+  grafana_metrics: https://grafana-metrics.aiflow.net.in
+  grafana_logs: http://98.70.43.175:3200
+services:
+  llm-gateway:
+    aliases: [llm gateway]
+    github_repo: sproutsai-engg/llm_gateway
+    acr_repo: llm-gateway
+    patch_build_job: "Patch Release/Patch Release-LLM-Gateway-Build"
+    prod_deploy_jobs: [NLP-prod/LLM-Gateway-Prod-Deploy]
+    full_release: true
+  resume_match:
+    aliases: [resume match, resumematch]
+    github_repo: sproutsai-engg/resume_match
+    acr_repo: resume_match
+    patch_build_job: "Patch Release/Patch Release-Resume-Match-Build"
+    prod_deploy_jobs:
+      - NLP-prod/ResumeMatch-Prod-Deploy
+      - NLP-prod/ResumeMatch-Prod-Deepseek-Deploy
+    full_release: true
+  agentic-analytics:
+    aliases: [agentic analytics]
+    acr_repo: agentic-analytics
+    patch_build_job: Patch Release/PatchRelease-Agentic-Analytics-Build
+    prod_deploy_jobs: [NLP-prod/AgenticAnalyticsNLP-Prod-Deploy]
+    full_release: true
+  ai-slackbot:
+    aliases: [ai slackbot]
+    acr_repo: ai-slackbot
+    patch_build_job: Patch Release/PatchRelease-ai-slackbot-Build
+    prod_deploy_jobs: []
+    confirm: true
+    full_release: true
+  answer-gen:
+    aliases: [answergen, answer gen]
+    acr_repo: answer-gen
+    patch_build_job: Patch Release/PatchRelease-AnswerGen-Build
+    prod_deploy_jobs: [production/QuesAnsGenQue-Prod-Deploy]
+    full_release: true
+  assessment-service:
+    aliases: [assessment, assessment service, assesment-service]
+    github_repo: sproutsai-engg/assessment-service
+    acr_repo: assesment-service
+    patch_build_job: Patch Release/PatchRelease-Assessment-Service-Build
+    prod_deploy_jobs: [NLP-prod/Assessment-Service-Prod-Deploy]
+    full_release: true
+    logs:
+      loki: {app: sprouts-prod, container: assessment}
+  autoscheduling:
+    aliases: [auto scheduling]
+    acr_repo: autoscheduling
+    patch_build_job: Patch Release/PatchRelease-AutoScheduling-Build
+    prod_deploy_jobs: [NLP-prod/Autoscheduling-Prod-Deploy]
+    full_release: true
+  autosourcing:
+    aliases: [auto sourcing]
+    acr_repo: autosourcing
+    patch_build_job: Patch Release/PatchRelease-Autosourcing-Build
+    prod_deploy_jobs:
+      - production/Autosourcing-Prod-GKE-Deploy
+      - NLP-prod/Autosourcing-Prod-API-Deploy
+    full_release: true
+  email:
+    aliases: [email service]
+    acr_repo: email
+    patch_build_job: Patch Release/PatchRelease-Email-Build
+    prod_deploy_jobs: [NLP-prod/Email-Prod-CloudRun-Deploy]
+    full_release: true
+  sprouts-enrichment:
+    aliases: [enrichment, enrichment service]
+    acr_repo: sprouts-enrichment
+    patch_build_job: Patch Release/PatchRelease-Enrichment-Service-Build
+    prod_deploy_jobs: [production/Enrichment-Prod-Deploy]
+    full_release: true
+  frauddetection-cv:
+    aliases: [frauddetection-cv, fraud detection cv, frauddetectioncv]
+    patch_build_job: Patch Release/PatchRelease-FraudDetectionCV-Build
+    staging_build_job: candidate-platform/FraudDetectionCV-CP-Staging-Build
+    staging_deploy_job: candidate-platform/FraudDetectionCV-CP-Staging-Deploy
+    confirm: true
+    full_release: true
+  frauddetection-voice-consumer:
+    aliases: [fraud detection voice consumer]
+    patch_build_job: Patch Release/PatchRelease-FraudDetectionVoice-Consumer-Build
+    confirm: true
+    full_release: true
+  frauddetection-voice-ml-consumer:
+    aliases: [fraud detection voice ml]
+    patch_build_job: Patch Release/PatchRelease-FraudDetectionVoice-ML-Consumer-Build
+    confirm: true
+    full_release: true
+  interviewagent:
+    aliases: [interview agent]
+    acr_repo: interviewagent
+    patch_build_job: Patch Release/PatchRelease-InterviewAgent-Build
+    prod_deploy_jobs: [NLP-prod/InterviewAgent-Prod-Deploy]
+    full_release: true
+  job-desc-gen:
+    aliases: [job desc gen]
+    acr_repo: job-desc-gen
+    patch_build_job: Patch Release/PatchRelease-JobDescGen-Build
+    prod_deploy_jobs: [NLP-prod/JobDescGen-Prod-deploy]
+    full_release: true
+  match-consumer:
+    aliases: [match consumer]
+    acr_repo: queue-manager-nlp-match
+    patch_build_job: Patch Release/PatchRelease-Match-Consumer-Build
+    prod_deploy_jobs:
+      - production/MatchConsumer-Prod-Deploy
+      - production/MatchConsumer-Prod-Deepseek-Deploy
+    full_release: true
+  mergeparser:
+    aliases: [merge parser]
+    acr_repo: mergeparser
+    patch_build_job: Patch Release/PatchRelease-MergeParser-Build
+    prod_deploy_jobs: [NLP-prod/MergeParser-Prod-CloudRun-Deploy]
+    full_release: true
+  metantz-consumer:
+    aliases: [metantz consumer]
+    patch_build_job: Patch Release/PatchRelease-MetantzConsumer-Build
+    confirm: true
+    full_release: true
+  metantz-nlp-backend:
+    aliases: [metantz nlp backend]
+    patch_build_job: Patch Release/PatchRelease-MetantzNlpBackend-Build
+    confirm: true
+    full_release: true
+  multisourcecandidateenrichment:
+    aliases: [multi source candidate enrichment]
+    acr_repo: multisourcecandidateenrichment
+    patch_build_job: Patch Release/PatchRelease-MultiSourceCandidateEnrichment-Build
+    prod_deploy_jobs: [NLP-prod/MultiSourceCandidateEnrichment-Prod-Deploy]
+    full_release: true
+  projectx:
+    aliases: [project x]
+    patch_build_job: Patch Release/PatchRelease-Projectx-Build
+    confirm: true
+    full_release: true
+  question-gen:
+    aliases: [questions gen]
+    acr_repo: question-gen
+    patch_build_job: Patch Release/PatchRelease-QuestionsGen-Build
+    prod_deploy_jobs: [production/QuesAnsGenQue-Prod-Deploy]
+    full_release: true
+  schedulerbackend:
+    aliases: [scheduler backend]
+    acr_repo: schedulerbackend
+    patch_build_job: Patch Release/PatchRelease-Scheduler-Backend-Build
+    prod_deploy_jobs: [production/SchedulerBackend-Prod-Deploy]
+    full_release: true
+  sptsbackend:
+    aliases: [sprouts backend, backend, sproutsbackend]
+    github_repo: Sproutsai-dev/sproutsai-backend
+    acr_repo: sptsbackend
+    patch_build_job: Patch Release/PatchRelease-SproutsBackend-Build
+    staging_build_job: software-stack-pipelines/SproutsBackend-Build
+    staging_deploy_job: software-stack-pipelines/SproutsBackend-Deploy
+    prod_deploy_jobs: [production/SproutsBackend-Prod-Deploy]
+    containers: [sproutsbackend, sproutsbackend-consumers]
+    logs:
+      loki: {app: sprouts-prod, container: sproutsbackend}
+    full_release: true
+  sprouts-frontend:
+    aliases: [sprouts frontend, frontend]
+    acr_repo: sprouts-frontend
+    patch_build_job: Patch Release/PatchRelease-SproutsFrontend-Build
+    prod_deploy_jobs: [production/SproutsFrontend-Prod-Deploy]
+    full_release: true
+  topicsimilarity:
+    aliases: [topic similarity, embeddings]
+    acr_repo: topicsimilarity
+    patch_build_job: Patch Release/PatchRelease-TopicSimilarity-Build
+    prod_deploy_jobs: [NLP-prod/Embeddings-NLP-Prod-Deploy]
+    confirm: true
+    full_release: true
+  linkedin-parser:
+    aliases: [linkedin parser]
+    github_repo: sproutsai-engg/Job_parser-Job_generation-Email_generation-Resume_Parser
+    prod_deploy_jobs: [production/Linkedin-Parser-Prod-Deploy]
+    patch_build_job: ""
+    full_release: true
+  parser-consumer:
+    aliases: [parser consumer]
+    prod_deploy_jobs: [production/ParserConsumer-Prod-GKE-Deploy]
+    patch_build_job: ""
+    full_release: true
+  sprouts-gtm-backend:
+    aliases: [gtm backend, prod gtm backend]
+    prod_deploy_jobs: [production/Sprouts-GTM-Backend-Prod-Deploy]
+    full_release: false
+  sprouts-gtm-frontend:
+    aliases: [gtm frontend, prod gtm frontend]
+    prod_deploy_jobs: [production/Sprouts-GTM-Frontend-Prod-Deploy]
+    full_release: false
+candidate_platform_pairs:
+  - {name: Fraud-CV-Worker, build: candidate-platform/Fraud-CV-Worker-Build, deploy: candidate-platform/Fraud-CV-Worker-Deploy}
+  - {name: Fraud-Stitch-Worker, build: candidate-platform/Fraud-Stitch-Worker-Build, deploy: candidate-platform/Fraud-Stitch-Worker-Deploy}
+  - {name: FraudDetectionCV-CP-Staging, build: candidate-platform/FraudDetectionCV-CP-Staging-Build, deploy: candidate-platform/FraudDetectionCV-CP-Staging-Deploy}
+  - {name: FraudDetectionVoice-Consumer-CP-Staging, build: candidate-platform/FraudDetectionVoice-Consumer-CP-Staging-Build, deploy: candidate-platform/FraudDetectionVoice-Consumer-CP-Staging-Deploy}
+  - {name: FraudDetectionVoice-ML-Consumer-CP-Staging, build: candidate-platform/FraudDetectionVoice-ML-Consumer-CP-Staging-Build, deploy: candidate-platform/FraudDetectionVoice-ML-Consumer-CP-Staging-Deploy}
+  - {name: InterviewScoring-Staging, build: candidate-platform/InterviewScoring-Staging-Build, deploy: candidate-platform/InterviewScoring-Staging-Deploy}
+  - {name: MetantzConsumer-CP-Staging, build: candidate-platform/MetantzConsumer-CP-Staging-Build, deploy: candidate-platform/MetantzConsumer-CP-Staging-Deploy}
+  - {name: MetantzNlpBackend-CP-Staging, build: candidate-platform/MetantzNlpBackend-CP-Staging-Build, deploy: candidate-platform/MetantzNlpBackend-CP-Staging-Deploy}
+  - {name: Projectx-CP-Staging, build: candidate-platform/Projectx-CP-Staging-Build, deploy: candidate-platform/Projectx-CP-Staging-Deploy}
+  - {name: ParseQueue-CP-Staging, build: "", deploy: candidate-platform/ParseQueue-CP-Staging-Deploy}
+never_touch:
+  - Patch Release Preprod
+  - nlp-preprod-pipelines
+  - software-preprod-pipelines
+  - Preprod-Deployments-Trigger
+  - demo-metantz
+  - metantz
+  - Metantz-GoldTag-UpdateReleaseNote
+  - GoldTag-UpdateReleaseNote
+  - Agentic Analytics
+  - DisasterRecovery
+  - MongoBackups
+  - NLP-DB-Migration
+  - Linkedin-Extraction
+  - gcp-secret-rotation
+  - automation-test
+  - CP-Deployments-Trigger
+  - Clean-Sprouts-Docker-Images
+  - VM-Docker-Prune-Daily
+  - Fetch-ProdJobs-Tags

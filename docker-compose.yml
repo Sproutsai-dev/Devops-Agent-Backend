@@ -1,0 +1,44 @@
+# Backend for the ops-agents repo: API + Mongo + Redis.
+# The UI repo points OPS_AGENT_API_URL at http://127.0.0.1:8847.
+services:
+  api:
+    build: .
+    environment:
+      AUTH_MODE: ${AUTH_MODE:-dev}
+      MOCK_CONNECTORS: ${MOCK_CONNECTORS:-false}
+      SHADOW_MODE: ${SHADOW_MODE:-false}
+      LLM_MODE: ${LLM_MODE:-hosted}
+      CONSOLE_URL: ${CONSOLE_URL:-http://127.0.0.1:3847}
+      MONGO_URI: mongodb://mongo:27017/?directConnection=true
+      REDIS_URL: redis://redis:6379/0
+      AZURE_KEY_VAULT_URL: ${AZURE_KEY_VAULT_URL:-https://nlp-cred.vault.azure.net/}
+      AZURE_CLIENT_ID: ${AZURE_CLIENT_ID:-}
+      AZURE_CLIENT_SECRET: ${AZURE_CLIENT_SECRET:-}
+      AZURE_TENANT_ID: ${AZURE_TENANT_ID:-}
+      AZURE_SUBSCRIPTION_ID: ${AZURE_SUBSCRIPTION_ID:-}
+      JENKINS_URL: ${JENKINS_URL:-https://jenkins.aiflow.net.in}
+      JENKINS_USER: ${JENKINS_USER:-admin}
+      JENKINS_ADMIN_TOKEN: ${JENKINS_ADMIN_TOKEN:-}
+      JENKINS_STAGING_TOKEN: ${JENKINS_STAGING_TOKEN:-}
+      GRAFANA_LOGS_URL: ${GRAFANA_LOGS_URL:-}
+      GRAFANA_METRICS_URL: ${GRAFANA_METRICS_URL:-}
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-}
+      LLM_HOSTED_BASE_URL: ${LLM_HOSTED_BASE_URL:-}
+      LLM_HOSTED_MODEL: ${LLM_HOSTED_MODEL:-}
+    ports:
+      - "8847:8847"
+    depends_on:
+      - redis
+      - mongo
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+  mongo:
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo:/data/db
+volumes:
+  mongo:
