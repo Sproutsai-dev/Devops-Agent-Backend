@@ -129,7 +129,7 @@ def call_tool(name: str, arguments: dict[str, Any] | None, world: Any, *, role: 
 
         if name == "logs.search":
             container = _clean(arguments.get("container"), "container")
-            command = f'loki query {{container="{container}"}} limit 50'
+            command = f'grafana logs query {{container matching {container}}}'
             try:
                 logs = world.obs.logs("sprouts", container, "30m")
             except Exception as exc:
@@ -138,7 +138,7 @@ def call_tool(name: str, arguments: dict[str, Any] | None, world: Any, *, role: 
             patterns = logs.get("patterns") or []
             return {
                 "ok": True,
-                "summary": f"Loki returned {len(samples)} lines and {len(patterns)} patterns for {container}.",
+                "summary": f"Grafana logs returned {len(samples)} lines for {container}.",
                 "command": command,
                 "connected": True,
                 "samples": samples[:5],
@@ -146,14 +146,14 @@ def call_tool(name: str, arguments: dict[str, Any] | None, world: Any, *, role: 
 
         if name == "prom.query":
             service = _clean(arguments.get("service"), "service")
-            command = f'prometheus query sum(rate(http_requests_total{{service="{service}"}}[5m]))'
+            command = f"prometheus query container cpu and memory for {service}"
             try:
                 reading = world.obs.query(service)
             except Exception as exc:
                 return _miss(command, f"Prometheus metrics are not connected ({exc}).")
             return {
                 "ok": True,
-                "summary": f"Prometheus reading for {service}: request series {reading.get('error_rate')}.",
+                "summary": f"Prometheus reading for {service}: CPU {reading.get('cpu')}, memory {reading.get('memory')}.",
                 "command": command,
                 "connected": True,
             }
@@ -169,7 +169,7 @@ def call_tool(name: str, arguments: dict[str, Any] | None, world: Any, *, role: 
         if name == "vm.status":
             unit = _clean(arguments.get("unit"), "unit")
             try:
-                status = world.vm.status(unit)
+                status = world.vm.status(unit, str(arguments.get("machine") or ""))
             except Exception as exc:
                 command = f"ssh status {unit}"
                 return _miss(command, f"VM is not connected ({exc}).")

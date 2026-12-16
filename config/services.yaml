@@ -75,9 +75,10 @@ services:
     prod_deploy_jobs: [NLP-prod/Email-Prod-CloudRun-Deploy]
     full_release: true
   sprouts-enrichment:
-    aliases: [enrichment, enrichment service]
+    aliases: [enrichment, enrichment service, enrichment-service]
     acr_repo: sprouts-enrichment
     patch_build_job: Patch Release/PatchRelease-Enrichment-Service-Build
+    staging_deploy_job: software-stack-pipelines/Enrichment-Dev-Deploy
     prod_deploy_jobs: [production/Enrichment-Prod-Deploy]
     full_release: true
   frauddetection-cv:
@@ -161,8 +162,7 @@ services:
     github_repo: Sproutsai-dev/sproutsai-backend
     acr_repo: sptsbackend
     patch_build_job: Patch Release/PatchRelease-SproutsBackend-Build
-    staging_build_job: software-stack-pipelines/SproutsBackend-Build
-    staging_deploy_job: software-stack-pipelines/SproutsBackend-Deploy
+    staging_deploy_job: software-stack-pipelines/SproutsBackend-Dev-Deploy
     prod_deploy_jobs: [production/SproutsBackend-Prod-Deploy]
     containers: [sproutsbackend, sproutsbackend-consumers]
     logs:

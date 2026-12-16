@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from app.policy.allowlist import FULL_RELEASE_TRIGGER, GTM_JOBS
+from app.policy.allowlist import FULL_RELEASE_TRIGGER, GTM_JOBS, job_is_protected_release
 from app.registry.discover import next_patch_tag
 from app.store.masking import mask_text
 
@@ -35,21 +35,106 @@ def _step(id: int, tool: str, **kwargs) -> dict[str, Any]:
     return kwargs
 
 
-def _staging(prompt, service, world, registry) -> dict[str, Any]:
-    svc = service or registry.resolve("sptsbackend")
-    build = svc.staging_build_job or "software-stack-pipelines/SproutsBackend-Build"
-    deploy = svc.staging_deploy_job or "software-stack-pipelines/SproutsBackend-Deploy"
+_GENERIC_TOKENS = {"service", "services", "sprouts", "backend", "frontend", "app"}
+
+
+def _service_tokens(svc) -> list[str]:
+    labels = [svc.name, *svc.aliases, svc.acr_repo]
+    tokens: list[str] = []
+    for label in labels:
+        whole = re.sub(r"[^a-z0-9]", "", (label or "").lower())
+        if len(whole) >= 6 and whole not in _GENERIC_TOKENS:
+            tokens.append(whole)
+        for part in re.split(r"[^a-z0-9]+", (label or "").lower()):
+            if len(part) >= 6 and part not in _GENERIC_TOKENS and part not in tokens:
+                tokens.append(part)
+    return tokens
+
+
+def _jenkins_staging_pair(world, svc) -> tuple[str, str]:
+    """A build and deploy job whose names contain this service, never a prod or patch job."""
+    names = list(getattr(world.jenkins, "jobs", {}) or {})
+    tokens = _service_tokens(svc)
+    matches = [
+        name
+        for name in names
+        if not job_is_protected_release(name) and any(token in name.lower() for token in tokens)
+    ]
+    build = next((name for name in matches if "build" in name.split("/")[-1].lower()), "")
+    deploy = next((name for name in matches if "deploy" in name.split("/")[-1].lower() and name != build), "")
+    if build and deploy:
+        return build, deploy
+    return "", ""
+
+
+def _hold(service: str, message: str) -> dict[str, Any]:
     return {
         "workflow": "staging",
         "agent": "release",
-        "view": build.split("/")[0],
-        "job": build,
+        "service": service,
+        "steps": [_step(1, "plan.hold", system="jenkins", argv=["hold"], args={"message": message, "service": service})],
+    }
+
+
+# Leaf names from the software-stack-pipelines view. Staging jobs end in Dev-Deploy.
+_STAGING_PIPELINES = (
+    "software-stack-pipelines/Enrichment-Dev-Deploy",
+    "software-stack-pipelines/Enrichment-New-Dev-Deploy",
+    "software-stack-pipelines/SproutsBackend-Dev-Deploy",
+    "software-stack-pipelines/SproutsFrontend-Dev-Deploy",
+    "software-stack-pipelines/SchedulerBackend-Dev-Deploy",
+    "software-stack-pipelines/Email-bounce-Dev-Deploy",
+    "software-stack-pipelines/Waterfall-Dev-Deploy",
+    "software-stack-pipelines/Temporal-Dev-Deploy",
+)
+
+
+def _pick_dev_deploy(prompt: str, svc, world) -> str:
+    """Match Enrichment to Enrichment-Dev-Deploy. A 'new' pipeline is used only when the question says new."""
+    registered = svc.staging_deploy_job or ""
+    if registered and not job_is_protected_release(registered) and ("dev-deploy" in registered.lower() or "staging-deploy" in registered.lower()):
+        return registered
+    tokens = _service_tokens(svc)
+    wants_new = " new " in f" {prompt.lower()} "
+    names = list(getattr(world.jenkins, "jobs", {}) or {}) + list(_STAGING_PIPELINES)
+    best = ""
+    best_score = 0
+    seen: set[str] = set()
+    for job in names:
+        if not job or job in seen or job_is_protected_release(job):
+            continue
+        seen.add(job)
+        leaf = job.split("/")[-1].lower()
+        if not (leaf.endswith("dev-deploy") or leaf.endswith("staging-deploy")):
+            continue
+        compact = re.sub(r"[^a-z0-9]", "", leaf)
+        if not any(token in leaf or token in compact for token in tokens):
+            continue
+        score = 1 + (5 if any(leaf.startswith(token) for token in tokens) else 0)
+        if "new" in leaf and not wants_new:
+            score -= 8
+        if score > best_score:
+            best = job
+            best_score = score
+    return best
+
+
+def _staging(prompt, service, world, registry) -> dict[str, Any]:
+    svc = service
+    if svc is None:
+        return _hold("", "No service in that question matched the registry, so nothing was deployed.")
+    deploy = _pick_dev_deploy(prompt, svc, world)
+    if not deploy:
+        return _hold(svc.name, f"We cannot deploy {svc.name}. The staging view has no pipeline whose name matches it, so nothing was queued.")
+    return {
+        "workflow": "staging",
+        "agent": "release",
+        "view": deploy.split("/")[0],
+        "job": deploy,
         "service": svc.name,
         "steps": [
-            _step(1, "jenkins.get_config", job=build, system="jenkins", argv=["get_config", build], preview=True),
-            _step(2, "jenkins.build", job=build, system="jenkins", argv=["build", build], args={"job": build}),
-            _step(3, "jenkins.build", job=deploy, system="jenkins", argv=["build", deploy], args={"job": deploy}),
-            _step(4, "obs.verify_release", system="obs", argv=["query"], args={"service": svc.name}),
+            _step(1, "jenkins.build", job=deploy, system="jenkins", argv=["build", deploy], args={"job": deploy}),
+            _step(2, "obs.verify_release", system="obs", argv=["query"], args={"service": svc.name}),
         ],
     }
 
@@ -366,6 +451,8 @@ def execute_step(step: dict[str, Any], world, store, run_id: str, plan: dict[str
         health = world.obs.query(args.get("service") or "unknown")
         store.insert("health_checks", {"run_id": run_id, **health, "status": "healthy"})
         return {"ok": True, "summary": "health passed", "health": health}
+    if tool == "plan.hold":
+        return {"ok": False, "error": args.get("message") or "No staging Jenkins job for this service."}
     if tool == "ask_user":
         return {"ok": True, "question": {"type": "text", "text": args.get("message") or "Need input", "roles": ["admin"]}}
     return {"ok": False, "error": f"unknown tool {tool}"}

@@ -10,6 +10,7 @@ from app.policy.allowlist import (
     MEMBER_DEPLOY_VIEWS,
     NEVER_TOUCH,
     job_is_forbidden,
+    job_is_protected_release,
     view_is_allowed,
 )
 from app.policy.classifier import Classification, RiskTier
@@ -94,6 +95,12 @@ class PolicyEngine:
                 return PolicyDecision(False, "member cannot write outside staging/CP", False, False, False)
             if zone in {"azure", "vm", "cost", "github_write"}:
                 return PolicyDecision(False, "Azure, VM and cost data are admin-only", False, False, False)
+
+        # Staging deploys run now. Patch, production, VM, and Azure writes still wait.
+        if mode in {"staging", "candidate_platform"} and tier in {RiskTier.T0, RiskTier.T1}:
+            if job and job_is_protected_release(job):
+                return PolicyDecision(False, "staging cannot run a production, patch, or gold job", False, False, False)
+            return PolicyDecision(True, "staging deploy runs without admin approval", False, False, False)
 
         # A read on any source runs now. A create, update, or insert waits for an admin.
         if tier == RiskTier.T0:

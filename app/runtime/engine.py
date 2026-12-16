@@ -23,7 +23,7 @@ from app.store.masking import mask_obj, mask_text
 from app.store.memory import MemoryStore
 from app.agents.release.graphs import build_release_plan, execute_step
 from app.agents.operations.graphs import build_operations_plan, execute_ops_step
-from app.mcp.pipeline import replay_block_reason
+from app.mcp.pipeline import is_consumer_start, replay_block_reason
 from app.reports.generator import build_run_report, render_cost_report
 
 
@@ -193,9 +193,15 @@ class Runtime:
         t0_steps = [s for s in plan["steps"] if s["tier"] == "T0" and s.get("preview")]
         self._run_steps_parallel(run_id, principal, plan, t0_steps)
 
-        # A consumer plan copies the commands Jenkins just returned onto the VM steps.
-        if plan.get("workflow") == "consumer_create":
+        # A consumer plan uses Jenkins run commands when the job has them.
+        # The running container is read only when those commands are missing.
+        if plan.get("workflow") == "consumer_create" and not any(step.get("tool") == "plan.hold" for step in plan["steps"]):
             added = self._append_pipeline_replays(plan)
+            source_name = "jenkins" if added else ""
+            if not added:
+                self._ensure_container_inspect(run_id, principal, plan)
+                added = self._append_container_clone(plan)
+                source_name = "container" if added else ""
             if added:
                 for step in plan["steps"]:
                     if step.get("classification"):
@@ -218,15 +224,25 @@ class Runtime:
                     zone="vm",
                 )
                 self.store.update("runs", run_id, {"plan": plan})
-                self.emit(run_id, "plan.proposed", {"plan": plan, "source": "jenkins"})
+                self.emit(run_id, "plan.proposed", {"plan": plan, "source": source_name})
                 if not decision.allowed:
                     self.store.update("runs", run_id, {"state": "failed", "error": decision.reason})
                     self.emit(run_id, "run.finished", {"state": "failed", "reason": decision.reason})
                     return self.get_run(run_id)
 
-        # Any create, update, or insert, on every source, waits for an admin. Reads already ran.
+        # Staging deploys and the test app VM run now. The other four VMs still wait.
         writes_waiting = any(step.get("tier") not in {None, "T0"} for step in plan["steps"])
-        if writes_waiting or decision.needs_admin_approval or decision.needs_requester_confirm:
+        test_app = plan.get("machine") == "sprouts-test-app"
+        staging_now = workflow in {"staging", "candidate_platform"} or test_app
+        # A failed read means the write is not offered for approval.
+        failed_reads = [step for step in plan["steps"] if step.get("tier") == "T0" and step.get("status") == "failed"]
+        if failed_reads and not staging_now:
+            result = failed_reads[0].get("result") or {}
+            reason = result.get("summary") or result.get("error") or "A check failed, so the change was not sent for approval."
+            self.store.update("runs", run_id, {"state": "failed", "error": reason, "plan": plan})
+            self.emit(run_id, "run.finished", {"state": "failed", "reason": reason})
+            return self.get_run(run_id)
+        if not staging_now and (writes_waiting or decision.needs_admin_approval or decision.needs_requester_confirm):
             gate = "admin" if writes_waiting or decision.needs_admin_approval else "requester"
             self.store.update("runs", run_id, {"state": "awaiting_approval", "gate": gate})
             approval_id = self.store.next_approval_id()
@@ -374,7 +390,12 @@ class Runtime:
             for command in (step.get("result") or {}).get("commands") or []:
                 if command not in observed:
                     observed.append(command)
-        allowed = [command for command in observed if replay_block_reason(command, observed) is None]
+        # A build or echo in the job is not a consumer start. Those plans use the running container.
+        allowed = [
+            command
+            for command in observed
+            if is_consumer_start(command) and replay_block_reason(command, observed) is None
+        ]
         if not allowed:
             return 0
         next_id = max(step["id"] for step in plan["steps"]) + 1
@@ -385,12 +406,57 @@ class Runtime:
                     "tool": "vm.replay",
                     "system": "vm",
                     "argv": ["replay", "jenkins"],
-                    "args": {"command": command, "observed": list(allowed)},
+                    "args": {"command": command, "observed": list(allowed), "machine": plan.get("machine") or ""},
+                    "connector": plan.get("machine") or "",
                     "preview": False,
                 }
             )
             next_id += 1
         return len(allowed)
+
+    def _ensure_container_inspect(self, run_id: str, principal: Principal, plan: dict[str, Any]) -> None:
+        """Read the live container only after Jenkins had no run command."""
+        if any(step.get("tool") == "vm.inspect" for step in plan["steps"]):
+            return
+        next_id = max(step["id"] for step in plan["steps"]) + 1
+        machine = plan.get("machine") or ""
+        step = {
+            "id": next_id,
+            "tool": "vm.inspect",
+            "system": "vm",
+            "argv": ["docker", "inspect"],
+            "args": {"machine": machine, "hints": [plan.get("service") or ""]},
+            "connector": machine,
+            "preview": True,
+            "tier": "T0",
+        }
+        step["classification"] = classify(step["argv"], system="vm").__dict__
+        step["tier"] = step["classification"]["tier"]
+        plan["steps"].append(step)
+        self._run_step(run_id, principal, plan, step)
+
+    def _append_container_clone(self, plan: dict[str, Any]) -> int:
+        """One docker run, named by the inspect step. Nothing is added when no container matched."""
+        inspect = next((step for step in plan["steps"] if step.get("tool") == "vm.inspect"), None)
+        result = (inspect or {}).get("result") or {}
+        source = result.get("source") or ""
+        dest = result.get("dest") or ""
+        machine = result.get("machine") or plan.get("machine") or ""
+        if not source or not dest or not machine:
+            return 0
+        next_id = max(step["id"] for step in plan["steps"]) + 1
+        plan["steps"].append(
+            {
+                "id": next_id,
+                "tool": "vm.clone",
+                "system": "vm",
+                "argv": ["docker", "run", "--name", dest],
+                "args": {"source": source, "dest": dest, "machine": machine, "image": result.get("image") or ""},
+                "connector": machine,
+                "preview": False,
+            }
+        )
+        return 1
 
     def _run_step(self, run_id: str, principal: Principal, plan: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
         self.emit(run_id, "step.started", {"id": step["id"], "tool": step["tool"], "tier": step["tier"]})
@@ -438,12 +504,16 @@ class Runtime:
         return {"run": run, "events": events, "approvals": approvals, "questions": questions}
 
     def _resolve_service(self, prompt: str):
+        # The longest alias wins so "enrichment service" is not replaced by a shorter name.
         p = prompt.lower()
         best = None
+        best_len = 0
         for svc in self.registry.services.values():
             for alias in [svc.name, *svc.aliases, svc.acr_repo]:
-                if alias and alias.lower() in p:
+                needle = (alias or "").lower()
+                if needle and needle in p and len(needle) > best_len:
                     best = svc
+                    best_len = len(needle)
         return best
 
     def _zone_for(self, workflow: str) -> str:

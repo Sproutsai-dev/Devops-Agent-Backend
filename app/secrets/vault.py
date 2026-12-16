@@ -70,12 +70,12 @@ class SecretVault:
         if name in self._memory:
             return self._memory[name]
 
-        # 2. Azure Key Vault (gpt-gateway pattern). Skip IMDS when no service principal is configured.
+        # 2. Azure Key Vault. Try the exact name, then the staging/prod aliases. Never log the value.
+        found, _secret_name = self.read_vault(name)
+        if found:
+            return found
         if os.environ.get("AZURE_CLIENT_ID") or os.environ.get("AZURE_TENANT_ID"):
-            try:
-                return get_cred_from_voult(name)
-            except Exception:
-                logger.info("key_vault_read_fallback ref=%s", name)
+            logger.info("key_vault_read_fallback ref=%s", name)
 
         # 3. Environment variable (section 6.8). Value is never logged.
         env_name = env_fallback or name
@@ -84,8 +84,134 @@ class SecretVault:
     def delete(self, name: str) -> None:
         self._memory.pop(name, None)
 
+    def read_vault(self, logical_name: str) -> tuple[Optional[str], Optional[str]]:
+        """Return (value, vault secret name) from Key Vault only. Environment is not consulted."""
+        if not (os.environ.get("AZURE_CLIENT_ID") or os.environ.get("AZURE_TENANT_ID")):
+            return None, None
+        # Alias order matches the console: the first name that exists is the one we keep.
+        for candidate in _candidate_names(logical_name):
+            try:
+                value = get_cred_from_voult(candidate)
+            except Exception:
+                continue
+            if value:
+                return value, candidate
+        return None, None
+
     def has(self, name: str) -> bool:
         return bool(self.get(name))
 
 
 vault = SecretVault()
+
+# Names this process expects. The log compares these to Key Vault; values are never included.
+EXPECTED_SECRETS = (
+    "MONGODB",
+    "GITHUB_TOKEN",
+    "JENKINS_URL",
+    "JENKINS_USER",
+    "JENKINS_ADMIN_TOKEN",
+    "PROMETHEUS_URL",
+    "GRAFANA_METRICS_URL",
+    "GRAFANA_METRICS_USER",
+    "GRAFANA_METRICS_PASSWORD",
+    "GRAFANA_LOGS_URL",
+    "GRAFANA_LOGS_USER",
+    "GRAFANA_LOGS_PASSWORD",
+    "AZURE_SUBSCRIPTION_ID",
+    "AZURE_ACR_NAME",
+    "AZURE_ACR_RESOURCE_GROUP",
+    "VM_TEST_HOST",
+    "VM_TEST_USER",
+    "LLM_HOSTED_BASE_URL",
+    "LLM_HOSTED_MODEL",
+)
+
+
+def _candidate_names(logical_name: str) -> list[str]:
+    """Vault name variants for one logical key. Staging and prod use different prefixes."""
+    hyphen = logical_name.replace("_", "-")
+    env = (os.environ.get("OPS_ENV") or "staging").lower()
+    aliases = {
+        "MONGODB": ["nlp-prod-SW-MONGODB", "nlp-prod-MONGODB"] if env.startswith("prod") else ["sw-staging-MONGODB", "nlp-staging-SW-MONGODB", "nlp-staging-MONGODB"],
+        "GITHUB_TOKEN": ["nlp-GITHUB-TOKEN"],
+    }
+    prefixed = (
+        [f"nlp-prod-{hyphen}", f"nlp-prod-SW-{hyphen}", f"sw-prod-{hyphen}"]
+        if env.startswith("prod")
+        else [f"sw-staging-{hyphen}", f"nlp-staging-{hyphen}", f"sw-{hyphen}"]
+    )
+    # Order matches the console: known aliases, then env prefix, then the plain name.
+    seen: list[str] = []
+    for name in [*aliases.get(logical_name, []), *prefixed, hyphen, logical_name]:
+        if name not in seen:
+            seen.append(name)
+    return seen
+
+
+def _match_loaded(logical_name: str, present: dict[str, str]) -> Optional[str]:
+    """Return the vault secret name that satisfies this logical key, if one is enabled.
+
+    Candidates are checked in alias order, so the name logged is the one the console would read first.
+    """
+    by_lower = {lowered: stored for stored, lowered in present.items()}
+    for candidate in _candidate_names(logical_name):
+        hit = by_lower.get(candidate.lower())
+        if hit:
+            return hit
+    return None
+
+
+def log_keyvault_inventory() -> None:
+    """Log which Key Vault secret names are present and which expected names are missing.
+
+    Secret values are never written. A name that exists only in the environment is
+    reported as missing from Key Vault, with a note that an env fallback is set.
+    """
+    settings = get_settings()
+    vault_url = os.environ.get("AZURE_KEY_VAULT_URL") or settings.azure_key_vault_url or DEFAULT_VAULT_URL
+    # No service principal means the vault cannot be listed. Say so and stop.
+    if not (os.environ.get("AZURE_CLIENT_ID") and os.environ.get("AZURE_TENANT_ID") and os.environ.get("AZURE_CLIENT_SECRET")):
+        logger.info("keyvault unavailable url=%s reason=azure credentials are not in the environment", vault_url)
+        return
+
+    try:
+        from azure.identity import DefaultAzureCredential
+        from azure.keyvault.secrets import SecretClient
+
+        client = SecretClient(vault_url=vault_url, credential=DefaultAzureCredential())
+        # list_properties_of_secrets returns names and metadata, never the secret value.
+        present: dict[str, str] = {}
+        disabled: list[str] = []
+        for item in client.list_properties_of_secrets():
+            if not item.name:
+                continue
+            if item.enabled is False:
+                disabled.append(item.name)
+                continue
+            present[item.name] = item.name.lower()
+    except Exception as exc:
+        logger.info("keyvault list failed url=%s error=%s", vault_url, type(exc).__name__)
+        return
+
+    # Count only. The vault holds unrelated product secrets, so their names are not printed.
+    logger.info("keyvault url=%s secrets_in_vault=%s disabled=%s", vault_url, len(present), len(disabled))
+
+    loaded: list[str] = []
+    missing: list[str] = []
+    for logical in EXPECTED_SECRETS:
+        # Match the logical key against aliases and prefixed vault names.
+        hit = _match_loaded(logical, present)
+        if hit:
+            loaded.append(logical)
+            logger.info("keyvault key loaded name=%s vault_secret=%s", logical, hit)
+            continue
+        missing.append(logical)
+        # An environment fallback is not a Key Vault hit. Record that it exists, not its value.
+        env_set = bool((os.environ.get(logical) or "").strip())
+        logger.info(
+            "keyvault key missing name=%s env_fallback=%s",
+            logical,
+            "set" if env_set else "absent",
+        )
+    logger.info("keyvault summary loaded=%s missing=%s", len(loaded), len(missing))

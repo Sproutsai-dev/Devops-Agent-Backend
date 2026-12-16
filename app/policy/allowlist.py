@@ -75,6 +75,12 @@ FORBIDDEN_PATH_GLOBS: tuple[str, ...] = (
 )
 
 
+def job_is_protected_release(job: str) -> bool:
+    """Production, patch, and gold jobs stay behind admin approval."""
+    low = (job or "").lower()
+    return any(part in low for part in ("prod", "patch", "gold", "preprod"))
+
+
 def job_is_forbidden(job: str) -> bool:
     """True if the job or its view is on the never-touch list."""
     name = job.split("/")[-1]

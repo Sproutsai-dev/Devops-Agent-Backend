@@ -105,6 +105,15 @@ class LLMGateway:
         return {"content": route_prompt(text), "usage": {"prompt_tokens": 0, "completion_tokens": 0}, "mocked": True}
 
 
+def _wants_another_consumer(prompt: str) -> bool:
+    """A second container, not a patch release that happens to mention a consumer."""
+    if "consumer" not in prompt and "container" not in prompt:
+        return False
+    return any(word in prompt for word in ("another", "second", "spin", "clone")) or any(
+        phrase in prompt for phrase in ("new consumer", "create consumer", "create container", "add a consumer")
+    )
+
+
 def route_prompt(prompt: str) -> dict[str, Any]:
     """Small-model stand-in: typed intent from rules plus keywords (section 8.1)."""
     p = prompt.lower()
@@ -116,7 +125,7 @@ def route_prompt(prompt: str) -> dict[str, Any]:
 
     if "cost" in p or "pdf" in p and "november" in p:
         mode, agent, workflow = "report", "operations", "cost_report"
-    elif any(phrase in p for phrase in ("second consumer", "new consumer", "create consumer", "create container", "another consumer", "add a consumer")):
+    elif _wants_another_consumer(p):
         mode, agent, workflow = "operation", "operations", "consumer_create"
     elif "why" in p or "slow" in p or "investigate" in p or "root cause" in p or "errors for" in p:
         mode, agent, workflow = "investigation", "operations", "investigate"

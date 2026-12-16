@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
+from app.fleet.machines import choose_job, select_machine
 from app.mcp.pipeline import extract_shell_commands, replay_block_reason
 from app.mcp.server import call_tool, investigation_steps
 from app.reports.generator import render_cost_report
+
+
+def _job_mentions(job: str, service) -> bool:
+    """True when the Jenkins job name contains this service. The word consumer alone is too broad."""
+    labels = [service.name, *(getattr(service, "aliases", None) or [])]
+    compact = re.sub(r"[^a-z0-9]", "", job.lower())
+    for label in labels:
+        whole = re.sub(r"[^a-z0-9]", "", (label or "").lower())
+        if len(whole) >= 4 and whole in compact:
+            return True
+    return False
 
 
 def _step(id: int, tool: str, **kwargs) -> dict[str, Any]:
@@ -48,33 +61,58 @@ def build_operations_plan(workflow: str, prompt: str, service, world, registry, 
             ],
         }
     if workflow == "consumer_create":
-        # Reads run together. The VM steps are added after Jenkins has been read.
-        svc = service.name if service else "sptsbackend"
-        logs = (service.logs.container if service else svc) or svc
-        job = ""
-        if service and service.prod_deploy_jobs:
-            job = service.prod_deploy_jobs[0]
-        elif service and service.patch_build_job:
-            job = service.patch_build_job
-        steps = investigation_steps(prompt, svc, logs, principal.role)
-        steps.append(
-            _step(
-                len(steps) + 1,
-                "jenkins.pipeline",
-                system="jenkins",
-                argv=["get_config"],
-                preview=True,
-                args={"job": job, "service": svc},
-            )
-        )
+        # Jenkins run commands start the consumer. The running container is used only when the job has none.
+        machine = select_machine(prompt)
+        svc = service.name if service else ""
+        names = list(getattr(world.jenkins, "jobs", {}) or {})
+        matches = [job for job in names if service and _job_mentions(job, service)]
+        job = choose_job(matches, prompt) if matches else ""
+        if not svc:
+            message = "We couldn't find any service with the name in Jenkins. Please provide the correct service name."
+            return {
+                "workflow": "consumer_create",
+                "agent": "operations",
+                "service": svc,
+                "job": "",
+                "machine": machine["id"],
+                "machine_pem": machine.get("pem"),
+                "machine_tags": machine.get("tags") or [],
+                "machine_reason": machine.get("reason"),
+                "requester_role": principal.role,
+                "steps": [_step(1, "plan.hold", system="jenkins", argv=["get"], preview=True, args={"message": message, "service": svc, "machine": machine["id"]})],
+            }
+        # No matching job: do not ask again. The container already running on this VM is the source.
+        if not job:
+            hints = [svc, *(service.aliases or [])]
+            if service.acr_repo:
+                hints.append(service.acr_repo)
+            return {
+                "workflow": "consumer_create",
+                "agent": "operations",
+                "service": svc,
+                "job": "",
+                "machine": machine["id"],
+                "machine_pem": machine.get("pem"),
+                "machine_tags": machine.get("tags") or [],
+                "machine_reason": machine.get("reason"),
+                "requester_role": principal.role,
+                "steps": [
+                    _step(1, "vm.inspect", system="vm", argv=["docker", "inspect"], preview=True, connector=machine["id"], args={"machine": machine["id"], "hints": hints}),
+                ],
+            }
         return {
             "workflow": "consumer_create",
             "agent": "operations",
             "service": svc,
             "job": job,
+            "machine": machine["id"],
+            "machine_pem": machine.get("pem"),
+            "machine_tags": machine.get("tags") or [],
+            "machine_reason": machine.get("reason"),
             "requester_role": principal.role,
-            "parallel": True,
-            "steps": steps,
+            "steps": [
+                _step(1, "jenkins.pipeline", system="jenkins", argv=["get_config"], preview=True, args={"job": job, "service": svc}),
+            ],
         }
     if workflow == "vm_change":
         return {
@@ -90,7 +128,9 @@ def build_operations_plan(workflow: str, prompt: str, service, world, registry, 
     # The MCP catalogue picks the reads. Members do not receive Azure or VM tools.
     svc = service.name if service else "sptsbackend"
     logs = (service.logs.container if service else "sproutsbackend") or "sproutsbackend"
+    machine = select_machine(prompt)
     steps = investigation_steps(prompt, svc, logs, principal.role)
+    _stamp_machine(steps, machine)
     # An admin investigation also reads the pipeline so the report can quote its command.
     job = ""
     if service and principal.role == "admin":
@@ -104,10 +144,48 @@ def build_operations_plan(workflow: str, prompt: str, service, world, registry, 
         "agent": "operations",
         "service": svc,
         "job": job,
+        "machine": machine["id"],
+        "machine_pem": machine.get("pem"),
+        "machine_reason": machine.get("reason"),
         "requester_role": principal.role,
         "parallel": True,
         "steps": steps,
     }
+
+
+def _stamp_machine(steps: list[dict[str, Any]], machine: dict[str, Any]) -> None:
+    """VM reads in this plan SSH to the tagged machine, not the single default host."""
+    for step in steps:
+        if step.get("tool") != "vm.status":
+            continue
+        step.setdefault("args", {})["machine"] = machine["id"]
+        step["connector"] = machine["id"]
+        step["argv"] = ["docker", "ps"]
+
+
+def _jenkins_script(world, job: str, service: str) -> tuple[str, list[str], bool]:
+    """The registered job first. A job whose name contains the service is the fallback."""
+    names: list[str] = []
+    if job:
+        names.append(job)
+    token = (service or "").lower().replace("-", "").replace("_", "")
+    try:
+        known = list(world.jenkins.jobs)
+    except Exception:
+        known = []
+    for name in known:
+        compact = name.lower().replace("-", "").replace("_", "")
+        if token and len(token) >= 3 and token in compact and name not in names:
+            names.append(name)
+    for name in names:
+        try:
+            config = world.jenkins.get_config(name)
+        except Exception:
+            continue
+        commands = extract_shell_commands(config)
+        if commands:
+            return name, commands, True
+    return job, [], False
 
 
 def execute_ops_step(step: dict[str, Any], world, store, run_id: str, plan: dict[str, Any]) -> dict[str, Any]:
@@ -139,21 +217,59 @@ def execute_ops_step(step: dict[str, Any], world, store, run_id: str, plan: dict
         return {"ok": True, "summary": f"VM check: {host}. {info.get('uptime') or ''}".strip(), **info}
     if tool == "jenkins.pipeline":
         job = args.get("job") or ""
-        if not job:
+        service_name = args.get("service") or ""
+        found, commands, connected = _jenkins_script(world, job, service_name)
+        if not found and not job:
             return {"ok": True, "summary": "No Jenkins job is registered for this service.", "commands": [], "connected": False}
-        try:
-            config = world.jenkins.get_config(job)
-        except Exception as exc:
-            return {"ok": True, "summary": f"Jenkins is not connected ({exc}).", "commands": [], "command": f"jenkins get_config {job}", "connected": False}
-        commands = extract_shell_commands(config)
+        if not commands:
+            return {
+                "ok": True,
+                "summary": f"Jenkins has no shell command for {job or service_name}. The running container will be used.",
+                "commands": [],
+                "command": f"jenkins get_config {job}",
+                "connected": connected,
+            }
         preview = "\n".join(f"{index}. {command[:240]}" for index, command in enumerate(commands, start=1))
-        summary = preview or "The Jenkins job has no shell command."
         return {
             "ok": True,
-            "summary": f"Jenkins job {job} commands:\n{summary}",
-            "command": f"jenkins get_config {job}",
+            "summary": f"Jenkins job {found} commands:\n{preview}",
+            "command": f"jenkins get_config {found}",
             "commands": commands,
+            "job": found,
             "connected": True,
+        }
+    if tool == "vm.inspect":
+        machine_id = args.get("machine") or plan.get("machine") or ""
+        hints = [str(item) for item in (args.get("hints") or []) if item]
+        try:
+            found = world.vm.inspect_service(machine_id, hints)
+        except Exception as exc:
+            return {"ok": True, "summary": f"VM inspect did not run ({exc}).", "source": "", "dest": "", "connected": False}
+        found.setdefault("machine", machine_id)
+        return found
+    if tool == "vm.clone":
+        source = args.get("source") or ""
+        dest = args.get("dest") or ""
+        machine_id = args.get("machine") or plan.get("machine") or ""
+        # The names must be the ones the inspect step just recorded.
+        observed = _observed_clone(plan)
+        if (source, dest, machine_id) != observed:
+            return {"ok": False, "error": "Clone does not match the container inspect from this run.", "command": dest}
+        store.insert(
+            "vm_commands",
+            {"run_id": run_id, "argv": ["docker", "run", "--name", dest], "command": f"clone {source} -> {dest}", "tier": "T1"},
+        )
+        if plan.get("shadow"):
+            return {"ok": True, "summary": f"Clone {source} -> {dest} on {machine_id} recorded. Shadow mode did not open SSH.", "command": f"docker run --name {dest}"}
+        try:
+            outcome = world.vm.clone(source, dest, machine_id)
+        except Exception as exc:
+            return {"ok": False, "error": f"VM is not connected ({exc}).", "command": f"docker run --name {dest}"}
+        output = (outcome.get("output") or "").strip()
+        return {
+            "ok": outcome.get("exit_code") in {"0", 0},
+            "summary": output[:500] or f"VM exit {outcome.get('exit_code')}",
+            "command": f"docker run --name {dest} from {source} on {machine_id}",
         }
     if tool == "vm.replay":
         command = args.get("command") or ""
@@ -165,7 +281,7 @@ def execute_ops_step(step: dict[str, Any], world, store, run_id: str, plan: dict
         if plan.get("shadow"):
             return {"ok": True, "summary": "Pipeline command recorded. Shadow mode did not open SSH.", "command": command}
         try:
-            outcome = world.vm.replay(command)
+            outcome = world.vm.replay(command, args.get("machine") or plan.get("machine") or "")
         except Exception as exc:
             return {"ok": False, "error": f"VM is not connected ({exc}).", "command": command}
         output = (outcome.get("output") or "").strip()
@@ -174,6 +290,8 @@ def execute_ops_step(step: dict[str, Any], world, store, run_id: str, plan: dict
             "summary": output[:500] or f"VM exit {outcome.get('exit_code')}",
             "command": command,
         }
+    if tool == "plan.hold":
+        return {"ok": False, "error": (args.get("message") or "We couldn't find any service with the name in Jenkins. Please provide the correct service name.")}
     if tool == "vm.change":
         # Record the command. Do not describe a restart as done; live writes stay behind approval.
         store.insert("vm_commands", {"run_id": run_id, "argv": step.get("argv"), "tier": "T1"})
@@ -194,3 +312,13 @@ def execute_ops_step(step: dict[str, Any], world, store, run_id: str, plan: dict
     if tool == "edge.alerts":
         return {"ok": True, "summary": "no firing alerts from Amaara collector"}
     return {"ok": False, "error": f"unknown tool {tool}"}
+
+
+def _observed_clone(plan: dict[str, Any]) -> tuple[str, str, str]:
+    """Source, destination, and machine recorded by the inspect step."""
+    for step in plan.get("steps") or []:
+        if step.get("tool") != "vm.inspect":
+            continue
+        result = step.get("result") or {}
+        return (result.get("source") or "", result.get("dest") or "", result.get("machine") or plan.get("machine") or "")
+    return ("", "", "")

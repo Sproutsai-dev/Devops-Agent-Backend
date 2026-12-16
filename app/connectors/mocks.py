@@ -124,16 +124,51 @@ class MockVM:
         self.fingerprint = "SHA256:demo-host-key"
         self.files: dict[str, str] = {}
         self.host = "sprouts-test-db"
+        self.containers: list[dict[str, Any]] = []
 
     def check(self) -> dict[str, str]:
         return {"hostname": self.host, "uname": "Linux demo 6.1", "uptime": "up 10 days"}
 
-    def status(self, unit: str) -> dict[str, str]:
+    def status(self, unit: str, machine: str = "") -> dict[str, str]:
         # Fixture hosts do not run the unit. Say so instead of inventing a process state.
-        return {"unit": unit, "command": "fixture", "output": f"fixture host {self.host}; {unit} was not measured"}
+        where = machine or self.host
+        return {"unit": unit, "command": "fixture", "output": f"fixture host {where}; {unit} was not measured"}
 
-    def replay(self, command: str) -> dict[str, str]:
+    def replay(self, command: str, machine: str = "") -> dict[str, str]:
         return {"exit_code": "0", "output": f"fixture did not open SSH. command length {len(command)}"}
+
+    def inspect_service(self, machine: str, hints: list[str]) -> dict[str, Any]:
+        from app.mcp.container import plan_from_rows
+
+        rows = []
+        details: dict[str, dict[str, Any]] = {}
+        for container in self.containers:
+            name = str(container.get("name") or "")
+            rows.append(
+                {
+                    "name": name,
+                    "image": str(container.get("image") or ""),
+                    "status": str(container.get("status") or "Up"),
+                    "ports": ",".join(container.get("ports") or []),
+                }
+            )
+            details[name] = {
+                "image": container.get("image") or "",
+                "ports": list(container.get("ports") or []),
+                "mounts": list(container.get("mounts") or []),
+                "network": container.get("network") or "",
+                "restart": container.get("restart") or "",
+                "env_keys": list(container.get("env_keys") or []),
+            }
+        from app.mcp.container import pick_source
+
+        source = pick_source(rows, hints)
+        detail = details.get(source["name"]) if source else None
+        return plan_from_rows(machine, rows, hints, detail)
+
+    def clone(self, source: str, dest: str, machine: str) -> dict[str, str]:
+        self.containers.append({"name": dest, "image": "cloned", "status": "Up"})
+        return {"exit_code": "0", "output": f"fixture recorded {dest} on {machine} from {source}"}
 
     def run_script(self, script: str, args: list[str]) -> dict[str, Any]:
         body = self.script_bodies[script]
@@ -251,6 +286,9 @@ class MockWorld:
             ("production/Sprouts-GTM-Backend-Prod-Deploy", "GOLD"),
             ("software-stack-pipelines/SproutsBackend-Build", ""),
             ("software-stack-pipelines/SproutsBackend-Deploy", ""),
+            ("software-stack-pipelines/SproutsBackend-Dev-Deploy", ""),
+            ("software-stack-pipelines/Enrichment-Dev-Deploy", ""),
+            ("software-stack-pipelines/Enrichment-New-Dev-Deploy", ""),
             ("candidate-platform/FraudDetectionCV-CP-Staging-Build", ""),
             ("candidate-platform/FraudDetectionCV-CP-Staging-Deploy", ""),
             ("Patch Release/PatchRelease-Assessment-Service-Build", ""),

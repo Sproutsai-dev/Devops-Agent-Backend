@@ -38,8 +38,11 @@ def test_any_write_needs_an_admin():
             continue
         proposed = eng.check(member, mode=mode, classification=Classification(RiskTier.T1, "", (), system))
         assert proposed.allowed
-        assert proposed.needs_admin_approval
+        assert not proposed.needs_admin_approval
         assert not proposed.needs_requester_confirm
+    vm = eng.check(Principal("u1", "admin"), mode="vm", classification=Classification(RiskTier.T1, "", (), "vm"))
+    assert vm.allowed
+    assert vm.needs_admin_approval
     read = eng.check(member, mode="investigation", classification=Classification(RiskTier.T0, "", (), "obs"))
     assert read.allowed
     assert not read.needs_admin_approval

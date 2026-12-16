@@ -23,14 +23,22 @@ def member():
 def test_at1_member_staging():
     r = rt()
     data = r.start_prompt("Deploy sptsbackend to staging", member())
-    assert data["run"]["state"] == "awaiting_approval"
-    with pytest.raises(PermissionError, match="admin approval required"):
+    assert data["run"]["state"] == "succeeded"
+    assert data["run"]["services"] == ["sptsbackend"]
+    jobs = [b["job"] for b in r.store.find("jenkins_builds")]
+    assert jobs == ["software-stack-pipelines/SproutsBackend-Dev-Deploy"]
+    with pytest.raises(PermissionError, match="already decided"):
         r.approve(data["run"]["run_id"], member(), plan_hash_value=data["run"]["plan"]["hash"])
-    data = r.approve(data["run"]["run_id"], admin(), plan_hash_value=data["run"]["plan"]["hash"])
+
+
+def test_enrichment_staging_uses_dev_deploy():
+    r = rt()
+    data = r.start_prompt("deploy enrichment service in staging", member())
+    assert data["run"]["services"] == ["sprouts-enrichment"]
     assert data["run"]["state"] == "succeeded"
     jobs = [b["job"] for b in r.store.find("jenkins_builds")]
-    assert any("Build" in j for j in jobs)
-    assert any("Deploy" in j for j in jobs)
+    assert jobs == ["software-stack-pipelines/Enrichment-Dev-Deploy"]
+    assert "Enrichment-New-Dev-Deploy" not in jobs
 
 
 def test_approve_cannot_replay_a_finished_plan():
@@ -38,11 +46,10 @@ def test_approve_cannot_replay_a_finished_plan():
     data = r.start_prompt("Deploy sptsbackend to staging", member())
     plan_hash = data["run"]["plan"]["hash"]
     run_id = data["run"]["run_id"]
-    data = r.approve(run_id, admin(), plan_hash_value=plan_hash)
     assert data["run"]["state"] == "succeeded"
     with pytest.raises(PermissionError, match="already decided"):
         r.approve(run_id, admin(), plan_hash_value=plan_hash)
-    assert len(r.store.find("jenkins_builds")) == 2
+    assert len(r.store.find("jenkins_builds")) == 1
 
 
 def test_at1_member_production_refused():
@@ -54,10 +61,9 @@ def test_at1_member_production_refused():
 def test_at2_member_candidate_platform():
     r = rt()
     data = r.start_prompt("Deploy frauddetection-cv to candidate platform", member())
-    with pytest.raises(PermissionError, match="admin approval required"):
-        r.approve(data["run"]["run_id"], member(), plan_hash_value=data["run"]["plan"]["hash"])
-    data = r.approve(data["run"]["run_id"], admin(), plan_hash_value=data["run"]["plan"]["hash"])
     assert data["run"]["state"] == "succeeded"
+    with pytest.raises(PermissionError, match="already decided"):
+        r.approve(data["run"]["run_id"], member(), plan_hash_value=data["run"]["plan"]["hash"])
     jobs = [b["job"] for b in r.store.find("jenkins_builds")]
     assert "candidate-platform/FraudDetectionCV-CP-Staging-Build" in jobs
     assert "candidate-platform/FraudDetectionCV-CP-Staging-Deploy" in jobs

@@ -1,0 +1,49 @@
+{
+  "machines": [
+    {
+      "id": "sprouts-test-db",
+      "pem": "sprouts-test-db_key.pem",
+      "product": "sprouts",
+      "env": "test",
+      "role": "db",
+      "tags": ["sprouts", "test", "staging", "db", "database"],
+      "host_hints": ["sprouts-test-db-vm", "sprouts-test-db"]
+    },
+    {
+      "id": "sprouts-prod-db",
+      "pem": "sprouts-prod-db_key.pem",
+      "product": "sprouts",
+      "env": "prod",
+      "role": "db",
+      "tags": ["sprouts", "prod", "production", "db", "database"],
+      "host_hints": ["sprouts-prod-db-vm", "sprouts-prod-db"]
+    },
+    {
+      "id": "sprouts-test-app",
+      "pem": "sprouts_test_app_key.pem",
+      "product": "sprouts",
+      "env": "test",
+      "role": "app",
+      "tags": ["sprouts", "test", "staging", "app", "vm", "consumer"],
+      "host_hints": ["sprouts-test-app-vm", "sprouts-test-app", "sprouts-test-vm"]
+    },
+    {
+      "id": "sprouts-prod-app",
+      "pem": "sprouts-prod-app-server_key.pem",
+      "product": "sprouts",
+      "env": "prod",
+      "role": "app",
+      "tags": ["sprouts", "prod", "production", "app", "vm", "consumer"],
+      "host_hints": ["sprouts-prod-app-vm", "sprouts-prod-app", "sprouts-prod-vm"]
+    },
+    {
+      "id": "metantz-test-app",
+      "pem": "metantz-test-app-server_key.pem",
+      "product": "metantz",
+      "env": "test",
+      "role": "app",
+      "tags": ["metantz", "test", "staging", "app", "vm", "consumer"],
+      "host_hints": ["metantz-test-app-server", "metantz-test-app", "metantz-test"]
+    }
+  ]
+}

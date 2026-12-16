@@ -30,6 +30,14 @@ def extract_shell_commands(config: str) -> list[str]:
     return found[:20]
 
 
+_START = re.compile(r"\bdocker\s+run\b|\bdocker\s+compose\s+up\b|\bdocker-compose\s+up\b", re.IGNORECASE)
+
+
+def is_consumer_start(command: str) -> bool:
+    """True when this Jenkins shell block is what starts another consumer."""
+    return bool(_START.search(command or ""))
+
+
 def replay_block_reason(command: str, observed: list[str]) -> str | None:
     """None when this exact Jenkins command may be replayed on the VM."""
     if command not in observed:

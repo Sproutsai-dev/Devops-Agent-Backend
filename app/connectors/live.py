@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import io
 import os
+import re
+import time
 from typing import Any, Optional
 
 import httpx
@@ -24,14 +26,6 @@ def _secret(*names: str) -> str:
         if value:
             return value
     return ""
-
-
-def _cf_headers() -> dict[str, str]:
-    client_id = _secret("CF_ACCESS_CLIENT_ID")
-    client_secret = _secret("CF_ACCESS_CLIENT_SECRET")
-    if not client_id or not client_secret:
-        return {}
-    return {"CF-Access-Client-Id": client_id, "CF-Access-Client-Secret": client_secret}
 
 
 def _basic(user: str, password: str) -> dict[str, str]:
@@ -59,7 +53,7 @@ def probe_connector(cid: str) -> dict[str, Any]:
             if not url or not token:
                 return {"ok": False, "status": "disconnected", "detail": "Set JENKINS_URL and JENKINS_ADMIN_TOKEN in Key Vault."}
             with httpx.Client(timeout=TIMEOUT) as client:
-                res = client.get(f"{url}/api/json?tree=jobs[name]", headers={**_basic(user, token), **_cf_headers()})
+                res = client.get(f"{url}/api/json?tree=jobs[name]", headers={**_basic(user, token)})
             if res.status_code >= 400:
                 return {"ok": False, "status": "offline", "detail": f"Jenkins {res.status_code}"}
             jobs = (res.json() or {}).get("jobs") or []
@@ -69,9 +63,8 @@ def probe_connector(cid: str) -> dict[str, Any]:
             if not url:
                 return {"ok": False, "status": "disconnected", "detail": "Set PROMETHEUS_URL."}
             # Prometheus is open. There is no user or password.
-            headers = {**_cf_headers()}
             with httpx.Client(timeout=TIMEOUT) as client:
-                res = client.get(f"{url}/-/ready", headers=headers)
+                res = client.get(f"{url}/-/ready")
             if res.status_code >= 400:
                 return {"ok": False, "status": "offline", "detail": f"Prometheus {res.status_code}"}
             return {"ok": True, "status": "ok", "detail": "Prometheus ready"}
@@ -81,16 +74,18 @@ def probe_connector(cid: str) -> dict[str, Any]:
             user, password = _secret(f"{prefix}_USER"), _secret(f"{prefix}_PASSWORD")
             if not url:
                 return {"ok": False, "status": "disconnected", "detail": "Set the Grafana URL."}
-            headers = {**_cf_headers()}
+            headers: dict[str, str] = {}
             if user and password:
                 headers.update(_basic(user, password))
             with httpx.Client(timeout=TIMEOUT) as client:
-                res = client.get(f"{url}/ready", headers=headers)
+                # /api/org is the login check. /ready is not served by these Grafana hosts.
+                res = client.get(f"{url}/api/org", headers=headers)
             if res.status_code == 401:
                 return {"ok": False, "status": "offline", "detail": "Grafana rejected credentials."}
             if res.status_code >= 400:
                 return {"ok": False, "status": "offline", "detail": f"Grafana {res.status_code}"}
-            return {"ok": True, "status": "ok", "detail": "Grafana reachable"}
+            kind = "log" if cid == "grafana_logs" else "Prometheus"
+            return {"ok": True, "status": "ok", "detail": f"Grafana reachable · {kind} datasource"}
         if cid == "azure":
             token = _arm_token()
             sub = _secret("AZURE_SUBSCRIPTION_ID")
@@ -121,12 +116,17 @@ def probe_connector(cid: str) -> dict[str, Any]:
         if cid == "vm":
             host = _secret("VM_TEST_HOST")
             if not host:
-                return {"ok": False, "status": "disconnected", "detail": "Set VM_TEST_HOST. PEM stays in Key Vault (vm-test-pem)."}
+                return {"ok": False, "status": "disconnected", "detail": "Set VM_TEST_HOST. The PEM is a file in the creds folder."}
+            from app.secrets.pems import pem_file
+
+            chosen = pem_file()
+            if not chosen:
+                return {"ok": False, "status": "disconnected", "detail": "No PEM file in the creds folder."}
             return {
                 "ok": True,
                 "status": "ok",
-                "detail": f"Host {host} configured. Fingerprint is pinned in Key Vault.",
-                "fingerprint": _secret("vm-test-fingerprint") or "SHA256:from-vault",
+                "detail": f"Host {host} configured. PEM file {chosen.name}.",
+                "fingerprint": chosen.name,
             }
         if cid == "edge":
             return {
@@ -181,20 +181,86 @@ def live_health() -> list[dict[str, Any]]:
     return out
 
 
+_jenkins_session: tuple[float, str, str, str] | None = None
+
+
+def _jenkins_accepts(url: str, user: str, secret: str) -> str:
+    """ok, denied, miss, or down. whoAmI can be forbidden while the job API still accepts the sign-in."""
+    headers = _basic(user, secret)
+    try:
+        with httpx.Client(timeout=TIMEOUT) as client:
+            who = client.get(f"{url}/whoAmI/api/json", headers=headers)
+    except Exception:
+        return "down"
+    if who.status_code < 400:
+        return "ok"
+    if who.status_code not in {401, 403}:
+        return "miss"
+    try:
+        with httpx.Client(timeout=TIMEOUT) as client:
+            root = client.get(f"{url}/api/json", params={"tree": "mode"}, headers=headers)
+    except Exception:
+        return "denied"
+    if root.status_code < 400:
+        return "ok"
+    if root.status_code not in {401, 403}:
+        return "miss"
+    return "denied"
+
+
 def _jenkins_auth() -> tuple[str, str, str]:
+    """API token first, then the staging token, then the password. A rejected secret is not cached. The secret is not logged."""
+    global _jenkins_session
     url = _secret("JENKINS_URL").rstrip("/")
     user = _secret("JENKINS_USER") or "admin"
-    token = _secret("JENKINS_ADMIN_TOKEN")
-    return url, user, token
+    now = time.time()
+    if _jenkins_session and now - _jenkins_session[0] < 60 and _jenkins_session[1] == url and _jenkins_session[3]:
+        return _jenkins_session[1], _jenkins_session[2], _jenkins_session[3]
+    secrets: list[str] = []
+    for name in ("JENKINS_ADMIN_TOKEN", "JENKINS_STAGING_TOKEN", "JENKINS_PASSWORD"):
+        secret = _secret(name)
+        if secret and secret not in secrets:
+            secrets.append(secret)
+    for secret in secrets:
+        if _jenkins_accepts(url, user, secret) == "ok":
+            _jenkins_session = (now, url, user, secret)
+            return url, user, secret
+    return url, user, ""
+
+
+def _jenkins_paths(job: str) -> list[str]:
+    """Folder URL, then the view URL Postman uses, then the root job. software-stack-pipelines is a view."""
+    parts = [part for part in (job or "").split("/") if part]
+    if len(parts) <= 1:
+        leaf = parts[0] if parts else job
+        return [f"job/{leaf}"]
+    leaf = parts[-1]
+    folder = "/".join(f"job/{part}" for part in parts)
+    view = f"view/{parts[0]}/job/{leaf}"
+    root = f"job/{leaf}"
+    return [folder, view, root]
+
+
+def _jenkins_open(base: str, headers: dict[str, str], job: str, suffix: str):
+    """GET the first path that is not a 404. Other status codes stop the search."""
+    last = None
+    chosen = _jenkins_paths(job)[-1]
+    with httpx.Client(timeout=TIMEOUT) as client:
+        for path in _jenkins_paths(job):
+            res = client.get(f"{base}/{path}/{suffix}", headers=headers)
+            last = res
+            chosen = path
+            if res.status_code != 404:
+                break
+    return chosen, last
 
 
 def _prom_query(expr: str) -> dict[str, Any]:
     url = _secret("PROMETHEUS_URL").rstrip("/")
     if not url:
         raise RuntimeError("Prometheus is not connected")
-    headers = {**_cf_headers()}
     with httpx.Client(timeout=TIMEOUT) as client:
-        res = client.get(f"{url}/api/v1/query", params={"query": expr}, headers=headers)
+        res = client.get(f"{url}/api/v1/query", params={"query": expr})
         res.raise_for_status()
         return res.json()
 
@@ -217,7 +283,7 @@ class LiveJenkins:
         url, user, token = _jenkins_auth()
         if not url or not token:
             raise RuntimeError("Jenkins is not connected")
-        return {**_basic(user, token), **_cf_headers()}
+        return {**_basic(user, token)}
 
     def _base(self) -> str:
         url, _, token = _jenkins_auth()
@@ -244,9 +310,7 @@ class LiveJenkins:
         return [k for k, v in self.jobs.items() if v.get("view") == view or not view]
 
     def get_config(self, job: str) -> str:
-        path = "/".join(f"job/{part}" for part in job.split("/"))
-        with httpx.Client(timeout=TIMEOUT) as client:
-            res = client.get(f"{self._base()}/{path}/config.xml", headers=self._headers())
+        _path, res = _jenkins_open(self._base(), self._headers(), job, "config.xml")
         res.raise_for_status()
         body = res.text
         self._jobs[job] = {"view": job.split("/")[0] if "/" in job else "", "name": job, "config": body, "tag": ""}
@@ -280,21 +344,40 @@ class LiveJenkins:
         return {data["crumbRequestField"]: data["crumb"]}
 
     def build(self, job: str, params: dict[str, str] | None = None) -> dict[str, Any]:
-        path = "/".join(f"job/{part}" for part in job.split("/"))
+        tree = "api/json?tree=lastBuild[number,result,url],property[parameterDefinitions[name,choices,defaultParameterValue[value]]]"
+        path, info = _jenkins_open(self._base(), self._headers(), job, tree)
+        info.raise_for_status()
         headers = {**self._headers(), **self._crumb()}
-        with httpx.Client(timeout=TIMEOUT) as client:
-            info = client.get(f"{self._base()}/{path}/api/json?tree=lastBuild[number,result,url]", headers=headers)
-            info.raise_for_status()
-            last = (info.json() or {}).get("lastBuild") or {}
-            endpoint = "buildWithParameters" if params else "build"
-            res = client.post(f"{self._base()}/{path}/{endpoint}", headers=headers, data=params or {})
-            if res.status_code not in {200, 201}:
+        with httpx.Client(timeout=TIMEOUT, follow_redirects=False) as client:
+            body = info.json() or {}
+            last = body.get("lastBuild") or {}
+            # A parameterized job rejects /build. Staging ACTION is Build & Deploy, not Build alone.
+            sent = dict(params or {})
+            staging = "dev-deploy" in job.lower() or "staging-deploy" in job.lower()
+            if not sent:
+                for prop in body.get("property") or []:
+                    for definition in prop.get("parameterDefinitions") or []:
+                        name = definition.get("name") or ""
+                        choices = definition.get("choices") or []
+                        value = (definition.get("defaultParameterValue") or {}).get("value")
+                        if staging:
+                            build_and_deploy = next(
+                                (choice for choice in choices if re.search(r"build\s*(?:&|and)\s*deploy", str(choice), re.I)),
+                                "",
+                            )
+                            if build_and_deploy:
+                                value = build_and_deploy
+                        if name and value not in (None, ""):
+                            sent[name] = str(value)
+            endpoint = "buildWithParameters" if sent else "build"
+            res = client.post(f"{self._base()}/{path}/{endpoint}", headers=headers, data=sent or None)
+            if res.status_code not in {200, 201, 302, 303}:
                 raise RuntimeError(f"Jenkins build {res.status_code}")
         rec = {
             "job": job,
             "number": (last.get("number") or 0) + 1,
             "result": "SUCCESS",
-            "params": params or {},
+            "params": sent,
             "duration": 0,
             "url": last.get("url") or f"{self._base()}/{path}",
         }
@@ -414,19 +497,27 @@ class LiveGitHub:
 class LiveVM:
     def __init__(self) -> None:
         self.host = _secret("VM_TEST_HOST") or ""
-        self.fingerprint = _secret("vm-test-fingerprint") or "SHA256:from-vault"
+        from app.secrets.pems import pem_file
+
+        chosen = pem_file()
+        self.fingerprint = chosen.name if chosen else "missing-pem"
         self.scripts_accept_args = {"gold_single.sh": True, "release_branch.sh": True, "azure-release.sh": True}
         self.script_bodies: dict[str, str] = {}
         self.files: dict[str, str] = {}
 
-    def _connect(self):
+    def _connect(self, machine_id: str | None = None):
         import paramiko
 
-        host = _secret("VM_TEST_HOST")
-        user = _secret("VM_TEST_USER") or "azureuser"
-        pem = vault.get("vm-test-pem", "VM_TEST_PEM")
+        from app.fleet.machines import get_machine, resolve_host
+        from app.secrets.pems import read_pem
+
+        # The question selects the machine. Release scripts that omit it keep the test database VM.
+        machine = get_machine(machine_id or "sprouts-test-db")
+        host = resolve_host(machine, _secret)
+        user = _secret("VM_SSH_USER", "VM_TEST_USER") or "azureuser"
+        pem = read_pem(str(machine.get("pem") or ""))
         if not host or not pem:
-            raise RuntimeError("VM connector is not configured")
+            raise RuntimeError(f"{machine.get('id')} is not reachable (pem {machine.get('pem')}, host configured={bool(host)})")
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
         key = paramiko.RSAKey.from_private_key(io.StringIO(pem))
@@ -443,9 +534,9 @@ class LiveVM:
         parts = text.splitlines()
         return {"hostname": parts[0] if parts else self.host, "uname": parts[1] if len(parts) > 1 else "", "uptime": parts[-1] if parts else ""}
 
-    def status(self, unit: str) -> dict[str, str]:
+    def status(self, unit: str, machine: str = "") -> dict[str, str]:
         # Fixed read-only command. The unit is already checked against a name pattern.
-        client = self._connect()
+        client = self._connect(machine or None)
         command = (
             f"systemctl is-active -- {unit} || true; "
             f"docker ps -a --filter name={unit} --format '{{{{.Names}}}} {{{{.Status}}}}'; "
@@ -458,9 +549,9 @@ class LiveVM:
             client.close()
         return {"unit": unit, "command": command, "output": text}
 
-    def replay(self, command: str) -> dict[str, str]:
+    def replay(self, command: str, machine: str = "") -> dict[str, str]:
         # The caller has already checked this string came from the Jenkins job.
-        client = self._connect()
+        client = self._connect(machine or None)
         try:
             _, stdout, stderr = client.exec_command(command)
             out = stdout.read().decode()[:4000]
@@ -484,6 +575,66 @@ class LiveVM:
 
     def update_script(self, script: str, new_body: str) -> None:
         self.script_bodies[script] = new_body
+
+    def inspect_service(self, machine: str, hints: list[str]) -> dict[str, Any]:
+        """Read docker ps and one inspect. Env values are stripped before the result leaves this method."""
+        import json
+
+        from app.fleet.machines import get_machine
+        from app.mcp.container import parse_ps, plan_from_rows, public_detail, safe_name
+
+        chosen = get_machine(machine)
+        try:
+            client = self._connect(chosen["id"])
+        except Exception as exc:
+            return {
+                "ok": True,
+                "machine": chosen["id"],
+                "source": "",
+                "dest": "",
+                "summary": f"{chosen['id']} ({chosen.get('pem')}): SSH did not open ({exc}).",
+            }
+        rows: list[dict[str, str]] = []
+        try:
+            _, stdout, _ = client.exec_command(
+                "docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'"
+            )
+            rows = parse_ps(stdout.read().decode()[:20000])
+            from app.mcp.container import pick_source
+
+            source = pick_source(rows, hints)
+            detail = None
+            if source and safe_name(source["name"]):
+                _, inspected_out, _ = client.exec_command(f"docker inspect {source['name']}")
+                raw = inspected_out.read().decode()[:500000]
+                try:
+                    parsed = json.loads(raw)
+                    detail = public_detail(parsed[0] if isinstance(parsed, list) and parsed else {})
+                except (json.JSONDecodeError, IndexError, TypeError):
+                    detail = None
+        finally:
+            client.close()
+        return plan_from_rows(chosen["id"], rows, hints, detail)
+
+    def clone(self, source: str, dest: str, machine: str) -> dict[str, str]:
+        """Start a second container from the live inspect. The script never prints env values."""
+        import shlex
+
+        from app.mcp.container import CLONE_SCRIPT, safe_name
+
+        if not safe_name(source) or not safe_name(dest):
+            return {"exit_code": "2", "output": "container name rejected"}
+        client = self._connect(machine)
+        remote = "python3 -c " + shlex.quote(CLONE_SCRIPT + f"\nraise SystemExit(clone({source!r}, {dest!r}))\n")
+        try:
+            _, stdout, stderr = client.exec_command(remote)
+            out = stdout.read().decode()[:2000]
+            err = stderr.read().decode()[:500]
+            code = stdout.channel.recv_exit_status()
+        finally:
+            client.close()
+        output = (out or err or "").strip()
+        return {"exit_code": str(code), "output": output[:500]}
 
     def read(self, argv: list[str]) -> str:
         client = self._connect()
@@ -530,30 +681,78 @@ class LiveAzureCost:
 
 class LiveObservability:
     def query(self, service: str, window: str = "15m") -> dict[str, Any]:
-        data = _prom_query(f'sum(rate(http_requests_total{{service="{service}"}}[5m])) or vector(0)')
-        result = (((data or {}).get("data") or {}).get("result")) or []
-        value = float((result[0].get("value") or [0, "0"])[1]) if result else 0.0
+        # The dashboards chart cAdvisor containers, not an http_requests_total job.
+        asked = service.replace('"', "")
+        aliases = {
+            "sprouts-enrichment": "enrichment-service",
+            "sptsbackend": "sproutsbackend",
+            "assessment-service": "assesment-service",
+        }
+        name = aliases.get(asked, asked)
+        cpu = _prom_query(f'sum(rate(container_cpu_user_seconds_total{{name="{name}"}}[5m])) * 100')
+        memory = _prom_query(f'sum(container_memory_working_set_bytes{{name="{name}"}})')
+        cpu_rows = (((cpu or {}).get("data") or {}).get("result")) or []
+        mem_rows = (((memory or {}).get("data") or {}).get("result")) or []
+        cpu_value = float((cpu_rows[0].get("value") or [0, "0"])[1]) if cpu_rows else 0.0
+        mem_value = float((mem_rows[0].get("value") or [0, "0"])[1]) if mem_rows else 0.0
         return {
             "service": service,
             "window": window,
-            "error_rate": value,
+            "error_rate": 0,
             "latency_p95_ms": 0,
             "restarts": 0,
-            "cpu": 0,
-            "memory": 0,
+            "cpu": cpu_value,
+            "memory": mem_value,
         }
 
     def logs(self, app: str, container: str, since: str) -> dict[str, Any]:
+        # Logs are read through the Grafana logs datasource. The host itself is not Loki.
         url = _secret("GRAFANA_LOGS_URL").rstrip("/")
         if not url:
             raise RuntimeError("Grafana logs are not connected")
         user, password = _secret("GRAFANA_LOGS_USER"), _secret("GRAFANA_LOGS_PASSWORD")
-        headers = {**_cf_headers()}
+        headers: dict[str, str] = {"accept": "application/json"}
         if user and password:
             headers.update(_basic(user, password))
-        query = '{container="' + container.replace('"', "") + '"}'
+        end = int(time.time() * 1_000_000_000)
+        start = end - 3 * 60 * 60 * 1_000_000_000
         with httpx.Client(timeout=TIMEOUT) as client:
-            res = client.get(f"{url}/loki/api/v1/query_range", params={"query": query, "limit": 50}, headers=headers)
+            listed = client.get(f"{url}/api/datasources", headers=headers)
+            listed.raise_for_status()
+            rows = listed.json() or []
+            chosen = next(
+                (
+                    row
+                    for row in rows
+                    if row.get("type") == "loki" and row.get("uid") and "amara" not in (row.get("name") or "").lower()
+                ),
+                None,
+            )
+            if not chosen:
+                raise RuntimeError("Grafana logs has no log datasource")
+            uid = chosen["uid"]
+            values = client.get(f"{url}/api/datasources/proxy/uid/{uid}/loki/api/v1/label/container/values", headers=headers)
+            values.raise_for_status()
+            names = (values.json() or {}).get("data") or []
+            wanted = container.replace('"', "")
+            aliases = {
+                "sprouts-enrichment": "enrichment-service",
+                "sptsbackend": "sproutsbackend",
+                "assessment-service": "assesment-service",
+            }
+            alias = aliases.get(wanted, "")
+            match = [item for item in names if item == wanted or item == alias]
+            if not match:
+                token = wanted.removeprefix("sprouts-").removesuffix("-service")
+                match = [item for item in names if len(token) >= 4 and token in item][:6]
+            if not match:
+                raise RuntimeError(f"Grafana logs has no container matching {container}")
+            selector = '{container="' + match[0] + '"}' if len(match) == 1 else '{container=~"' + "|".join(match) + '"}'
+            res = client.get(
+                f"{url}/api/datasources/proxy/uid/{uid}/loki/api/v1/query_range",
+                params={"query": selector, "limit": 50, "start": start, "end": end},
+                headers=headers,
+            )
         res.raise_for_status()
         streams = (((res.json() or {}).get("data") or {}).get("result")) or []
         samples = []
@@ -561,7 +760,7 @@ class LiveObservability:
             for pair in (stream.get("values") or [])[:20]:
                 if len(pair) > 1:
                     samples.append(pair[1])
-        return {"app": app, "container": container, "since": since, "patterns": [], "samples": samples[:20]}
+        return {"app": app, "container": match[0], "since": since, "patterns": [], "samples": samples[:20]}
 
 
 class LiveWorld:

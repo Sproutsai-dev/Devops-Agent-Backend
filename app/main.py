@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import logging
 import os
+import time
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -21,9 +25,15 @@ from app.policy.engine import PolicyEngine, Principal
 from app.registry.discover import discover_registry
 from app.registry.schema import load_registry
 from app.runtime.engine import Runtime
-from app.secrets.vault import vault
+from app.notify.mail import log_ses_status, send_mail
+from app.fleet.machines import tagged_inventory
+from app.secrets.pems import list_pem_files, log_pem_inventory
+from app.secrets.vault import log_keyvault_inventory, vault
+from app.store.mongo_client import COLLECTIONS, connect_from_keyvault, get_doc, list_docs, remove_doc, status as mongo_status, upsert
 from app.store.masking import MASK_PLACEHOLDER, mask_text
 from app.store.memory import MemoryStore
+
+logger = logging.getLogger(__name__)
 
 settings = get_settings()
 store = MemoryStore()
@@ -36,7 +46,31 @@ llm = LLMGateway(vault)
 llm.mode = settings.llm_mode
 llm.settings["mode"] = settings.llm_mode
 
-app = FastAPI(title="SproutsAI DevOps and Operations Agent", version="0.1.0")
+def log_database_connection() -> None:
+    """Connect with the Key Vault MONGODB secret. The URI is never logged."""
+    connect_from_keyvault()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Log Key Vault names and the Mongo ping once, when the API process starts."""
+    # Tests set MOCK_CONNECTORS so they never reach the vault or a real database.
+    if not settings.mock_connectors and not os.environ.get("PYTEST_CURRENT_TEST"):
+        # Show application logs in the uvicorn terminal even when the root logger is quiet.
+        app_logger = logging.getLogger("app")
+        if not app_logger.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
+            app_logger.setLevel(logging.INFO)
+            app_logger.addHandler(handler)
+        log_keyvault_inventory()
+        log_pem_inventory()
+        log_database_connection()
+        log_ses_status()
+    yield
+
+
+app = FastAPI(title="SproutsAI DevOps and Operations Agent", version="0.1.0", lifespan=lifespan)
 # The console at :3847 calls this API from the browser. List that origin, and PATCH, explicitly.
 _console_origins = list(
     dict.fromkeys(
@@ -56,25 +90,66 @@ app.add_middleware(
 
 
 def current_principal(
-    x_ops_role: str = Header(default="admin"),
-    x_ops_user: str = Header(default="u_admin"),
-    x_ops_email: str = Header(default="admin@sproutsai.dev"),
-    x_ops_name: str = Header(default="Admin"),
+    x_ops_role: str = Header(default=""),
+    x_ops_user: str = Header(default=""),
+    x_ops_email: str = Header(default=""),
+    x_ops_name: str = Header(default=""),
+    x_ops_token: str = Header(default=""),
 ) -> Principal:
+    # A configured internal token is required before a caller can claim a role.
+    expected = os.environ.get("OPS_INTERNAL_TOKEN") or ""
+    if expected and not hmac.compare_digest(x_ops_token, expected):
+        raise HTTPException(status_code=401, detail="unauthorized")
     role = x_ops_role if x_ops_role in {"admin", "member"} else "member"
-    return Principal(user_id=x_ops_user, role=role, email=x_ops_email, name=x_ops_name)
+    return Principal(
+        user_id=x_ops_user or "anonymous",
+        role=role,
+        email=x_ops_email,
+        name=x_ops_name or "Operator",
+    )
+
+
+_HITS: dict[str, list[float]] = {}
+_PROBE = (
+    "/wp-admin",
+    "/wp-login.php",
+    "/xmlrpc.php",
+    "/phpmyadmin",
+    "/.env",
+)
 
 
 @app.middleware("http")
 async def csrf_and_mask(request: Request, call_next):
-    if request.url.path.startswith("/webhooks/"):
-        return await call_next(request)
-    try:
-        check_csrf(request)
-    except HTTPException as exc:
-        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    path = request.url.path
+    # Scanner paths never reach the app.
+    if any(path == item or path.startswith(item + "/") for item in _PROBE):
+        return JSONResponse({"detail": "not found"}, status_code=404)
+    if not path.startswith("/webhooks/"):
+        # One IP gets 120 API calls a minute. The health check is not counted.
+        if path != "/health":
+            now = time.time()
+            ip = client_ip(request) or "unknown"
+            recent = [stamp for stamp in _HITS.get(ip, []) if now - stamp < 60]
+            if len(recent) >= 120:
+                return JSONResponse({"detail": "too many requests"}, status_code=429)
+            recent.append(now)
+            _HITS[ip] = recent
+        try:
+            check_csrf(request)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
 
 
 class MessageIn(BaseModel):
@@ -125,6 +200,110 @@ def healthz():
     return {"ok": True, "shadow": runtime.shadow, "kill_switch": policy.kill_switch}
 
 
+class StoreIn(BaseModel):
+    doc: dict[str, Any] = Field(default_factory=dict)
+
+
+class SecretIn(BaseModel):
+    name: str
+    value: str
+
+
+class MailIn(BaseModel):
+    to: str
+    subject: str
+    text: str
+
+
+def _known_collection(name: str) -> None:
+    if name not in COLLECTIONS:
+        raise HTTPException(404, "unknown collection")
+
+
+@app.get(f"{settings.api_prefix}/data/mongo")
+def data_mongo(principal: Principal = Depends(current_principal)):
+    """Connection status only. The URI is never returned."""
+    return mongo_status()
+
+
+@app.get(f"{settings.api_prefix}/internal/secrets/present")
+def secret_present(name: str, principal: Principal = Depends(current_principal)):
+    """Whether a logical key resolves. The value is not returned."""
+    if principal.role != "admin":
+        raise HTTPException(403)
+    return {"name": name, "present": bool(vault.has(name))}
+
+
+@app.post(f"{settings.api_prefix}/internal/secrets")
+def save_secret(body: SecretIn, principal: Principal = Depends(current_principal)):
+    """Store a secret in Key Vault. The value is never logged."""
+    if principal.role != "admin":
+        raise HTTPException(403)
+    if not body.name.strip() or not body.value:
+        raise HTTPException(400, "name and value required")
+    vault.put(body.name.strip(), body.value)
+    return {"ok": True}
+
+
+@app.post(f"{settings.api_prefix}/internal/mail")
+def internal_mail(body: MailIn, principal: Principal = Depends(current_principal)):
+    """Send one SES message. SMTP credentials stay inside this process."""
+    if principal.role != "admin":
+        raise HTTPException(403)
+    try:
+        send_mail(body.to, body.subject, body.text)
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc))
+    except Exception as exc:
+        logger.info("mail send failed error=%s", type(exc).__name__)
+        raise HTTPException(502, "Amazon SES is not configured")
+    return {"ok": True}
+
+
+@app.get(f"{settings.api_prefix}/store/{{collection}}")
+def store_list(collection: str, principal: Principal = Depends(current_principal)):
+    if principal.role != "admin":
+        raise HTTPException(403)
+    _known_collection(collection)
+    return {"docs": list_docs(collection)}
+
+
+@app.get(f"{settings.api_prefix}/store/{{collection}}/{{doc_id}}")
+def store_get(collection: str, doc_id: str, principal: Principal = Depends(current_principal)):
+    if principal.role != "admin":
+        raise HTTPException(403)
+    _known_collection(collection)
+    return {"doc": get_doc(collection, doc_id)}
+
+
+@app.put(f"{settings.api_prefix}/store/{{collection}}/{{doc_id}}")
+def store_put(collection: str, doc_id: str, body: StoreIn, principal: Principal = Depends(current_principal)):
+    if principal.role != "admin":
+        raise HTTPException(403)
+    _known_collection(collection)
+    upsert(collection, doc_id, body.doc)
+    return {"ok": True}
+
+
+@app.delete(f"{settings.api_prefix}/store/{{collection}}/{{doc_id}}")
+def store_delete(collection: str, doc_id: str, principal: Principal = Depends(current_principal)):
+    if principal.role != "admin":
+        raise HTTPException(403)
+    _known_collection(collection)
+    remove_doc(collection, doc_id)
+    return {"ok": True}
+
+
+@app.get(f"{settings.api_prefix}/pems")
+def pem_names(principal: Principal = Depends(current_principal)):
+    """PEM file names from the creds folder. File contents are not returned."""
+    if principal.role != "admin":
+        raise HTTPException(403)
+    names = list_pem_files()
+    machines = tagged_inventory(names)
+    return {"files": names, "count": len(names), "machines": machines}
+
+
 @app.post(f"{settings.api_prefix}/mcp")
 def mcp_endpoint(body: McpIn, principal: Principal = Depends(current_principal)):
     """MCP JSON-RPC: initialize, tools/list, and tools/call. Writes are not tools."""
@@ -144,6 +323,8 @@ def me(principal: Principal = Depends(current_principal)):
         "shadow": runtime.shadow,
         "live_writes": not runtime.shadow,
         "llm_mode": llm.mode,
+        "vault": bool(os.environ.get("AZURE_CLIENT_ID") and os.environ.get("AZURE_TENANT_ID")),
+        "mongo": bool(mongo_status().get("connected")),
         "sample_data": False,
     }
 
@@ -261,9 +442,9 @@ def get_file(file_id: str, principal: Principal = Depends(current_principal)):
 DEFAULT_CONNECTORS = [
     {"id": "jenkins", "name": "Jenkins", "type": "jenkins", "status": "disconnected", "note": "JENKINS_URL and JENKINS_ADMIN_TOKEN from Key Vault."},
     {"id": "prometheus", "name": "Prometheus", "type": "prometheus", "status": "disconnected", "note": "Live /api/v1/query against PROMETHEUS_URL."},
-    {"id": "grafana", "name": "Grafana metrics", "type": "grafana", "status": "disconnected", "note": "GRAFANA_METRICS_URL plus Cloudflare Access if required."},
-    {"id": "grafana_logs", "name": "Grafana logs", "type": "grafana_logs", "status": "disconnected", "unencrypted": True, "note": "Loki query_range."},
-    {"id": "vm", "name": "sprouts-test-db", "type": "vm", "status": "disconnected", "note": "PEM stays in Key Vault (vm-test-pem)."},
+    {"id": "grafana", "name": "Grafana metrics", "type": "grafana", "status": "disconnected", "note": "GRAFANA_METRICS_URL."},
+    {"id": "grafana_logs", "name": "Grafana logs", "type": "grafana_logs", "status": "disconnected", "unencrypted": True, "note": "Log lines from the Grafana logs datasource."},
+    {"id": "vm", "name": "sprouts-test-db", "type": "vm", "status": "disconnected", "note": "PEM is a file in the creds folder."},
     {"id": "edge", "name": "Amaara (edge)", "type": "edge", "status": "offline", "note": "Outbound-only collector."},
     {"id": "azure", "name": "Azure", "type": "azure", "status": "disconnected", "note": "ARM + Cost Management via the Key Vault service principal."},
     {"id": "github", "name": "GitHub", "type": "github", "status": "disconnected", "note": "GITHUB_TOKEN from Key Vault."},
