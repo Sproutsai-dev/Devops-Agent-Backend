@@ -32,6 +32,30 @@ def _step(id: int, tool: str, **kwargs) -> dict[str, Any]:
 
 
 def build_operations_plan(workflow: str, prompt: str, service, world, registry, principal) -> dict[str, Any]:
+    if workflow == "ssh":
+        machine = select_machine(prompt)
+        command = ""
+        lowered = prompt.lower()
+        if "docker" in lowered:
+            command = "docker ps"
+        elif "disk" in lowered:
+            command = "df -h"
+        elif "cpu" in lowered or "memory" in lowered:
+            command = "free -m"
+        return {
+            "workflow": "ssh",
+            "agent": "operations",
+            "service": machine["id"],
+            "machine": machine["id"],
+            "steps": [_step(1, "vm.ssh", system="vm", argv=["ssh"], args={"machine": machine["id"], "command": command})],
+        }
+    if workflow == "clarify":
+        return {
+            "workflow": "clarify",
+            "agent": "operations",
+            "service": "",
+            "steps": [_step(1, "plan.hold", system="vm", argv=["ask"], args={"message": "More than one production server matches. Which one should I connect to?"})],
+        }
     if workflow == "cost_report":
         if principal.role != "admin":
             return {

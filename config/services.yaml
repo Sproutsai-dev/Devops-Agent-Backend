@@ -18,7 +18,7 @@ services:
     prod_deploy_jobs: [NLP-prod/LLM-Gateway-Prod-Deploy]
     full_release: true
   resume_match:
-    aliases: [resume match, resumematch]
+    aliases: [resume match, resumematch, resume-match]
     github_repo: sproutsai-engg/resume_match
     acr_repo: resume_match
     patch_build_job: "Patch Release/Patch Release-Resume-Match-Build"
@@ -119,7 +119,7 @@ services:
       - production/MatchConsumer-Prod-Deepseek-Deploy
     full_release: true
   mergeparser:
-    aliases: [merge parser]
+    aliases: [merge parser, parser]
     acr_repo: mergeparser
     patch_build_job: Patch Release/PatchRelease-MergeParser-Build
     prod_deploy_jobs: [NLP-prod/MergeParser-Prod-CloudRun-Deploy]
@@ -152,7 +152,7 @@ services:
     prod_deploy_jobs: [production/QuesAnsGenQue-Prod-Deploy]
     full_release: true
   schedulerbackend:
-    aliases: [scheduler backend]
+    aliases: [scheduler backend, scheduler]
     acr_repo: schedulerbackend
     patch_build_job: Patch Release/PatchRelease-Scheduler-Backend-Build
     prod_deploy_jobs: [production/SchedulerBackend-Prod-Deploy]

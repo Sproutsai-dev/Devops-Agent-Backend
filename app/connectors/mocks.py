@@ -10,6 +10,8 @@ import time
 from copy import deepcopy
 from typing import Any
 
+from app.connectors.jenkins_config import rewrite_release_parameters
+
 
 def _digest(s: str) -> str:
     return "sha256:" + hashlib.sha256(s.encode()).hexdigest()
@@ -32,15 +34,10 @@ class MockJenkins:
     def get_config(self, job: str) -> str:
         return self.jobs[job]["config"]
 
-    def set_tag(self, job: str, tag: str) -> dict[str, str]:
+    def set_tag(self, job: str, tag: str, branch: str = "") -> dict[str, str]:
         cfg = self.jobs[job]["config"]
-        lines = cfg.splitlines()
-        matches = [i for i, line in enumerate(lines) if line.startswith("TAG=")]
-        if len(matches) != 1:
-            raise ValueError("TAG line count is not 1")
-        previous = lines[matches[0]].split("=", 1)[1]
-        lines[matches[0]] = f"TAG={tag}"
-        self.jobs[job]["config"] = "\n".join(lines) + "\n"
+        new_body, previous = rewrite_release_parameters(cfg, tag, branch)
+        self.jobs[job]["config"] = new_body
         self.jobs[job]["tag"] = tag
         return {"previous": previous, "tag": tag}
 

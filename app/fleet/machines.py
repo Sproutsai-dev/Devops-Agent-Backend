@@ -158,6 +158,11 @@ def tailscale_host(hints: list[str]) -> str:
         for peer in peers:
             blob = f"{peer.get('HostName') or ''} {peer.get('DNSName') or ''}".lower()
             if hint in blob:
+                # The .ts.net name needs MagicDNS. The Tailscale IP does not.
+                for address in peer.get("TailscaleIPs") or []:
+                    text = str(address)
+                    if text.count(".") == 3 or ":" in text:
+                        return text
                 dns = str(peer.get("DNSName") or "").rstrip(".")
                 return dns or str(peer.get("HostName") or "")
     return ""

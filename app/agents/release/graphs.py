@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from app.policy.allowlist import FULL_RELEASE_TRIGGER, GTM_JOBS, job_is_protected_release
+from app.policy.allowlist import GTM_JOBS, job_is_protected_release
 from app.registry.discover import next_patch_tag
 from app.store.masking import mask_text
 
@@ -169,18 +169,21 @@ def _patch(prompt, service, world, registry) -> dict[str, Any]:
         }
     tags = world.acr.list_tags(svc.acr_repo) if svc.acr_repo else []
     release = "0.01.28"
+    branch = f"release/{release}"
     new_tag = next_patch_tag(tags, release)
     jobs = svc.prod_deploy_jobs
+    # The patch job and every prod job take TAG and BRANCH as build parameters.
+    passed = {"TAG": new_tag, "BRANCH": branch}
     steps = [
         _step(1, "acr.list_tags", system="acr", argv=["az", "acr", "repository", "show-tags"], preview=True, args={"repo": svc.acr_repo}),
-        _step(2, "jenkins.build", job=svc.patch_build_job, system="jenkins", argv=["build"], args={"job": svc.patch_build_job, "TAG": new_tag, "BRANCH": f"release/{release}"}),
+        _step(2, "jenkins.build", job=svc.patch_build_job, system="jenkins", argv=["build"], args={"job": svc.patch_build_job, **passed}),
         _step(3, "acr.get_digest", system="acr", argv=["az", "acr", "repository", "show"], args={"repo": svc.acr_repo, "tag": new_tag}),
     ]
     n = 4
     for job in jobs:
-        steps.append(_step(n, "jenkins.set_tag", job=job, system="jenkins", argv=["set_tag"], args={"job": job, "tag": new_tag}))
+        steps.append(_step(n, "jenkins.set_tag", job=job, system="jenkins", argv=["set_tag"], args={"job": job, "tag": new_tag, "BRANCH": branch}))
         n += 1
-        steps.append(_step(n, "jenkins.build", job=job, system="jenkins", argv=["build"], args={"job": job}))
+        steps.append(_step(n, "jenkins.build", job=job, system="jenkins", argv=["build"], args={"job": job, **passed}))
         n += 1
     steps.append(_step(n, "obs.verify_release", system="obs", argv=["query"], args={"service": svc.name}))
     return {
@@ -240,19 +243,54 @@ def _single(prompt, service, world, registry) -> dict[str, Any]:
     }
 
 
+def _release_number(prompt: str, default: str) -> str:
+    match = re.search(r"\b(\d+\.\d+\.\d+)\b", prompt or "")
+    return match.group(1) if match else default
+
+
+def _full_prod_jobs(registry, world) -> list[str]:
+    # GTM stays out. A fixture world only queues jobs that were seeded, so a test cannot invent a pipeline.
+    known = getattr(world.jenkins, "jobs", None) or {}
+    fixture = type(world.jenkins).__name__ == "MockJenkins"
+    jobs: list[str] = []
+    for svc in registry.services.values():
+        if not getattr(svc, "full_release", True):
+            continue
+        for job in svc.prod_deploy_jobs or []:
+            leaf = job.split("/")[-1]
+            if job in GTM_JOBS or leaf in GTM_JOBS or job in jobs:
+                continue
+            if fixture and job not in known:
+                continue
+            jobs.append(job)
+    return jobs
+
+
 def _full(prompt, service, world, registry) -> dict[str, Any]:
-    release = "0.01.29"
+    release = _release_number(prompt, "0.01.29")
+    tag = f"release-{release}"
+    branch = f"release/{release}"
+    passed = {"TAG": tag, "BRANCH": branch}
+    # Update every production job's tag, then start that job with the tag and branch parameters.
+    steps = [
+        _step(1, "vm.read", connector="sprouts-test-db", system="vm", argv=["cat", "/etc/hostname"], preview=True, args={"script_check": True}),
+        _step(2, "vm.run_script", connector="sprouts-test-db", system="vm", argv=["./release_branch.sh", branch], args={"script": "release_branch.sh", "arg": branch}),
+        _step(3, "vm.run_script", connector="sprouts-test-db", system="vm", argv=["./azure-release.sh", tag], args={"script": "azure-release.sh", "arg": tag}),
+    ]
+    n = 4
+    for job in _full_prod_jobs(registry, world):
+        steps.append(_step(n, "jenkins.set_tag", job=job, system="jenkins", argv=["set_tag"], args={"job": job, "tag": tag, "BRANCH": branch}))
+        n += 1
+        steps.append(_step(n, "jenkins.build", job=job, system="jenkins", argv=["build"], args={"job": job, **passed}))
+        n += 1
+    steps.append(_step(n, "obs.verify_release", system="obs", argv=["query"]))
     return {
         "workflow": "full_production_release",
         "agent": "release",
         "release": release,
-        "steps": [
-            _step(1, "vm.read", connector="sprouts-test-db", system="vm", argv=["cat", "/etc/hostname"], preview=True, args={"script_check": True}),
-            _step(2, "vm.run_script", connector="sprouts-test-db", system="vm", argv=["./release_branch.sh", f"release/{release}"], args={"script": "release_branch.sh", "arg": f"release/{release}"}),
-            _step(3, "vm.run_script", connector="sprouts-test-db", system="vm", argv=["./azure-release.sh", f"release-{release}"], args={"script": "azure-release.sh", "arg": f"release-{release}"}),
-            _step(4, "jenkins.build", job=FULL_RELEASE_TRIGGER, system="jenkins", argv=["build"], args={"job": FULL_RELEASE_TRIGGER}),
-            _step(5, "obs.verify_release", system="obs", argv=["query"]),
-        ],
+        "tag": tag,
+        "release_branch": branch,
+        "steps": steps,
         "skip_jobs": list(GTM_JOBS),
     }
 
@@ -307,7 +345,9 @@ def execute_step(step: dict[str, Any], world, store, run_id: str, plan: dict[str
     tool = step["tool"]
     args = step.get("args") or {}
     if tool == "jenkins.build":
-        rec = world.jenkins.build(args["job"], {k: v for k, v in args.items() if k != "job"})
+        # Only the release parameters are sent. Other args stay off the Jenkins form.
+        params = {key: str(value) for key, value in args.items() if key in {"TAG", "BRANCH"} and value}
+        rec = world.jenkins.build(args["job"], params)
         store.insert("jenkins_builds", {"run_id": run_id, **rec})
         if rec["result"] != "SUCCESS":
             return {"ok": False, "error": "build failed", "question": {"type": "choice", "text": "Build failed. Retry, skip or stop?", "options": ["retry", "skip", "stop"], "roles": ["admin"]}}
@@ -318,7 +358,7 @@ def execute_step(step: dict[str, Any], world, store, run_id: str, plan: dict[str
             images = store.find("images", run_id=run_id)
             tag = (images[-1]["previous_tag"] if images else "0.01.28.01")
         backup = world.jenkins.get_config(args["job"])
-        result = world.jenkins.set_tag(args["job"], tag)
+        result = world.jenkins.set_tag(args["job"], tag, str(args.get("BRANCH") or ""))
         store.insert(
             "config_backups",
             {

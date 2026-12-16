@@ -25,16 +25,16 @@
       "env": "test",
       "role": "app",
       "tags": ["sprouts", "test", "staging", "app", "vm", "consumer"],
-      "host_hints": ["sprouts-test-app-vm", "sprouts-test-app", "sprouts-test-vm"]
+      "host_hints": ["sprouts-test-app-server", "sprouts-test-app-vm", "sprouts-test-app", "sprouts-test-vm"]
     },
     {
       "id": "sprouts-prod-app",
-      "pem": "sprouts-prod-app-server_key.pem",
+      "pem": "prod-app-server_key.pem",
       "product": "sprouts",
       "env": "prod",
       "role": "app",
       "tags": ["sprouts", "prod", "production", "app", "vm", "consumer"],
-      "host_hints": ["sprouts-prod-app-vm", "sprouts-prod-app", "sprouts-prod-vm"]
+      "host_hints": ["sprouts-prod-app-server", "sprouts-prod-app-vm", "sprouts-prod-app", "sprouts-prod-vm"]
     },
     {
       "id": "metantz-test-app",
@@ -44,6 +44,59 @@
       "role": "app",
       "tags": ["metantz", "test", "staging", "app", "vm", "consumer"],
       "host_hints": ["metantz-test-app-server", "metantz-test-app", "metantz-test"]
+    },
+    {
+      "id": "metantz-prod-app",
+      "pem": "metantz-prod-app-server_key.pem",
+      "product": "metantz",
+      "env": "prod",
+      "role": "app",
+      "tags": ["metantz", "prod", "production", "app", "vm", "consumer"],
+      "host_hints": ["metantz-prod-app-server", "metantz-prod-app", "metantz-prod"]
+    },
+    {
+      "id": "dgx-1",
+      "pem": "",
+      "user": "sproutsaispark01",
+      "host": "100.91.106.64",
+      "product": "sprouts",
+      "env": "prod",
+      "role": "dgx",
+      "tags": ["dgx", "spark"],
+      "host_hints": ["dgx 1", "dgx-1", "spark-539e", "sproutsaispark01"]
+    },
+    {
+      "id": "dgx-2",
+      "pem": "",
+      "user": "sproutsaidgxspark01",
+      "host": "100.113.220.40",
+      "product": "sprouts",
+      "env": "prod",
+      "role": "dgx",
+      "tags": ["dgx", "spark"],
+      "host_hints": ["dgx 2", "dgx-2", "dgxspark-02", "sproutsaidgxspark01"]
+    },
+    {
+      "id": "elastic-node-1",
+      "pem": "",
+      "user": "sprouts-elastic-01",
+      "host": "100.104.214.102",
+      "product": "sprouts",
+      "env": "prod",
+      "role": "windows",
+      "tags": ["elastic", "windows"],
+      "host_hints": ["node 1", "elastic node 1", "elastic-node-1", "sprouts-elastic-01"]
+    },
+    {
+      "id": "elastic-node-2",
+      "pem": "",
+      "user": "sprouts-elastic-02",
+      "host": "100.105.53.109",
+      "product": "sprouts",
+      "env": "prod",
+      "role": "windows",
+      "tags": ["elastic", "windows"],
+      "host_hints": ["node 2", "elastic node 2", "elastic-node-2", "sprouts-elastic-02"]
     }
   ]
 }

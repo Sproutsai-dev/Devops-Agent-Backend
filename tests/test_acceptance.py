@@ -76,9 +76,14 @@ def test_at3_patch_resume_match_both_jobs():
     assert plan["new_tag"] == "0.01.28.03"
     data = r.approve(data["run"]["run_id"], admin(), plan_hash_value=plan["hash"])
     assert data["run"]["state"] == "succeeded"
-    jobs = [b["job"] for b in r.store.find("jenkins_builds")]
+    builds = r.store.find("jenkins_builds")
+    jobs = [b["job"] for b in builds]
     assert "NLP-prod/ResumeMatch-Prod-Deploy" in jobs
     assert "NLP-prod/ResumeMatch-Prod-Deepseek-Deploy" in jobs
+    # The patch job and both production jobs receive the new tag and the release branch as parameters.
+    for build in builds:
+        assert build["params"].get("TAG") == "0.01.28.03"
+        assert build["params"].get("BRANCH") == "release/0.01.28"
 
 
 def test_at4_cherry_pick_conflict():
@@ -108,6 +113,36 @@ def test_at6_gtm_individual():
     data = r.approve(data["run"]["run_id"], admin(), plan_hash_value=data["run"]["plan"]["hash"])
     jobs = [b["job"] for b in r.store.find("jenkins_builds")]
     assert jobs == ["production/Sprouts-GTM-Backend-Prod-Deploy"]
+
+
+def test_full_release_updates_every_prod_job_then_passes_tag_and_branch():
+    r = rt()
+    data = r.start_prompt("Run the production release for 0.01.29", admin())
+    data = r.approve(data["run"]["run_id"], admin(), plan_hash_value=data["run"]["plan"]["hash"])
+    assert data["run"]["state"] == "succeeded"
+    builds = r.store.find("jenkins_builds")
+    jobs = [b["job"] for b in builds]
+    assert "production/SproutsBackend-Prod-Deploy" in jobs
+    assert "NLP-prod/Assessment-Service-Prod-Deploy" in jobs
+    assert "NLP-prod/ResumeMatch-Prod-Deploy" in jobs
+    assert "NLP-prod/ResumeMatch-Prod-Deepseek-Deploy" in jobs
+    assert "production/Sprouts-GTM-Backend-Prod-Deploy" not in jobs
+    assert "Release/Prod-Deployments-Trigger" not in jobs
+    for build in builds:
+        assert build["params"].get("TAG") == "release-0.01.29"
+        assert build["params"].get("BRANCH") == "release/0.01.29"
+    for job in jobs:
+        assert r.world.jenkins.jobs[job]["tag"] == "release-0.01.29"
+
+
+def test_parameter_default_is_a_valid_tag_line():
+    from app.connectors.jenkins_config import rewrite_release_parameters
+
+    script = "string(name: 'TAG', defaultValue: '0.01.28.02', description: 'Docker image tag to deploy')\nstring(name: 'BRANCH', defaultValue: 'release/0.01.28', description: 'branch')\n"
+    updated, previous = rewrite_release_parameters(script, "0.01.28.03", "release/0.01.28")
+    assert previous == "0.01.28.02"
+    assert "defaultValue: '0.01.28.03'" in updated
+    assert "defaultValue: 'release/0.01.28'" in updated
 
 
 def test_at7_full_release_script_check():

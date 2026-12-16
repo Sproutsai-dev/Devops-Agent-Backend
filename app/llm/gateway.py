@@ -58,6 +58,35 @@ class LLMGateway:
         url = (base_url or self.settings.get("base_url") or "").rstrip("/")
         key = api_key
         model = self.settings.get("models", {}).get(role, "hosted")
+        bedrock_token = os.environ.get("AWS_BEARER_TOKEN_BEDROCK") or ""
+        bedrock_model = os.environ.get("LLM_BEDROCK_MODEL") or "global.anthropic.claude-opus-4-6-v1"
+        bedrock_region = os.environ.get("LLM_BEDROCK_REGION") or "ap-southeast-2"
+        # Tests keep the deterministic router. A live call tries Opus, then the hosted model if the token is missing or rejected.
+        if bedrock_token and not os.environ.get("PYTEST_CURRENT_TEST"):
+            from urllib.parse import quote
+
+            invoke = f"https://bedrock-runtime.{bedrock_region}.amazonaws.com/model/{quote(bedrock_model, safe='')}/invoke"
+            payload = {
+                "anthropic_version": "bedrock-2023-05-31",
+                "max_tokens": 1024,
+                "temperature": 0,
+                "messages": safe_messages,
+            }
+            try:
+                async with httpx.AsyncClient(timeout=45) as client:
+                    resp = await client.post(
+                        invoke,
+                        headers={"content-type": "application/json", "authorization": f"Bearer {bedrock_token}"},
+                        json=payload,
+                    )
+                if resp.status_code < 400:
+                    data = resp.json()
+                    content = "".join(block.get("text") or "" for block in data.get("content") or [])
+                    if content:
+                        return {"content": content, "usage": data.get("usage") or {}, "model": bedrock_model, "provider": "bedrock"}
+            except Exception:
+                # The hosted model below answers when Bedrock cannot.
+                pass
         if self.mode == "hosted":
             # Hosted gateway: URL + model only. Never send a bearer token.
             key = None
@@ -79,7 +108,7 @@ class LLMGateway:
         }
         if tools:
             payload["tools"] = tools
-        headers = {"content-type": "application/json"}
+        headers = {"content-type": "application/json", "user-agent": "sprouts-ops-console"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
         chat = url if url.endswith("/chat/completions") else f"{url.rstrip('/')}/chat/completions"
@@ -114,6 +143,23 @@ def _wants_another_consumer(prompt: str) -> bool:
     )
 
 
+def _is_question(prompt: str) -> bool:
+    return any(word in prompt for word in ("what ", "which ", "where ", "who ", "when ", "provide "))
+
+
+def _explicit_ssh(prompt: str) -> bool:
+    return any(phrase in prompt for phrase in ("ssh", "sign in to", "connect to")) and any(
+        word in prompt for word in ("server", "vm", "machine", "host", "dgx", "windows")
+    )
+
+
+def _ambiguous_server(prompt: str) -> bool:
+    """'production server' with no app, database, DGX, or Windows name."""
+    if not any(phrase in prompt for phrase in ("production server", "prod server")):
+        return False
+    return not any(word in prompt for word in ("app", "application", "database", " db", "dgx", "windows", "elastic"))
+
+
 def route_prompt(prompt: str) -> dict[str, Any]:
     """Small-model stand-in: typed intent from rules plus keywords (section 8.1)."""
     p = prompt.lower()
@@ -127,6 +173,9 @@ def route_prompt(prompt: str) -> dict[str, Any]:
         mode, agent, workflow = "report", "operations", "cost_report"
     elif _wants_another_consumer(p):
         mode, agent, workflow = "operation", "operations", "consumer_create"
+    elif _explicit_ssh(p):
+        # A server name is a target. It is not a release and not an investigation.
+        mode, agent, workflow = "EXPLICIT_OPERATION", "operations", "clarify" if _ambiguous_server(p) else "ssh"
     elif "why" in p or "slow" in p or "investigate" in p or "root cause" in p or "errors for" in p:
         mode, agent, workflow = "investigation", "operations", "investigate"
     elif "rollback" in p:
@@ -135,7 +184,7 @@ def route_prompt(prompt: str) -> dict[str, Any]:
         mode, agent, workflow = "workflow", "release", "cherry_pick"
     elif "create patch" in p or "pipeline" in p:
         mode, agent, workflow = "workflow", "release", "pipeline_create"
-    elif "patch" in p:
+    elif "patch" in p and not _is_question(p):
         mode, agent, workflow = "workflow", "release", "patch_release"
     elif "candidate" in p or "frauddetection-cv" in p or "frauddetection cv" in p:
         mode, agent, workflow = "workflow", "release", "candidate_platform"

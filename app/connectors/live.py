@@ -14,6 +14,7 @@ from typing import Any, Optional
 
 import httpx
 
+from app.connectors.jenkins_config import rewrite_release_parameters
 from app.secrets.vault import vault
 
 TIMEOUT = 20.0
@@ -316,15 +317,9 @@ class LiveJenkins:
         self._jobs[job] = {"view": job.split("/")[0] if "/" in job else "", "name": job, "config": body, "tag": ""}
         return body
 
-    def set_tag(self, job: str, tag: str) -> dict[str, str]:
+    def set_tag(self, job: str, tag: str, branch: str = "") -> dict[str, str]:
         cfg = self.get_config(job)
-        lines = cfg.splitlines()
-        matches = [i for i, line in enumerate(lines) if line.startswith("TAG=")]
-        if len(matches) != 1:
-            raise ValueError("TAG line count is not 1")
-        previous = lines[matches[0]].split("=", 1)[1]
-        lines[matches[0]] = f"TAG={tag}"
-        new_body = "\n".join(lines) + "\n"
+        new_body, previous = rewrite_release_parameters(cfg, tag, branch)
         path = "/".join(f"job/{part}" for part in job.split("/"))
         with httpx.Client(timeout=TIMEOUT) as client:
             res = client.post(
@@ -352,23 +347,32 @@ class LiveJenkins:
             body = info.json() or {}
             last = body.get("lastBuild") or {}
             # A parameterized job rejects /build. Staging ACTION is Build & Deploy, not Build alone.
-            sent = dict(params or {})
+            # Start from the job defaults, then let the release override TAG and BRANCH.
+            sent: dict[str, str] = {}
+            defined: set[str] = set()
             staging = "dev-deploy" in job.lower() or "staging-deploy" in job.lower()
-            if not sent:
-                for prop in body.get("property") or []:
-                    for definition in prop.get("parameterDefinitions") or []:
-                        name = definition.get("name") or ""
-                        choices = definition.get("choices") or []
-                        value = (definition.get("defaultParameterValue") or {}).get("value")
-                        if staging:
-                            build_and_deploy = next(
-                                (choice for choice in choices if re.search(r"build\s*(?:&|and)\s*deploy", str(choice), re.I)),
-                                "",
-                            )
-                            if build_and_deploy:
-                                value = build_and_deploy
-                        if name and value not in (None, ""):
-                            sent[name] = str(value)
+            for prop in body.get("property") or []:
+                for definition in prop.get("parameterDefinitions") or []:
+                    name = definition.get("name") or ""
+                    if not name:
+                        continue
+                    defined.add(name)
+                    choices = definition.get("choices") or []
+                    value = (definition.get("defaultParameterValue") or {}).get("value")
+                    if staging:
+                        build_and_deploy = next(
+                            (choice for choice in choices if re.search(r"build\s*(?:&|and)\s*deploy", str(choice), re.I)),
+                            "",
+                        )
+                        if build_and_deploy:
+                            value = build_and_deploy
+                    if value not in (None, ""):
+                        sent[name] = str(value)
+            for key, value in (params or {}).items():
+                if value in (None, "") or key not in {"TAG", "BRANCH"}:
+                    continue
+                if not defined or key in defined:
+                    sent[key] = str(value)
             endpoint = "buildWithParameters" if sent else "build"
             res = client.post(f"{self._base()}/{path}/{endpoint}", headers=headers, data=sent or None)
             if res.status_code not in {200, 201, 302, 303}:
