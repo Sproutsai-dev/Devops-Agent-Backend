@@ -120,6 +120,10 @@ def test_full_release_updates_every_prod_job_then_passes_tag_and_branch():
     data = r.start_prompt("Run the production release for 0.01.29", admin())
     data = r.approve(data["run"]["run_id"], admin(), plan_hash_value=data["run"]["plan"]["hash"])
     assert data["run"]["state"] == "succeeded"
+    plan = data["run"]["plan"]
+    # Scripts still receive the versioned ACR tag. Jenkins prod jobs deploy GOLD.
+    assert plan["tag"] == "release-0.01.29"
+    assert plan["deploy_tag"] == "GOLD"
     builds = r.store.find("jenkins_builds")
     jobs = [b["job"] for b in builds]
     assert "production/SproutsBackend-Prod-Deploy" in jobs
@@ -129,10 +133,10 @@ def test_full_release_updates_every_prod_job_then_passes_tag_and_branch():
     assert "production/Sprouts-GTM-Backend-Prod-Deploy" not in jobs
     assert "Release/Prod-Deployments-Trigger" not in jobs
     for build in builds:
-        assert build["params"].get("TAG") == "release-0.01.29"
+        assert build["params"].get("TAG") == "GOLD"
         assert build["params"].get("BRANCH") == "release/0.01.29"
     for job in jobs:
-        assert r.world.jenkins.jobs[job]["tag"] == "release-0.01.29"
+        assert r.world.jenkins.jobs[job]["tag"] == "GOLD"
 
 
 def test_parameter_default_is_a_valid_tag_line():
