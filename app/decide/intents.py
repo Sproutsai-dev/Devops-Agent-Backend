@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 
 WRITE_INTENTS = frozenset({"deploy", "release", "containers", "remediate", "operate"})
-READ_INTENTS = frozenset({"logs", "metrics", "azure", "health", "jenkins_read", "cost", "ssh", "edge"})
+READ_INTENTS = frozenset({"logs", "metrics", "azure", "health", "jenkins_read", "cost", "cost_review", "ssh", "edge"})
 
 LABELS = {
     "deploy": "Deploy",
@@ -25,6 +25,7 @@ LABELS = {
     "health": "Check service health",
     "jenkins_read": "Read a Jenkins build",
     "cost": "Azure cost",
+    "cost_review": "Review Azure cost and VM usage, and recommend savings",
     "ssh": "Run a command on a server",
     "edge": "Ask the sub-agent on a server",
     "operate": "Run the operation you asked for (create, change, delete, clean up)",
@@ -35,6 +36,9 @@ LABELS = {
 # a bare verb asks first; a verb with a named object ("clear the redis cache") is a clear operation.
 _OPERATE_VERB = r"\b(create|delete|remove|drop|truncate|insert|update|upgrade|install|uninstall|scale|resize|kill|clean ?up|clear|purge|prune|rotate|reboot|enable|disable|mount|unmount|apply|rename|modify|grant|revoke|flush|reload|chmod|chown|add)\b"
 _OPERATE_OBJECT = r"\b(database|db|table|collection|index|cache|redis|mongo|postgres|mysql|nginx|config|cron|crontab|file|folder|directory|disk|volume|image|images|user|users|permission|permissions|package|certificate|cert|firewall|port|process|pid|vm|server|node|replica|replicas|queue|topic|bucket|secret rotation|log files?|logs folder|swap)\b"
+
+_SAVE = r"\b(reduc\w*|cut|cutting|lower|lowering|optimi[sz]\w*|sav(e|es|ing|ings)|estimat\w*|recommend\w*|report)\b"
+_MONEY = r"\b(cost|costs|spend|spending|bill|billing|cloud cost|pricing|price)\b"
 
 _SIGNALS: dict[str, list[tuple[str, int]]] = {
     "deploy": [(r"\b(deploy|deploying|redeploy|re-deploy|rollout|roll out)\b", 60), (r"\b(run|build|trigger) (it|that|this|the job|the pipeline) again\b|\bagain with\b", 50)],
@@ -47,6 +51,12 @@ _SIGNALS: dict[str, list[tuple[str, int]]] = {
     "health": [(r"\b(health|healthy|status|is (it|\w+) (up|down))\b", 45)],
     "jenkins_read": [(r"\bbuild\s*#?\s*\d{1,8}\b", 50), (r"\b(console|failed build|which tests?|why did the build)\b", 30), (r"\bjenkins\b", 25)],
     "cost": [(r"\b(cost|spend|spending|bill|billing)\b", 60)],
+    # "a report to reduce the cost", "estimate savings", "rightsize the VMs", "idle or unused resources".
+    "cost_review": [
+        (_SAVE + r"[\s\S]{0,120}" + _MONEY, 90),
+        (_MONEY + r"[\s\S]{0,120}" + _SAVE, 90),
+        (r"\b(right-?siz\w*|underutili[sz]ed|over-?provisioned|idle (vms?|resources|machines)|unused resources|finops)\b", 85),
+    ],
     "ssh": [(r"\b(ssh|sign in to|log ?in to|connect to)\b", 70), (r"\b(docker ps|df -h|disk|free -m|uptime|inode|listening ports)\b", 45)],
     "edge": [(r"\b(sub-agent|subagent)\b", 80)],
     "operate": [(_OPERATE_VERB, 45), (_OPERATE_VERB + r"[\s\S]{0,60}" + _OPERATE_OBJECT, 25)],
@@ -90,6 +100,11 @@ def score_intents(text: str, names_target: bool = False) -> list[IntentScore]:
         for intent in ("logs", "metrics", "health", "ssh", "azure"):
             if intent in scores:
                 scores[intent] = max(0, scores[intent] - 40)
+    # A savings review reads Azure, cost and usage metrics together; those words are its inputs, not separate asks.
+    if scores.get("cost_review", 0) >= 85:
+        for intent in ("metrics", "azure", "cost", "health", "reply", "logs"):
+            if intent in scores:
+                scores[intent] = max(0, scores[intent] - 70)
     # "Azure cost" is a cost question; the word Azure only names where the cost comes from.
     if "cost" in scores and "azure" in scores:
         scores["azure"] = max(0, scores["azure"] - 40)

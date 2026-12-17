@@ -217,3 +217,30 @@ def test_ssh_tier_rules(command, tier):
     from app.decide.planner import ssh_tier
 
     assert ssh_tier(command)[0] == tier
+
+
+# Cost review: savings questions join Azure, cost and 90 days of VM usage in one read -----------------
+
+
+@pytest.mark.parametrize(
+    "question,days",
+    [
+        ("analyze full azure resource and our vm usage cpu metrics and memore metrics of last 90 days from grafana based on this provide a cost estimation report to reduce the cost of the azure", "90"),
+        ("how can we reduce our azure bill", "90"),
+        ("find underutilized vms over the last 30 days", "30"),
+        ("cost saving recommendations for the last 3 months", "90"),
+    ],
+)
+def test_cost_review_is_one_read(question, days):
+    service = DecisionService(store=MemoryDocStore(), providers=mock_providers(), model=None, saver=InMemorySaver())
+    d = service.decide("cr-1", question, {"user_id": "admin-1", "role": "admin", "email": "a@example.com"})
+    assert d["intent"] == "cost_review" and d["confidence"] == 100
+    assert d["kind"] == "plan", d
+    assert [s["tool"] for s in d["steps"]] == ["azure.cost_review"]
+    assert d["steps"][0]["tier"] == "T0" and d["steps"][0]["args"]["days"] == days
+    assert d["needs_approval"] is False
+
+
+def test_plain_cost_and_metrics_questions_keep_their_intents():
+    assert decide_intent("what is the azure cost this month").intent == "cost"
+    assert decide_intent("show cpu and memory for sprouts backend").intent == "metrics"

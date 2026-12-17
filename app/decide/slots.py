@@ -20,7 +20,7 @@ from app.registry.schema import Service, ServiceRegistry
 
 logger = logging.getLogger(__name__)
 
-Intent = Literal["deploy", "release", "logs", "metrics", "azure", "health", "jenkins_read", "ssh", "containers", "cost", "edge", "remediate", "reply", "other"]
+Intent = Literal["deploy", "release", "logs", "metrics", "azure", "health", "jenkins_read", "ssh", "containers", "cost", "cost_review", "edge", "remediate", "reply", "other"]
 Env = Literal["dev", "staging", "prod", "cp_prod", "preprod", "none"]
 
 _QUESTION_START = re.compile(r"^\s*(what|which|where|why|how|who|when|show|list|tell|can you tell|do you know)\b")
@@ -216,7 +216,7 @@ def history_messages(turns: list[dict[str, Any]]):
 
 MODEL_TIMEOUT = float(os.environ.get("DECIDE_MODEL_TIMEOUT", "8"))
 _REFERS = re.compile(r"\b(it|its|that|this|those|them|same|again|previous|last one|above|earlier)\b", re.I)
-_NO_SERVICE_NEEDED = {"azure", "cost", "jenkins_read", "ssh", "containers", "edge", "reply", "remediate"}
+_NO_SERVICE_NEEDED = {"azure", "cost", "cost_review", "jenkins_read", "ssh", "containers", "edge", "reply", "remediate"}
 _pool = None
 
 

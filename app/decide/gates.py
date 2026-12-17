@@ -108,7 +108,7 @@ def register(run_id: str, decision: dict[str, Any], principal: dict[str, Any], s
 
 
 FOLLOWUP_READS = frozenset(
-    {"logs.search", "prom.query", "grafana.query", "obs.service_health", "jenkins.query", "vm.status", "vm.inspect", "vm.ssh", "azure.health", "cost.query"}
+    {"logs.search", "prom.query", "grafana.query", "obs.service_health", "jenkins.query", "vm.status", "vm.inspect", "vm.ssh", "azure.health", "azure.cost_review", "cost.query"}
 )
 MAX_FOLLOWUP_ROUNDS = 3
 MAX_RUN_STEPS = 20

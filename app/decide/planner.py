@@ -32,6 +32,7 @@ TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
     "health": frozenset({"obs.service_health", "prom.query"}),
     "azure": frozenset({"azure.health"}),
     "cost": frozenset({"cost.query"}),
+    "cost_review": frozenset({"azure.cost_review"}),
     "jenkins_read": frozenset({"jenkins.query"}),
     "ssh": frozenset({"vm.ssh", "vm.status", "vm.inspect"}),
     "containers": frozenset({"vm.containers", "vm.status"}),
@@ -378,6 +379,28 @@ class Planner:
         chosen = self._settle(res, intent)
         self._bind("resource_group", chosen.name, self.resolutions[-1].rule)
         return [{"tool": "azure.health", "tier": "T0", "args": {"group": chosen.name}}]
+
+    def _cost_review(self, intent: str) -> list[dict[str, Any]]:
+        """One read that joins the Azure inventory, VM sizes and prices, actual cost, and host CPU and memory
+        over the window asked for (90 days when none is named). It changes nothing; the console writes the report."""
+        q = self.slots.question.lower()
+        days = 90
+        span = re.search(r"\b(\d{1,3})\s*(days?|d)\b", q)
+        months = re.search(r"\b(\d{1,2})\s*months?\b", q)
+        if span:
+            days = int(span.group(1))
+        elif months:
+            days = int(months.group(1)) * 30
+        days = max(1, min(days, 365))
+        args: dict[str, str] = {"days": str(days), "pdf": "yes"}
+        group = self._bound("resource_group")
+        if group and re.search(r"\b(that|this|same) (group|resource group)\b", q):
+            args["group"] = group.get("name", "")
+        self.resolutions.append(
+            Resolution("window", "pick", 100, "named" if (span or months) else "default_90_days",
+                       Candidate(f"{days} days", 100, "the window the question named" if (span or months) else "no window named, so the last 90 days"), [])
+        )
+        return [{"tool": "azure.cost_review", "tier": "T0", "args": args}]
 
     def _cost(self, intent: str) -> list[dict[str, Any]]:
         month = re.search(r"\b(20\d\d-\d\d)\b", self.slots.question)
