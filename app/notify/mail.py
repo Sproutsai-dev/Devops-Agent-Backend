@@ -1,11 +1,13 @@
-"""Amazon SES API send. SMTP secrets are not read. Key values are never logged."""
+"""Amazon SES send. The API key on this vault cannot call ses:SendEmail, so SMTP is used first. Values are never logged."""
 
 from __future__ import annotations
 
 import logging
 import os
+import smtplib
+from email.message import EmailMessage
 
-from app.secrets.vault import get_cred_from_voult
+from app.secrets.vault import get_cred_from_voult, load_azure_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -14,10 +16,13 @@ _KEY_NAMES = ("nlp-AWS-ACCESS-KEY-ID", "sw-AWS-KEY")
 _SECRET_NAMES = ("nlp-AWS-ACCESS-SECRET-KEY", "sw-AWS-SECRET")
 _DEFAULT_FROM = "no-reply@sproutsai.com"
 _DEFAULT_REGION = "us-east-1"
+_SMTP_HOST = "email-smtp.us-east-1.amazonaws.com"
+_SMTP_PORT = 465
 
 
 def _vault_value(names: tuple[str, ...]) -> tuple[str, str]:
     """First Key Vault value among exact names. Returns (value, secret name)."""
+    load_azure_credentials()
     if not (os.environ.get("AZURE_CLIENT_ID") or os.environ.get("AZURE_TENANT_ID")):
         return "", ""
     for name in names:
@@ -48,28 +53,77 @@ def ses_credentials() -> dict[str, str]:
     }
 
 
+def smtp_credentials() -> dict[str, str]:
+    """SES SMTP user and password. Environment wins, then Key Vault. Values are not logged."""
+    user = (os.environ.get("SES_SMTP_USER") or "").strip()
+    password = (os.environ.get("SES_SMTP_PASSWORD") or "").strip()
+    source = "environment" if user and password else ""
+    if not user or not password:
+        # Same secret names the product mailer uses, including the staging prefix.
+        from app.secrets.vault import vault
+
+        found_user, user_name = vault.read_vault("SES-SMTP-USER-NAME")
+        found_password, _password_name = vault.read_vault("SES-SMTP-PASSWORD")
+        user = (found_user or "").strip()
+        password = (found_password or "").strip()
+        source = user_name or ""
+    return {
+        "user": user,
+        "password": password,
+        "host": (os.environ.get("SES_SMTP_HOST") or _SMTP_HOST).strip(),
+        "port": _SMTP_PORT,
+        "source": source,
+    }
+
+
 def log_ses_status() -> None:
-    """One startup line. SMTP host, user, password, from, and port are not checked."""
+    """One startup line. The SMTP user and password are not included."""
+    smtp = smtp_credentials()
+    sender = (os.environ.get("SES_FROM") or _DEFAULT_FROM).strip()
+    if smtp["user"] and smtp["password"]:
+        logger.info("ses smtp ready host=%s from=%s credentials=%s", smtp["host"], sender, smtp["source"])
+        return
     creds = ses_credentials()
     if creds["access_key"] and creds["secret_key"]:
         logger.info(
-            "ses ready region=%s from=%s credentials=%s",
+            "ses api ready region=%s from=%s credentials=%s",
             creds["region"],
             creds["sender"],
             creds["source"],
         )
         return
-    logger.info("ses missing reason=AWS access key is not in the environment or Key Vault")
+    logger.info("ses missing reason=SMTP credentials and the AWS access key are not available")
+
+
+def _send_smtp(smtp: dict[str, str], sender: str, to: str, subject: str, text: str) -> None:
+    """SES SMTP on port 465. The same host the product mailer uses."""
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = to
+    message["Subject"] = subject
+    message.set_content(text)
+    try:
+        with smtplib.SMTP_SSL(smtp["host"], int(smtp["port"]), timeout=20) as client:
+            client.login(smtp["user"], smtp["password"])
+            client.send_message(message)
+    except smtplib.SMTPException:
+        logger.info("mail smtp failed error=SMTPException")
+        raise RuntimeError("Amazon SES did not accept the message")
 
 
 def send_mail(to: str, subject: str, text: str) -> None:
-    """Send one plain-text message with the SES API. Raises when SES is not configured."""
+    """Send one plain-text message. SMTP is used when those credentials exist."""
+    sender = (os.environ.get("SES_FROM") or _DEFAULT_FROM).strip()
+    smtp = smtp_credentials()
+    # The IAM user in this vault cannot call ses:SendEmail. SMTP can.
+    if smtp["user"] and smtp["password"] and sender:
+        _send_smtp(smtp, sender, to, subject, text)
+        return
     creds = ses_credentials()
     if not creds["access_key"] or not creds["secret_key"] or not creds["sender"]:
         raise RuntimeError("Amazon SES is not configured")
     import boto3
 
-    # The SES API uses the IAM key. It does not use the SMTP username or password.
     client = boto3.client(
         "ses",
         region_name=creds["region"],

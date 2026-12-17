@@ -7,8 +7,10 @@ Secret values are read through the vault helper and never logged.
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
+import subprocess
 import time
 from typing import Any, Optional
 
@@ -419,21 +421,26 @@ class LiveACR:
         return
 
     def _tags(self, repo: str) -> list[dict[str, Any]]:
-        token = _arm_token()
-        sub = _secret("AZURE_SUBSCRIPTION_ID")
-        rg = _secret("AZURE_ACR_RESOURCE_GROUP")
         registry = _secret("AZURE_ACR_NAME")
-        if not token or not sub or not rg or not registry:
-            raise RuntimeError("ACR is not connected (AZURE_ACR_NAME / AZURE_ACR_RESOURCE_GROUP)")
-        with httpx.Client(timeout=TIMEOUT) as client:
-            res = client.post(
-                f"https://management.azure.com/subscriptions/{sub}/resourceGroups/{rg}"
-                f"/providers/Microsoft.ContainerRegistry/registries/{registry}/listTags"
-                f"?api-version=2019-05-01&repository={repo}",
-                headers={"Authorization": f"Bearer {token}"},
+        if not registry or not re.fullmatch(r"[A-Za-z0-9.-]+", registry):
+            return []
+        if not re.fullmatch(r"[A-Za-z0-9._/-]+", repo or ""):
+            return []
+        # The signed-in Azure account finds this registry in its own resource group.
+        try:
+            raw = subprocess.check_output(
+                ["az", "acr", "repository", "show-tags", "-n", registry, "--repository", repo, "-o", "json"],
+                text=True,
+                timeout=30,
+                stderr=subprocess.DEVNULL,
             )
-        res.raise_for_status()
-        return (res.json() or {}).get("tags") or []
+        except (subprocess.SubprocessError, OSError):
+            return []
+        try:
+            names = json.loads(raw) if raw.strip().startswith("[") else []
+        except json.JSONDecodeError:
+            return []
+        return [{"name": item} for item in names if isinstance(item, str)]
 
     def list_tags(self, repo: str) -> list[str]:
         try:
