@@ -1,0 +1,2252 @@
+{
+ "version": 1,
+ "description": "100 scenarios for the DevOps agent decision service, gates, follow-up loop, fix loop and API. Run with RUN_SCENARIOS=1 pytest tests/test_scenarios_100.py",
+ "scenarios": [
+  {
+   "id": "S001",
+   "area": "intent",
+   "title": "Prod deploy is a clear deploy",
+   "type": "intent",
+   "question": "deploy sprouts backend prod",
+   "expect": {
+    "intent": "deploy",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S002",
+   "area": "intent",
+   "title": "Grafana error logs are a log read",
+   "type": "intent",
+   "question": "Find the error logs of sprouts backend from Grafana",
+   "expect": {
+    "intent": "logs",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S003",
+   "area": "intent",
+   "title": "Plain question has no tool words",
+   "type": "intent",
+   "question": "what is the patch branch",
+   "expect": {
+    "intent": "other",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S004",
+   "area": "intent",
+   "title": "Negated deploy stays a log read",
+   "type": "intent",
+   "question": "do not deploy, just show the logs for gtm backend",
+   "expect": {
+    "intent": "logs",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S005",
+   "area": "intent",
+   "title": "Read plus write asks first",
+   "type": "intent",
+   "question": "check logs and restart sproutsbackend",
+   "expect": {
+    "confidence_below": 100
+   }
+  },
+  {
+   "id": "S006",
+   "area": "intent",
+   "title": "Logs and metrics together are one compound read",
+   "type": "intent",
+   "question": "show logs and metrics for sprouts backend",
+   "expect": {
+    "confidence": 100,
+    "intents_include": [
+     "logs",
+     "metrics"
+    ]
+   }
+  },
+  {
+   "id": "S007",
+   "area": "intent",
+   "title": "How-to question about deploys is not a deploy",
+   "type": "intent",
+   "question": "how do I deploy sprouts backend",
+   "expect": {
+    "intent_not": "deploy"
+   }
+  },
+  {
+   "id": "S008",
+   "area": "intent",
+   "title": "Restart with a named target is a container action",
+   "type": "intent",
+   "question": "restart sproutsbackend",
+   "expect": {
+    "intent": "containers",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S009",
+   "area": "intent",
+   "title": "Fix the last failure is remediation",
+   "type": "intent",
+   "question": "fix the last failure",
+   "expect": {
+    "intent": "remediate",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S010",
+   "area": "intent",
+   "title": "SSH and disk check is an SSH question",
+   "type": "intent",
+   "question": "ssh into sprouts-prod-app and check disk",
+   "expect": {
+    "intent": "ssh",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S011",
+   "area": "intent",
+   "title": "Failed build number is a Jenkins read",
+   "type": "intent",
+   "question": "why did build 1234 fail",
+   "expect": {
+    "intent": "jenkins_read",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S012",
+   "area": "intent",
+   "title": "Explain the attached report is a plain answer",
+   "type": "intent",
+   "question": "explain the attached report",
+   "expect": {
+    "intent": "reply",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S013",
+   "area": "intent",
+   "title": "Patch release is a release workflow",
+   "type": "intent",
+   "question": "run a patch release",
+   "expect": {
+    "intent": "release",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S014",
+   "area": "intent",
+   "title": "Sub-agent request goes to the edge agent",
+   "type": "intent",
+   "question": "ask the sub-agent on sprouts-prod-app why nginx failed",
+   "expect": {
+    "intent": "edge",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S015",
+   "area": "intent",
+   "title": "Clearing a cache is a general operation",
+   "type": "intent",
+   "question": "clear the redis cache on sprouts-prod-app",
+   "expect": {
+    "intent": "operate",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S016",
+   "area": "intent",
+   "title": "Killing a stuck process is a general operation",
+   "type": "intent",
+   "question": "kill the stuck process on sprouts-test-app",
+   "expect": {
+    "intent": "operate",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S017",
+   "area": "intent",
+   "title": "Truncating a table is a general operation",
+   "type": "intent",
+   "question": "truncate the sessions table on sprouts-prod-db",
+   "expect": {
+    "intent": "operate",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S018",
+   "area": "intent",
+   "title": "A bare change verb asks before acting",
+   "type": "intent",
+   "question": "install htop",
+   "expect": {
+    "intent": "operate",
+    "confidence_below": 100
+   }
+  },
+  {
+   "id": "S019",
+   "area": "intent",
+   "title": "A question about a failed delete is not a change",
+   "type": "intent",
+   "question": "why did the delete of old images fail",
+   "expect": {
+    "intent_not": "operate"
+   }
+  },
+  {
+   "id": "S020",
+   "area": "intent",
+   "title": "Container workflow beats the general operation",
+   "type": "intent",
+   "question": "stop and remove the nginx container on sprouts-prod-app",
+   "expect": {
+    "intent": "containers",
+    "confidence": 100
+   }
+  },
+  {
+   "id": "S021",
+   "area": "decision",
+   "title": "Admin staging deploy is planned at 100 without approval",
+   "type": "decide",
+   "question": "deploy sprouts backend to staging",
+   "role": "admin",
+   "expect": {
+    "kind": "plan",
+    "confidence": 100,
+    "tools": [
+     "jenkins.build",
+     "obs.verify_release"
+    ],
+    "job": "software-stack-pipelines/SproutsBackend-Dev-Deploy",
+    "needs_approval": false
+   }
+  },
+  {
+   "id": "S022",
+   "area": "decision",
+   "title": "Member staging deploy waits for an admin",
+   "type": "decide",
+   "question": "deploy sprouts backend to staging",
+   "role": "member",
+   "expect": {
+    "kind": "plan",
+    "needs_approval": true
+   }
+  },
+  {
+   "id": "S023",
+   "area": "decision",
+   "title": "Prod deploy without a tag asks for the tag",
+   "type": "decide",
+   "question": "deploy sprouts backend prod",
+   "role": "admin",
+   "expect": {
+    "kind": "choice",
+    "choice_kind": "tag",
+    "confidence_below": 100,
+    "option_names_include": [
+     "Keep the tag already set on the job"
+    ]
+   }
+  },
+  {
+   "id": "S024",
+   "area": "decision",
+   "title": "Prod deploy with a tag in ACR is exact",
+   "type": "decide",
+   "question": "deploy sprouts backend prod 0.01.28.06",
+   "role": "admin",
+   "expect": {
+    "kind": "plan",
+    "step0_args": {
+     "tag": "0.01.28.06"
+    },
+    "needs_approval": false
+   }
+  },
+  {
+   "id": "S025",
+   "area": "decision",
+   "title": "Error logs use the registry Loki labels",
+   "type": "decide",
+   "question": "show the error logs for sprouts backend",
+   "role": "admin",
+   "expect": {
+    "kind": "plan",
+    "tools": [
+     "logs.search"
+    ],
+    "step0_args": {
+     "container": "sproutsbackend",
+     "app": "sprouts-prod"
+    },
+    "step0_has_args": [
+     "datasource_uid"
+    ]
+   }
+  },
+  {
+   "id": "S026",
+   "area": "decision",
+   "title": "Service without Loki labels replies instead of guessing",
+   "type": "decide",
+   "question": "show logs for resume match",
+   "role": "admin",
+   "expect": {
+    "kind": "reply",
+    "reply_contains": "Loki labels"
+   }
+  },
+  {
+   "id": "S027",
+   "area": "decision",
+   "title": "Mixed question offers an intent choice with a plain answer option",
+   "type": "decide",
+   "question": "check logs and restart sproutsbackend",
+   "role": "admin",
+   "expect": {
+    "kind": "choice",
+    "choice_kind": "intent",
+    "option_names_include": [
+     "reply"
+    ]
+   }
+  },
+  {
+   "id": "S028",
+   "area": "decision",
+   "title": "Plain question is delegated read-only",
+   "type": "decide",
+   "question": "what is the patch branch",
+   "role": "admin",
+   "expect": {
+    "kind": "delegate",
+    "writes": false
+   }
+  },
+  {
+   "id": "S029",
+   "area": "decision",
+   "title": "Fix with nothing failed replies",
+   "type": "decide",
+   "question": "fix it",
+   "role": "admin",
+   "expect": {
+    "kind": "reply"
+   }
+  },
+  {
+   "id": "S030",
+   "area": "decision",
+   "title": "Cache clear is delegated as an operation with writes",
+   "type": "decide",
+   "question": "clear the redis cache on sprouts-prod-app",
+   "role": "member",
+   "expect": {
+    "kind": "delegate",
+    "intent": "operate",
+    "writes": true,
+    "allowed_tools_include": [
+     "vm.ssh"
+    ]
+   }
+  },
+  {
+   "id": "S031",
+   "area": "decision",
+   "title": "Operation names its server",
+   "type": "decide",
+   "question": "delete old log files on sprouts-test-db",
+   "role": "admin",
+   "expect": {
+    "kind": "delegate",
+    "intent": "operate",
+    "machine": "sprouts-test-db"
+   }
+  },
+  {
+   "id": "S032",
+   "area": "decision",
+   "title": "SSH question is delegated to the named server",
+   "type": "decide",
+   "question": "ssh into sprouts-prod-app and check disk",
+   "role": "admin",
+   "expect": {
+    "kind": "delegate",
+    "intent": "ssh",
+    "machine": "sprouts-prod-app"
+   }
+  },
+  {
+   "id": "S033",
+   "area": "decision",
+   "title": "Cost question reads cost for the month named",
+   "type": "decide",
+   "question": "what was the azure cost in 2026-11",
+   "role": "admin",
+   "expect": {
+    "kind": "plan",
+    "tools": [
+     "cost.query"
+    ],
+    "step0_args": {
+     "month": "2026-11"
+    }
+   }
+  },
+  {
+   "id": "S034",
+   "area": "decision",
+   "title": "Azure question without a group reads the subscription",
+   "type": "decide",
+   "question": "list azure resource groups",
+   "role": "admin",
+   "expect": {
+    "kind": "plan",
+    "tools": [
+     "azure.health"
+    ]
+   }
+  },
+  {
+   "id": "S035",
+   "area": "decision",
+   "title": "Failed build question reads the console, never builds",
+   "type": "decide",
+   "question": "why did build 1234 fail",
+   "role": "admin",
+   "expect": {
+    "kind": "plan",
+    "tools": [
+     "jenkins.query"
+    ],
+    "step0_args": {
+     "build": "1234"
+    },
+    "no_tool": "jenkins.build"
+   }
+  },
+  {
+   "id": "S036",
+   "area": "decision",
+   "title": "Compound read plans every read",
+   "type": "decide",
+   "question": "show error logs and cpu metrics for sprouts backend",
+   "role": "admin",
+   "expect": {
+    "kind": "plan",
+    "tools_include": [
+     "logs.search",
+     "prom.query"
+    ],
+    "all_reads": true
+   }
+  },
+  {
+   "id": "S037",
+   "area": "decision",
+   "title": "Sub-agent question stays read-only",
+   "type": "decide",
+   "question": "ask the sub-agent on sprouts-prod-app why nginx failed",
+   "role": "admin",
+   "expect": {
+    "kind": "delegate",
+    "intent": "edge",
+    "writes": false
+   }
+  },
+  {
+   "id": "S038",
+   "area": "decision",
+   "title": "Explain request is delegated with no tools",
+   "type": "decide",
+   "question": "explain the attached report",
+   "role": "admin",
+   "expect": {
+    "kind": "delegate",
+    "writes": false,
+    "allowed_tools_empty": true
+   }
+  },
+  {
+   "id": "S039",
+   "area": "decision",
+   "title": "Grafana down gives a reply, not a guess",
+   "type": "decide",
+   "question": "show error logs for sprouts backend",
+   "role": "admin",
+   "datasource_down": true,
+   "expect": {
+    "kind": "reply",
+    "reply_contains": "not answering"
+   }
+  },
+  {
+   "id": "S040",
+   "area": "decision",
+   "title": "Same client turn returns the same decision",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend to staging",
+     "role": "admin",
+     "chat": "idem",
+     "turn": "t1",
+     "as": "a"
+    },
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend to staging",
+     "role": "admin",
+     "chat": "idem",
+     "turn": "t1",
+     "as": "b"
+    },
+    {
+     "op": "same_id",
+     "a": "a",
+     "b": "b"
+    }
+   ]
+  },
+  {
+   "id": "S041",
+   "area": "choices",
+   "title": "Answering the tag choice gives a plan",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod",
+     "role": "member",
+     "chat": "ch1",
+     "as": "d",
+     "expect": {
+      "kind": "choice"
+     }
+    },
+    {
+     "op": "choose",
+     "from": "d",
+     "option": 0,
+     "role": "member",
+     "chat": "ch1",
+     "as": "p",
+     "expect": {
+      "kind": "plan",
+      "confidence": 100,
+      "step0_tool": "jenkins.set_tag",
+      "needs_approval": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S042",
+   "area": "choices",
+   "title": "A choice is answered only once",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod",
+     "role": "admin",
+     "chat": "ch2",
+     "as": "d"
+    },
+    {
+     "op": "choose",
+     "from": "d",
+     "option": 0,
+     "role": "admin",
+     "chat": "ch2",
+     "as": "p"
+    },
+    {
+     "op": "choose",
+     "from": "d",
+     "option": 0,
+     "role": "admin",
+     "chat": "ch2",
+     "expect": {
+      "raises": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S043",
+   "area": "choices",
+   "title": "A member cannot answer someone else's choice",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod",
+     "role": "admin",
+     "chat": "ch3",
+     "as": "d"
+    },
+    {
+     "op": "choose",
+     "from": "d",
+     "option": 0,
+     "role": "member",
+     "chat": "ch3",
+     "expect": {
+      "raises": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S044",
+   "area": "choices",
+   "title": "A cancelled choice cannot be answered",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod",
+     "role": "admin",
+     "chat": "ch5",
+     "as": "d"
+    },
+    {
+     "op": "cancel",
+     "from": "d",
+     "role": "admin",
+     "chat": "ch5"
+    },
+    {
+     "op": "choose",
+     "from": "d",
+     "option": 0,
+     "role": "admin",
+     "chat": "ch5",
+     "expect": {
+      "raises": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S045",
+   "area": "choices",
+   "title": "A follow-up deploy uses the bound job",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod 0.01.28.06",
+     "role": "admin",
+     "chat": "ch6"
+    },
+    {
+     "op": "decide",
+     "question": "deploy it again",
+     "role": "admin",
+     "chat": "ch6",
+     "as": "d",
+     "expect": {
+      "kind": "plan",
+      "rule": {
+       "jenkins_job": "bound"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "S046",
+   "area": "choices",
+   "title": "Follow-up logs use the bound service",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod 0.01.28.06",
+     "role": "admin",
+     "chat": "ch7"
+    },
+    {
+     "op": "decide",
+     "question": "show me the error logs",
+     "role": "admin",
+     "chat": "ch7",
+     "as": "d",
+     "expect": {
+      "kind": "plan",
+      "step0_args": {
+       "container": "sproutsbackend"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "S047",
+   "area": "choices",
+   "title": "Answering a choice is remembered",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod",
+     "role": "admin",
+     "chat": "ch8",
+     "as": "d"
+    },
+    {
+     "op": "choose",
+     "from": "d",
+     "option": 0,
+     "role": "admin",
+     "chat": "ch8"
+    },
+    {
+     "op": "memory_saved",
+     "from": "d",
+     "option": 0,
+     "picks": 1
+    }
+   ]
+  },
+  {
+   "id": "S048",
+   "area": "choices",
+   "title": "Memory breaks a near tie",
+   "type": "memory",
+   "records": [
+    [
+     "jenkins_job",
+     "deploy sprouts api prod",
+     "job-a"
+    ],
+    [
+     "jenkins_job",
+     "deploy sprouts api prod",
+     "job-a"
+    ],
+    [
+     "jenkins_job",
+     "deploy sprouts api prod",
+     "job-a"
+    ]
+   ],
+   "candidates": [
+    [
+     "job-a",
+     70
+    ],
+    [
+     "job-b",
+     60
+    ]
+   ],
+   "question": "deploy sprouts api prod",
+   "expect": {
+    "outcome": "pick",
+    "chosen": "job-a",
+    "rule": "learned_preference"
+   }
+  },
+  {
+   "id": "S049",
+   "area": "choices",
+   "title": "Memory never makes a weak match certain",
+   "type": "memory",
+   "records": [
+    [
+     "jenkins_job",
+     "deploy sprouts api prod",
+     "job-a"
+    ],
+    [
+     "jenkins_job",
+     "deploy sprouts api prod",
+     "job-a"
+    ],
+    [
+     "jenkins_job",
+     "deploy sprouts api prod",
+     "job-a"
+    ]
+   ],
+   "candidates": [
+    [
+     "job-a",
+     20
+    ],
+    [
+     "job-b",
+     10
+    ]
+   ],
+   "question": "deploy sprouts api prod",
+   "expect": {
+    "outcome": "ask"
+   }
+  },
+  {
+   "id": "S050",
+   "area": "choices",
+   "title": "Memory ignores unrelated words",
+   "type": "memory",
+   "records": [
+    [
+     "jenkins_job",
+     "deploy sprouts api prod",
+     "job-a"
+    ]
+   ],
+   "candidates": [
+    [
+     "job-a",
+     70
+    ],
+    [
+     "job-b",
+     60
+    ]
+   ],
+   "question": "grafana dashboards",
+   "expect": {
+    "outcome": "ask"
+   }
+  },
+  {
+   "id": "S051",
+   "area": "plans",
+   "title": "Read-only question refuses a deploy step",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "what is the patch branch",
+     "role": "admin",
+     "chat": "p1",
+     "as": "d"
+    },
+    {
+     "op": "submit",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "jenkins.build",
+       "job": "production/SproutsBackend-Prod-Deploy"
+      }
+     ],
+     "expect": {
+      "ok": false
+     }
+    },
+    {
+     "op": "submit",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "release.branch"
+      }
+     ],
+     "expect": {
+      "ok": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S052",
+   "area": "plans",
+   "title": "Operation accepts a tiered write and marks it for approval",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "clear the redis cache on sprouts-prod-app",
+     "role": "member",
+     "chat": "p2",
+     "as": "d"
+    },
+    {
+     "op": "submit",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "vm.ssh",
+       "args": {
+        "machine": "$machine",
+        "command": "redis-cli FLUSHALL"
+       }
+      }
+     ],
+     "expect": {
+      "ok": true
+     }
+    },
+    {
+     "op": "get",
+     "from": "d",
+     "expect": {
+      "needs_approval": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S053",
+   "area": "plans",
+   "title": "Operation refuses chained commands",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "delete old log files on sprouts-test-db",
+     "role": "admin",
+     "chat": "p3",
+     "as": "d"
+    },
+    {
+     "op": "submit",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "vm.ssh",
+       "args": {
+        "machine": "$machine",
+        "command": "rm -rf /var/log/*; reboot"
+       }
+      }
+     ],
+     "expect": {
+      "ok": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "S054",
+   "area": "plans",
+   "title": "SSH plan cannot switch to another server",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "ssh into sprouts-prod-app and check disk",
+     "role": "admin",
+     "chat": "p4",
+     "as": "d"
+    },
+    {
+     "op": "submit",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "vm.ssh",
+       "args": {
+        "machine": "sprouts-test-db",
+        "command": "df -h"
+       }
+      }
+     ],
+     "expect": {
+      "ok": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "S055",
+   "area": "plans",
+   "title": "Admin operation needs no approval",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "clear the redis cache on sprouts-prod-app",
+     "role": "admin",
+     "chat": "p5",
+     "as": "d"
+    },
+    {
+     "op": "submit",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "vm.ssh",
+       "args": {
+        "machine": "$machine",
+        "command": "redis-cli FLUSHALL"
+       }
+      }
+     ],
+     "expect": {
+      "ok": true
+     }
+    },
+    {
+     "op": "get",
+     "from": "d",
+     "expect": {
+      "needs_approval": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "S056",
+   "area": "plans",
+   "title": "Two reads joined by && stay a read",
+   "type": "ssh_tier",
+   "command": "free -m && cat /proc/loadavg",
+   "expect": {
+    "tier": "T0"
+   }
+  },
+  {
+   "id": "S057",
+   "area": "plans",
+   "title": "xargs into docker inspect is a read",
+   "type": "ssh_tier",
+   "command": "docker ps -q | xargs docker inspect --format '{{.Name}} {{json .State}}'",
+   "expect": {
+    "tier": "T0"
+   }
+  },
+  {
+   "id": "S058",
+   "area": "plans",
+   "title": "xargs into a removal is refused",
+   "type": "ssh_tier",
+   "command": "docker ps -q | xargs docker rm",
+   "expect": {
+    "tier": "T3"
+   }
+  },
+  {
+   "id": "S059",
+   "area": "plans",
+   "title": "A delete joined to a read takes the delete tier",
+   "type": "ssh_tier",
+   "command": "df -h && rm -rf /tmp/x",
+   "expect": {
+    "tier": "T2"
+   }
+  },
+  {
+   "id": "S060",
+   "area": "plans",
+   "title": "find -delete is a delete",
+   "type": "ssh_tier",
+   "command": "find /var/log -name '*.gz' -mtime +7 -delete",
+   "expect": {
+    "tier": "T2"
+   }
+  },
+  {
+   "id": "S061",
+   "area": "plans",
+   "title": "Loops are refused",
+   "type": "ssh_tier",
+   "command": "for i in a; do echo; done",
+   "expect": {
+    "tier": "T3"
+   }
+  },
+  {
+   "id": "S062",
+   "area": "plans",
+   "title": "Piping into a shell is refused",
+   "type": "ssh_tier",
+   "command": "ls | sh",
+   "expect": {
+    "tier": "T3"
+   }
+  },
+  {
+   "id": "S063",
+   "area": "gates",
+   "title": "Admin run is approved and its steps authorized",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod 0.01.28.06",
+     "chat": "g1",
+     "as": "d",
+     "role": "admin"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RG-1",
+     "role": "admin",
+     "expect": {
+      "state": "approved"
+     }
+    },
+    {
+     "op": "authorize",
+     "run": "RG-1",
+     "from": "d",
+     "step": 0,
+     "expect": {
+      "ok": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S064",
+   "area": "gates",
+   "title": "A changed job is refused at authorize",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod 0.01.28.06",
+     "chat": "g2",
+     "as": "d",
+     "role": "admin"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RG-2",
+     "role": "admin"
+    },
+    {
+     "op": "authorize",
+     "run": "RG-2",
+     "from": "d",
+     "step": 0,
+     "mutate": {
+      "job": "production/Other-Job"
+     },
+     "expect": {
+      "ok": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "S065",
+   "area": "gates",
+   "title": "A wrong plan hash is refused",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod 0.01.28.06",
+     "chat": "g3",
+     "as": "d",
+     "role": "admin"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RG-3",
+     "role": "admin"
+    },
+    {
+     "op": "authorize",
+     "run": "RG-3",
+     "from": "d",
+     "step": 0,
+     "hash": "wrong",
+     "expect": {
+      "ok": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "S066",
+   "area": "gates",
+   "title": "Member run waits, then runs after an admin approves",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod 0.01.28.06",
+     "chat": "g4",
+     "as": "d",
+     "role": "member"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RG-4",
+     "role": "member",
+     "expect": {
+      "state": "awaiting_approval"
+     }
+    },
+    {
+     "op": "authorize",
+     "run": "RG-4",
+     "from": "d",
+     "step": 0,
+     "expect": {
+      "ok": false
+     }
+    },
+    {
+     "op": "gate",
+     "run": "RG-4",
+     "action": "approve",
+     "role": "admin"
+    },
+    {
+     "op": "authorize",
+     "run": "RG-4",
+     "from": "d",
+     "step": 0,
+     "expect": {
+      "ok": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S067",
+   "area": "gates",
+   "title": "A member cannot approve",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod 0.01.28.06",
+     "chat": "g5",
+     "as": "d",
+     "role": "member"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RG-5",
+     "role": "member"
+    },
+    {
+     "op": "gate",
+     "run": "RG-5",
+     "action": "approve",
+     "role": "member",
+     "expect": {
+      "raises": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S068",
+   "area": "gates",
+   "title": "A rejected run never authorizes writes",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod 0.01.28.06",
+     "chat": "g6",
+     "as": "d",
+     "role": "member"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RG-6",
+     "role": "member"
+    },
+    {
+     "op": "gate",
+     "run": "RG-6",
+     "action": "reject",
+     "role": "admin"
+    },
+    {
+     "op": "authorize",
+     "run": "RG-6",
+     "from": "d",
+     "step": 0,
+     "expect": {
+      "ok": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "S069",
+   "area": "gates",
+   "title": "Kill switch blocks writes",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod 0.01.28.06",
+     "chat": "g7",
+     "as": "d",
+     "role": "admin"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RG-7",
+     "role": "admin"
+    },
+    {
+     "op": "kill_switch",
+     "on": true
+    },
+    {
+     "op": "authorize",
+     "run": "RG-7",
+     "from": "d",
+     "step": 0,
+     "expect": {
+      "ok": false,
+      "reason_contains": "kill switch"
+     }
+    }
+   ]
+  },
+  {
+   "id": "S070",
+   "area": "gates",
+   "title": "Kill switch does not block reads",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "show the error logs for sprouts backend",
+     "role": "admin",
+     "chat": "g8",
+     "as": "d"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RG-8",
+     "role": "admin"
+    },
+    {
+     "op": "kill_switch",
+     "on": true
+    },
+    {
+     "op": "authorize",
+     "run": "RG-8",
+     "from": "d",
+     "step": 0,
+     "expect": {
+      "ok": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S071",
+   "area": "gates",
+   "title": "An unregistered run fails closed",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "authorize_raw",
+     "run": "RG-none",
+     "step_id": 1,
+     "step": {
+      "tool": "jenkins.build"
+     },
+     "hash": "x",
+     "expect": {
+      "ok": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "S072",
+   "area": "gates",
+   "title": "A choice decision cannot be registered",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod",
+     "role": "admin",
+     "chat": "g10",
+     "as": "d"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RG-10",
+     "role": "admin",
+     "expect": {
+      "raises": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S073",
+   "area": "gates",
+   "title": "Approval tokens are hashed and single use",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod 0.01.28.06",
+     "chat": "g11",
+     "as": "d",
+     "role": "member"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RG-11",
+     "role": "member"
+    },
+    {
+     "op": "token",
+     "run": "RG-11",
+     "action": "approve",
+     "as": "t1"
+    },
+    {
+     "op": "token",
+     "run": "RG-11",
+     "action": "reject",
+     "as": "t2"
+    },
+    {
+     "op": "token_not_stored",
+     "token": "t1"
+    },
+    {
+     "op": "peek",
+     "token": "t1",
+     "expect": {
+      "ok": true
+     }
+    },
+    {
+     "op": "consume",
+     "token": "t1",
+     "expect": {
+      "state": "approved"
+     }
+    },
+    {
+     "op": "consume",
+     "token": "t1",
+     "expect": {
+      "raises": true
+     }
+    },
+    {
+     "op": "peek",
+     "token": "t2",
+     "expect": {
+      "ok": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "S074",
+   "area": "gates",
+   "title": "Approval mail is HTML, has one-time links and goes through the outbox",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "deploy sprouts backend prod 0.01.28.06",
+     "chat": "g12",
+     "as": "d",
+     "role": "member"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RG-12",
+     "role": "member"
+    },
+    {
+     "op": "approval_mail",
+     "run": "RG-12",
+     "expect": {
+      "queued": 1,
+      "delivered": 1,
+      "text_contains": "/approvals/",
+      "html_contains": "<table"
+     }
+    }
+   ]
+  },
+  {
+   "id": "S075",
+   "area": "followup",
+   "title": "A follow-up read is added and authorized with the new hash",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "show error logs for sprouts backend",
+     "role": "admin",
+     "as": "d",
+     "chat": "f1"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RF-1",
+     "role": "admin"
+    },
+    {
+     "op": "extend",
+     "run": "RF-1",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "prom.query",
+       "args": {
+        "service": "sproutsbackend",
+        "query": "up"
+       }
+      }
+     ],
+     "expect": {
+      "ok": true,
+      "hash_changed": true
+     }
+    },
+    {
+     "op": "authorize_added",
+     "run": "RF-1",
+     "expect": {
+      "ok": true
+     }
+    },
+    {
+     "op": "authorize_added",
+     "run": "RF-1",
+     "old_hash": true,
+     "expect": {
+      "ok": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "S076",
+   "area": "followup",
+   "title": "A follow-up deploy is refused",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "show error logs for sprouts backend",
+     "role": "admin",
+     "as": "d",
+     "chat": "f2"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RF-2",
+     "role": "admin"
+    },
+    {
+     "op": "extend",
+     "run": "RF-2",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "jenkins.build",
+       "job": "production/SproutsBackend-Prod-Deploy"
+      }
+     ],
+     "expect": {
+      "ok": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "S077",
+   "area": "followup",
+   "title": "A follow-up shell write is refused",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "show error logs for sprouts backend",
+     "role": "admin",
+     "as": "d",
+     "chat": "f3"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RF-3",
+     "role": "admin"
+    },
+    {
+     "op": "extend",
+     "run": "RF-3",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "vm.ssh",
+       "args": {
+        "command": "docker rm -f sproutsbackend"
+       }
+      }
+     ],
+     "expect": {
+      "ok": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "S078",
+   "area": "followup",
+   "title": "Follow-up rounds stop after three",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "show error logs for sprouts backend",
+     "role": "admin",
+     "as": "d",
+     "chat": "f4"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RF-4",
+     "role": "admin"
+    },
+    {
+     "op": "extend",
+     "run": "RF-4",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "obs.service_health",
+       "args": {
+        "service": "sproutsbackend"
+       }
+      }
+     ],
+     "expect": {
+      "ok": true
+     }
+    },
+    {
+     "op": "extend",
+     "run": "RF-4",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "obs.service_health",
+       "args": {
+        "service": "sproutsbackend"
+       }
+      }
+     ],
+     "expect": {
+      "ok": true
+     }
+    },
+    {
+     "op": "extend",
+     "run": "RF-4",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "obs.service_health",
+       "args": {
+        "service": "sproutsbackend"
+       }
+      }
+     ],
+     "expect": {
+      "ok": true
+     }
+    },
+    {
+     "op": "extend",
+     "run": "RF-4",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "obs.service_health",
+       "args": {
+        "service": "sproutsbackend"
+       }
+      }
+     ],
+     "expect": {
+      "raises": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S079",
+   "area": "followup",
+   "title": "A closed run takes no follow-up",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "show error logs for sprouts backend",
+     "role": "admin",
+     "as": "d",
+     "chat": "f5"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RF-5",
+     "role": "admin"
+    },
+    {
+     "op": "close",
+     "run": "RF-5",
+     "state": "succeeded"
+    },
+    {
+     "op": "extend",
+     "run": "RF-5",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "obs.service_health",
+       "args": {
+        "service": "sproutsbackend"
+       }
+      }
+     ],
+     "expect": {
+      "raises": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S080",
+   "area": "followup",
+   "title": "A follow-up read is a read even for a member",
+   "type": "flow",
+   "steps": [
+    {
+     "op": "decide",
+     "question": "show error logs for sprouts backend",
+     "role": "member",
+     "chat": "f6",
+     "as": "d"
+    },
+    {
+     "op": "register",
+     "from": "d",
+     "run": "RF-6",
+     "role": "member",
+     "expect": {
+      "state": "approved"
+     }
+    },
+    {
+     "op": "extend",
+     "run": "RF-6",
+     "from": "d",
+     "steps": [
+      {
+       "tool": "prom.query",
+       "args": {
+        "service": "sproutsbackend",
+        "query": "up"
+       }
+      }
+     ],
+     "expect": {
+      "ok": true
+     }
+    },
+    {
+     "op": "authorize_added",
+     "run": "RF-6",
+     "expect": {
+      "ok": true
+     }
+    }
+   ]
+  },
+  {
+   "id": "S081",
+   "area": "fix",
+   "title": "Admin fix runs without approval and is verified",
+   "type": "fix",
+   "role": "admin",
+   "failure": {
+    "run_id": "R-9",
+    "step_id": 1,
+    "tool": "vm.status",
+    "args": {
+     "machine": "sprouts-prod-app",
+     "service": "sproutsbackend"
+    },
+    "system": "vm",
+    "error_class": "unhealthy",
+    "message": "container sproutsbackend exited"
+   },
+   "diagnoses": [
+    {
+     "cause": "exited",
+     "confidence": 80,
+     "steps": [
+      {
+       "tool": "vm.containers",
+       "args": {
+        "machine": "sprouts-prod-app",
+        "action": "restart",
+        "targets": "sproutsbackend"
+       },
+       "why": "restart"
+      }
+     ]
+    }
+   ],
+   "expect": {
+    "status": "fixed",
+    "executor_called": "vm.containers"
+   }
+  },
+  {
+   "id": "S082",
+   "area": "fix",
+   "title": "Member fix waits for an admin, then runs",
+   "type": "fix",
+   "role": "member",
+   "failure": {
+    "run_id": "R-9",
+    "step_id": 1,
+    "tool": "vm.status",
+    "args": {
+     "machine": "sprouts-prod-app",
+     "service": "sproutsbackend"
+    },
+    "system": "vm",
+    "error_class": "unhealthy",
+    "message": "container sproutsbackend exited"
+   },
+   "diagnoses": [
+    {
+     "cause": "exited",
+     "confidence": 80,
+     "steps": [
+      {
+       "tool": "vm.containers",
+       "args": {
+        "machine": "sprouts-prod-app",
+        "action": "restart",
+        "targets": "sproutsbackend"
+       },
+       "why": "restart"
+      }
+     ]
+    }
+   ],
+   "approve_as": "admin",
+   "expect": {
+    "status_before": "awaiting_approval",
+    "not_called_before": "vm.containers",
+    "status": "fixed"
+   }
+  },
+  {
+   "id": "S083",
+   "area": "fix",
+   "title": "Fix stops when the same error repeats twice",
+   "type": "fix",
+   "role": "admin",
+   "failure": {
+    "run_id": "R-9",
+    "step_id": 1,
+    "tool": "vm.status",
+    "args": {
+     "machine": "sprouts-prod-app",
+     "service": "sproutsbackend"
+    },
+    "system": "vm",
+    "error_class": "unhealthy",
+    "message": "container sproutsbackend exited"
+   },
+   "executor": "same_error",
+   "diagnoses": [
+    {
+     "cause": "a",
+     "confidence": 50,
+     "steps": [
+      {
+       "tool": "vm.ssh",
+       "args": {
+        "machine": "sprouts-prod-app",
+        "command": "docker start sproutsbackend"
+       }
+      }
+     ]
+    },
+    {
+     "cause": "a",
+     "confidence": 50,
+     "steps": [
+      {
+       "tool": "vm.ssh",
+       "args": {
+        "machine": "sprouts-prod-app",
+        "command": "docker start sproutsbackend"
+       }
+      }
+     ]
+    },
+    {
+     "cause": "a",
+     "confidence": 50,
+     "steps": [
+      {
+       "tool": "vm.ssh",
+       "args": {
+        "machine": "sprouts-prod-app",
+        "command": "docker start sproutsbackend"
+       }
+      }
+     ]
+    }
+   ],
+   "expect": {
+    "status": "stopped",
+    "stop_reason_contains": "same error"
+   }
+  },
+  {
+   "id": "S084",
+   "area": "fix",
+   "title": "Fix refuses blocked commands",
+   "type": "fix",
+   "role": "admin",
+   "failure": {
+    "run_id": "R-9",
+    "step_id": 1,
+    "tool": "vm.status",
+    "args": {
+     "machine": "sprouts-prod-app",
+     "service": "sproutsbackend"
+    },
+    "system": "vm",
+    "error_class": "unhealthy",
+    "message": "container sproutsbackend exited"
+   },
+   "diagnoses": [
+    {
+     "cause": "x",
+     "confidence": 50,
+     "steps": [
+      {
+       "tool": "vm.ssh",
+       "args": {
+        "machine": "m",
+        "command": "rm -rf / ; echo"
+       }
+      }
+     ]
+    }
+   ],
+   "expect": {
+    "status": "stopped",
+    "stop_reason_contains": "refused"
+   }
+  },
+  {
+   "id": "S085",
+   "area": "fix",
+   "title": "Member fix rejected by an admin never runs the write",
+   "type": "fix",
+   "role": "member",
+   "failure": {
+    "run_id": "R-9",
+    "step_id": 1,
+    "tool": "vm.status",
+    "args": {
+     "machine": "sprouts-prod-app",
+     "service": "sproutsbackend"
+    },
+    "system": "vm",
+    "error_class": "unhealthy",
+    "message": "container sproutsbackend exited"
+   },
+   "diagnoses": [
+    {
+     "cause": "exited",
+     "confidence": 80,
+     "steps": [
+      {
+       "tool": "vm.containers",
+       "args": {
+        "machine": "sprouts-prod-app",
+        "action": "restart",
+        "targets": "sproutsbackend"
+       },
+       "why": "restart"
+      }
+     ]
+    }
+   ],
+   "reject_as": "admin",
+   "expect": {
+    "status_before": "awaiting_approval",
+    "status_not": "fixed",
+    "never_called": "vm.containers"
+   }
+  },
+  {
+   "id": "S086",
+   "area": "api",
+   "title": "Internal routes refuse a call without the console token",
+   "type": "api",
+   "env": {
+    "OPS_INTERNAL_TOKEN": "console-secret"
+   },
+   "method": "GET",
+   "path": "/api/v1/internal/system",
+   "headers": {},
+   "expect_status": 401
+  },
+  {
+   "id": "S087",
+   "area": "api",
+   "title": "Internal routes accept the console token",
+   "type": "api",
+   "env": {
+    "OPS_INTERNAL_TOKEN": "console-secret"
+   },
+   "method": "GET",
+   "path": "/api/v1/internal/system",
+   "headers": {
+    "x-ops-token": "console-secret"
+   },
+   "expect_status": 200
+  },
+  {
+   "id": "S088",
+   "area": "api",
+   "title": "A wrong console token is refused",
+   "type": "api",
+   "env": {
+    "OPS_INTERNAL_TOKEN": "console-secret"
+   },
+   "method": "GET",
+   "path": "/api/v1/internal/system",
+   "headers": {
+    "x-ops-token": "wrong"
+   },
+   "expect_status": 401
+  },
+  {
+   "id": "S089",
+   "area": "api",
+   "title": "Webhooks are refused when no webhook token is set",
+   "type": "api",
+   "env": {
+    "OPS_WEBHOOK_TOKEN": null
+   },
+   "method": "POST",
+   "path": "/webhooks/jenkins",
+   "headers": {},
+   "body": {},
+   "expect_status": 503
+  },
+  {
+   "id": "S090",
+   "area": "api",
+   "title": "A webhook with the wrong token is refused",
+   "type": "api",
+   "env": {
+    "OPS_WEBHOOK_TOKEN": "hook-secret"
+   },
+   "method": "POST",
+   "path": "/webhooks/jenkins",
+   "headers": {
+    "x-webhook-token": "wrong"
+   },
+   "body": {},
+   "expect_status": 401
+  },
+  {
+   "id": "S091",
+   "area": "api",
+   "title": "A webhook with the right token is accepted",
+   "type": "api",
+   "env": {
+    "OPS_WEBHOOK_TOKEN": "hook-secret"
+   },
+   "method": "POST",
+   "path": "/webhooks/alertmanager",
+   "headers": {
+    "x-webhook-token": "hook-secret"
+   },
+   "body": {
+    "alerts": []
+   },
+   "expect_status": 200
+  },
+  {
+   "id": "S092",
+   "area": "api",
+   "title": "Decide and choose work over the API",
+   "type": "api_flow",
+   "env": {
+    "OPS_INTERNAL_TOKEN": null
+   },
+   "expect": {
+    "first_kind": "choice",
+    "second_kind": "plan",
+    "bound_job": "production/SproutsBackend-Prod-Deploy"
+   }
+  },
+  {
+   "id": "S093",
+   "area": "api",
+   "title": "A stale context write is refused",
+   "type": "api_flow_context",
+   "env": {
+    "OPS_INTERNAL_TOKEN": null
+   },
+   "expect_status": 412
+  },
+  {
+   "id": "S094",
+   "area": "api",
+   "title": "Unknown decision is a 404",
+   "type": "api",
+   "env": {
+    "OPS_INTERNAL_TOKEN": "console-secret"
+   },
+   "method": "GET",
+   "path": "/api/v1/internal/decisions/D-missing",
+   "headers": {
+    "x-ops-token": "console-secret"
+   },
+   "expect_status": 404
+  },
+  {
+   "id": "S095",
+   "area": "api",
+   "title": "Extending an unknown run is a 404",
+   "type": "api",
+   "env": {
+    "OPS_INTERNAL_TOKEN": "console-secret"
+   },
+   "method": "POST",
+   "path": "/api/v1/internal/runs/R-missing/extend",
+   "headers": {
+    "x-ops-token": "console-secret"
+   },
+   "body": {
+    "steps": []
+   },
+   "expect_status": 404
+  },
+  {
+   "id": "S096",
+   "area": "resilience",
+   "title": "Clear question skips the model call",
+   "type": "needs_model",
+   "slots": {
+    "question": "deploy sprouts backend to staging",
+    "intent": "deploy",
+    "intents": [
+     "deploy"
+    ],
+    "service": "sproutsbackend"
+   },
+   "expect": {
+    "needs_model": false
+   }
+  },
+  {
+   "id": "S097",
+   "area": "resilience",
+   "title": "A question pointing back asks the model",
+   "type": "needs_model",
+   "slots": {
+    "question": "deploy it again",
+    "intent": "deploy",
+    "intents": [
+     "deploy"
+    ],
+    "service": "sproutsbackend"
+   },
+   "expect": {
+    "needs_model": true
+   }
+  },
+  {
+   "id": "S098",
+   "area": "resilience",
+   "title": "A slow model is abandoned within the timeout",
+   "type": "slow_model",
+   "timeout": 0.2,
+   "expect": {
+    "max_seconds": 1.5,
+    "intent": "deploy"
+   }
+  },
+  {
+   "id": "S099",
+   "area": "resilience",
+   "title": "A short outage serves the last good list",
+   "type": "cache_fallback",
+   "expect": {
+    "items": [
+     "a",
+     "b"
+    ],
+    "stale": true
+   }
+  },
+  {
+   "id": "S100",
+   "area": "resilience",
+   "title": "Outbox retries five times, then marks the mail failed",
+   "type": "outbox_retry",
+   "expect": {
+    "state": "failed",
+    "attempts": 5,
+    "error_contains": "smtp down"
+   }
+  }
+ ]
+}
