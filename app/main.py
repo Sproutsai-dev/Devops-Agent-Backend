@@ -83,6 +83,14 @@ async def lifespan(_app: FastAPI):
         log_pem_inventory()
         log_database_connection()
         log_ses_status()
+        from app.notify.outbox import get_outbox
+
+        get_outbox().start()
+        if os.environ.get("DECIDE_WARM", "on").lower() != "off":
+            # Jenkins jobs, Grafana datasources, Azure groups and machines stay cached, so questions do not wait on them.
+            from app.decide.providers import get_providers, start_warmer
+
+            start_warmer(get_providers())
     yield
 
 
@@ -105,17 +113,30 @@ app.add_middleware(
 )
 
 
+_LOCAL_CALLERS = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+def _caller_is_local(request: Request) -> bool:
+    host = (request.client.host if request.client else "") or ""
+    return host in _LOCAL_CALLERS
+
+
 def current_principal(
+    request: Request,
     x_ops_role: str = Header(default=""),
     x_ops_user: str = Header(default=""),
     x_ops_email: str = Header(default=""),
     x_ops_name: str = Header(default=""),
     x_ops_token: str = Header(default=""),
 ) -> Principal:
-    # A configured internal token is required before a caller can claim a role.
+    # A caller may only claim a role after proving it is the console. With a token set, the token is
+    # that proof. Without one, only a process on this machine is trusted; anything else is refused.
     expected = os.environ.get("OPS_INTERNAL_TOKEN") or ""
-    if expected and not hmac.compare_digest(x_ops_token, expected):
-        raise HTTPException(status_code=401, detail="unauthorized")
+    if expected:
+        if not hmac.compare_digest(x_ops_token, expected):
+            raise HTTPException(status_code=401, detail="unauthorized")
+    elif not _caller_is_local(request):
+        raise HTTPException(status_code=401, detail="OPS_INTERNAL_TOKEN is not set; only local callers are accepted")
     role = x_ops_role if x_ops_role in {"admin", "member"} else "member"
     return Principal(
         user_id=x_ops_user or "anonymous",
@@ -123,6 +144,11 @@ def current_principal(
         email=x_ops_email,
         name=x_ops_name or "Operator",
     )
+
+
+from app.api.decide_routes import build_router as _decide_router  # noqa: E402
+
+app.include_router(_decide_router(settings.api_prefix, current_principal))
 
 
 _HITS: dict[str, list[float]] = {}
@@ -781,8 +807,19 @@ def live_writes(body: LiveWritesIn, principal: Principal = Depends(current_princ
     return {"live_writes": enabled}
 
 
+def _require_webhook_token(request: Request) -> None:
+    """Webhooks carry a shared secret. With none configured they are refused."""
+    expected = os.environ.get("OPS_WEBHOOK_TOKEN") or ""
+    supplied = request.headers.get("x-webhook-token") or ""
+    if not expected:
+        raise HTTPException(503, "OPS_WEBHOOK_TOKEN is not set")
+    if not hmac.compare_digest(supplied, expected):
+        raise HTTPException(401, "unauthorized")
+
+
 @app.post("/webhooks/alertmanager")
 async def alertmanager_webhook(request: Request):
+    _require_webhook_token(request)
     payload = await request.json()
     store.insert("alerts", {"payload": mask_text(json.dumps(payload))[:2000]})
     return {"ok": True}
@@ -790,6 +827,7 @@ async def alertmanager_webhook(request: Request):
 
 @app.post("/webhooks/jenkins")
 async def jenkins_webhook(request: Request):
+    _require_webhook_token(request)
     payload = await request.json()
     return {"ok": True, "received": True}
 

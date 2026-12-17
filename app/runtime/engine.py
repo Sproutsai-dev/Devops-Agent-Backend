@@ -504,17 +504,20 @@ class Runtime:
         return {"run": run, "events": events, "approvals": approvals, "questions": questions}
 
     def _resolve_service(self, prompt: str):
-        # The longest alias wins so "enrichment service" is not replaced by a shorter name.
-        p = prompt.lower()
-        best = None
-        best_len = 0
-        for svc in self.registry.services.values():
-            for alias in [svc.name, *svc.aliases, svc.acr_repo]:
-                needle = (alias or "").lower()
-                if needle and needle in p and len(needle) > best_len:
-                    best = svc
-                    best_len = len(needle)
-        return best
+        """Whole-word service match shared with the decision service. Two services that tie resolve to none."""
+        from app.decide.slots import match_services
+
+        hits = match_services(prompt, self.registry)
+        if len(hits) == 1:
+            return hits[0][0]
+        if not hits:
+            # The image repository name is also accepted, as a whole word.
+            import re
+
+            low = prompt.lower()
+            repos = [svc for svc in self.registry.services.values() if svc.acr_repo and re.search(rf"(?<![a-z0-9_-]){re.escape(svc.acr_repo.lower())}(?![a-z0-9_-])", low)]
+            return repos[0] if len(repos) == 1 else None
+        return None
 
     def _zone_for(self, workflow: str) -> str:
         return {

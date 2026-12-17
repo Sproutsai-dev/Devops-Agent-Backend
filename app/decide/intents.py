@@ -1,0 +1,135 @@
+"""Intent scoring for every question.
+
+Each intent collects points from the words that signal it. Confidence follows the same rules
+as every other choice: a clear winner (at least 50 points and 25 ahead) is 100; close calls ask.
+Several read intents in one sentence ("logs and metrics") are one compound read. A write intent
+that competes with another intent always asks.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+WRITE_INTENTS = frozenset({"deploy", "release", "containers", "remediate", "operate"})
+READ_INTENTS = frozenset({"logs", "metrics", "azure", "health", "jenkins_read", "cost", "ssh", "edge"})
+
+LABELS = {
+    "deploy": "Deploy",
+    "release": "Run a release workflow",
+    "containers": "Start, stop, or restart containers",
+    "remediate": "Investigate and fix the last failure",
+    "logs": "Read logs",
+    "metrics": "Read metrics",
+    "azure": "Check Azure resources",
+    "health": "Check service health",
+    "jenkins_read": "Read a Jenkins build",
+    "cost": "Azure cost",
+    "ssh": "Run a command on a server",
+    "edge": "Ask the sub-agent on a server",
+    "operate": "Run the operation you asked for (create, change, delete, clean up)",
+    "reply": "Answer without running anything",
+}
+
+# Words that ask for a change no dedicated workflow covers. They score below the floor on their own, so
+# a bare verb asks first; a verb with a named object ("clear the redis cache") is a clear operation.
+_OPERATE_VERB = r"\b(create|delete|remove|drop|truncate|insert|update|upgrade|install|uninstall|scale|resize|kill|clean ?up|clear|purge|prune|rotate|reboot|enable|disable|mount|unmount|apply|rename|modify|grant|revoke|flush|reload|chmod|chown|add)\b"
+_OPERATE_OBJECT = r"\b(database|db|table|collection|index|cache|redis|mongo|postgres|mysql|nginx|config|cron|crontab|file|folder|directory|disk|volume|image|images|user|users|permission|permissions|package|certificate|cert|firewall|port|process|pid|vm|server|node|replica|replicas|queue|topic|bucket|secret rotation|log files?|logs folder|swap)\b"
+
+_SIGNALS: dict[str, list[tuple[str, int]]] = {
+    "deploy": [(r"\b(deploy|deploying|redeploy|re-deploy|rollout|roll out)\b", 60), (r"\b(run|build|trigger) (it|that|this|the job|the pipeline) again\b|\bagain with\b", 50)],
+    "release": [(r"\b(patch release|full release|gold|full production release|production release)\b", 70), (r"\b(rollback|roll back|cherry[- ]pick)\b", 70)],
+    "remediate": [(r"\b(fix|resolve|repair|remediate)\b", 70)],
+    "containers": [(r"\b(restart|stop|start)\b[\s\S]{0,40}\b(containers?|services?|nginx|consumers?)\b", 60), (r"\b(containers?|services?)\b[\s\S]{0,30}\b(restart|stop|start)\b", 40)],
+    "logs": [(r"\b(logs?|log lines|stack ?traces?|loki)\b", 60), (r"\bgrafana\b[\s\S]*\b(errors?|exceptions?)\b", 20)],
+    "metrics": [(r"\b(metrics?|cpu|memory|latency|throughput|prometheus|requests per)\b", 60), (r"\bgrafana\b", 15)],
+    "azure": [(r"\b(azure|resource groups?)\b", 60)],
+    "health": [(r"\b(health|healthy|status|is (it|\w+) (up|down))\b", 45)],
+    "jenkins_read": [(r"\bbuild\s*#?\s*\d{1,8}\b", 50), (r"\b(console|failed build|which tests?|why did the build)\b", 30), (r"\bjenkins\b", 25)],
+    "cost": [(r"\b(cost|spend|spending|bill|billing)\b", 60)],
+    "ssh": [(r"\b(ssh|sign in to|log ?in to|connect to)\b", 70), (r"\b(docker ps|df -h|disk|free -m|uptime|inode|listening ports)\b", 45)],
+    "edge": [(r"\b(sub-agent|subagent)\b", 80)],
+    "operate": [(_OPERATE_VERB, 45), (_OPERATE_VERB + r"[\s\S]{0,60}" + _OPERATE_OBJECT, 25)],
+    "reply": [(r"\b(explain|summari[sz]e|summary|describe|walk me through)\b", 45), (r"\b(attached|this file|the file|document|pdf|report)\b", 20)],
+}
+
+_NEGATED_WRITE = re.compile(r"\b(do not|don't|dont|without|never)\b[\s\S]{0,40}\b(deploy|build|start|stop|restart|release|fix)\b")
+_QUESTION = re.compile(r"^\s*(what|which|where|why|how|who|when|show|list|tell|can you tell|do you know)\b")
+
+
+@dataclass
+class IntentScore:
+    intent: str
+    score: int
+
+
+def score_intents(text: str, names_target: bool = False) -> list[IntentScore]:
+    low = (text or "").lower()
+    scores: dict[str, int] = {}
+    for intent, signals in _SIGNALS.items():
+        total = 0
+        for pattern, points in signals:
+            if re.search(pattern, low):
+                total += points
+        if total:
+            scores[intent] = min(total, 100)
+    # "restart sproutsbackend" names its target without the word container.
+    if names_target and re.search(r"\b(restart|stop|start)\b", low) and not {"containers", "deploy", "release"} & set(scores):
+        scores["containers"] = 50
+    # A sentence that says not to deploy, or asks how deploys work, is not a write.
+    asked = bool(_NEGATED_WRITE.search(low) or _QUESTION.search(low))
+    if asked:
+        for intent in WRITE_INTENTS:
+            if intent in scores:
+                scores[intent] = max(0, scores[intent] - 60)
+                # What is left of a write inside a question is noise, not a second meaning.
+                if scores[intent] < 20:
+                    scores[intent] = 0
+    # "delete old log files": the log words name the object of the operation, not a log read.
+    if not asked and scores.get("operate", 0) >= 70:
+        for intent in ("logs", "metrics", "health", "ssh", "azure"):
+            if intent in scores:
+                scores[intent] = max(0, scores[intent] - 40)
+    # "Azure cost" is a cost question; the word Azure only names where the cost comes from.
+    if "cost" in scores and "azure" in scores:
+        scores["azure"] = max(0, scores["azure"] - 40)
+    # A dedicated workflow (deploy, release, containers, fix) is more precise than the general operation.
+    if "operate" in scores and {"deploy", "release", "containers", "remediate"} & set(scores):
+        scores["operate"] = max(0, scores["operate"] - 40)
+    # "restart loop" is a symptom, not an order.
+    if re.search(r"\brestart loop\b|\bonly if\b", low) and "containers" in scores:
+        scores["containers"] = max(0, scores["containers"] - 60)
+    ranked = sorted((IntentScore(k, v) for k, v in scores.items() if v > 0), key=lambda s: s.score, reverse=True)
+    return ranked
+
+
+@dataclass
+class IntentDecision:
+    intent: str
+    intents: list[str]
+    confidence: int
+    rule: str
+    candidates: list[IntentScore]
+
+
+def decide_intent(text: str, names_target: bool = False) -> IntentDecision:
+    ranked = score_intents(text, names_target)
+    if not ranked:
+        return IntentDecision("other", ["other"], 100, "no_tool_words", [])
+    top = ranked[0]
+    strong = [item for item in ranked if item.score >= 50]
+    # Several read intents together are one compound read ("logs and metrics for X").
+    if strong and all(item.intent in READ_INTENTS for item in strong) and len(strong) > 1:
+        return IntentDecision(top.intent, [item.intent for item in strong], 100, "compound_read", ranked)
+    second = ranked[1].score if len(ranked) > 1 else 0
+    if top.score >= 50 and top.score - second >= 25:
+        return IntentDecision(top.intent, [top.intent], 100, "clear_winner", ranked)
+    # A read intent with a weaker read intent beside it is still a read.
+    if top.score >= 50 and top.intent in READ_INTENTS and (len(ranked) < 2 or ranked[1].intent in READ_INTENTS):
+        return IntentDecision(top.intent, [top.intent], 100, "read_leads", ranked)
+    if top.score < 50 and top.intent not in WRITE_INTENTS and all(item.intent not in WRITE_INTENTS for item in ranked):
+        # Weak read signals only: the question is answered by reading, never by writing.
+        return IntentDecision(top.intent, [item.intent for item in ranked], 100, "weak_reads_only", ranked)
+    gap = top.score - second
+    confidence = min(99, 70 + gap) if top.score >= 50 else top.score
+    return IntentDecision(top.intent, [top.intent], confidence, "gap_below_25" if top.score >= 50 else "weak_match", ranked)
