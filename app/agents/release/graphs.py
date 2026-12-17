@@ -268,18 +268,21 @@ def _full_prod_jobs(registry, world) -> list[str]:
 
 def _full(prompt, service, world, registry) -> dict[str, Any]:
     release = _release_number(prompt, "0.01.29")
-    tag = f"release-{release}"
+    # azure-release.sh writes this versioned ACR tag and also retags the same images as GOLD.
+    release_tag = f"release-{release}"
     branch = f"release/{release}"
-    passed = {"TAG": tag, "BRANCH": branch}
-    # Update every production job's tag, then start that job with the tag and branch parameters.
+    # Prod pipelines always deploy GOLD. The versioned release tag stays in ACR only.
+    deploy_tag = "GOLD"
+    passed = {"TAG": deploy_tag, "BRANCH": branch}
     steps = [
         _step(1, "vm.read", connector="sprouts-test-db", system="vm", argv=["cat", "/etc/hostname"], preview=True, args={"script_check": True}),
         _step(2, "vm.run_script", connector="sprouts-test-db", system="vm", argv=["./release_branch.sh", branch], args={"script": "release_branch.sh", "arg": branch}),
-        _step(3, "vm.run_script", connector="sprouts-test-db", system="vm", argv=["./azure-release.sh", tag], args={"script": "azure-release.sh", "arg": tag}),
+        _step(3, "vm.run_script", connector="sprouts-test-db", system="vm", argv=["./azure-release.sh", release_tag], args={"script": "azure-release.sh", "arg": release_tag}),
     ]
     n = 4
     for job in _full_prod_jobs(registry, world):
-        steps.append(_step(n, "jenkins.set_tag", job=job, system="jenkins", argv=["set_tag"], args={"job": job, "tag": tag, "BRANCH": branch}))
+        # Keep GOLD as the Jenkins TAG default so each prod job pulls the GOLD image.
+        steps.append(_step(n, "jenkins.set_tag", job=job, system="jenkins", argv=["set_tag"], args={"job": job, "tag": deploy_tag, "BRANCH": branch}))
         n += 1
         steps.append(_step(n, "jenkins.build", job=job, system="jenkins", argv=["build"], args={"job": job, **passed}))
         n += 1
@@ -288,7 +291,8 @@ def _full(prompt, service, world, registry) -> dict[str, Any]:
         "workflow": "full_production_release",
         "agent": "release",
         "release": release,
-        "tag": tag,
+        "tag": release_tag,
+        "deploy_tag": deploy_tag,
         "release_branch": branch,
         "steps": steps,
         "skip_jobs": list(GTM_JOBS),
