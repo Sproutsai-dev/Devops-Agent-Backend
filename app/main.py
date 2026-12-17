@@ -29,7 +29,23 @@ from app.notify.mail import log_ses_status, send_mail
 from app.fleet.machines import tagged_inventory
 from app.secrets.pems import list_pem_files, log_pem_inventory
 from app.secrets.vault import log_keyvault_inventory, vault
-from app.store.mongo_client import COLLECTIONS, connect_from_keyvault, get_doc, list_docs, remove_doc, status as mongo_status, upsert
+from app.store.mongo_client import (
+    COLLECTIONS,
+    CONSOLE_COLLECTIONS,
+    clean_fields,
+    clean_filter,
+    connect_from_keyvault,
+    count_docs,
+    find_docs,
+    get_doc,
+    insert_doc,
+    list_docs,
+    patch_docs,
+    remove_doc,
+    remove_docs,
+    status as mongo_status,
+    upsert,
+)
 from app.store.masking import MASK_PLACEHOLDER, mask_text
 from app.store.memory import MemoryStore
 
@@ -127,7 +143,8 @@ async def csrf_and_mask(request: Request, call_next):
         return JSONResponse({"detail": "not found"}, status_code=404)
     if not path.startswith("/webhooks/"):
         # One IP gets 120 API calls a minute. The health check is not counted.
-        if path != "/health":
+        # The console server calls /internal many times for one page. Those are not browser traffic.
+        if path != "/health" and not path.startswith(f"{settings.api_prefix}/internal/"):
             now = time.time()
             ip = client_ip(request) or "unknown"
             recent = [stamp for stamp in _HITS.get(ip, []) if now - stamp < 60]
@@ -204,6 +221,16 @@ class StoreIn(BaseModel):
     doc: dict[str, Any] = Field(default_factory=dict)
 
 
+class DataIn(BaseModel):
+    op: str
+    collection: str
+    filter: dict[str, Any] = Field(default_factory=dict)
+    doc: dict[str, Any] = Field(default_factory=dict)
+    fields: dict[str, Any] = Field(default_factory=dict)
+    sort: dict[str, int] = Field(default_factory=dict)
+    limit: int = 0
+
+
 class SecretIn(BaseModel):
     name: str
     value: str
@@ -258,6 +285,46 @@ def internal_mail(body: MailIn, principal: Principal = Depends(current_principal
         logger.info("mail send failed error=%s", type(exc).__name__)
         raise HTTPException(502, "Amazon SES is not configured")
     return {"ok": True}
+
+
+@app.post(f"{settings.api_prefix}/internal/data")
+def console_data(body: DataIn, principal: Principal = Depends(current_principal)):
+    """Mongo reads and writes for the console server. The browser is not given this route."""
+    if principal.role != "admin":
+        raise HTTPException(403)
+    if body.collection not in CONSOLE_COLLECTIONS:
+        raise HTTPException(404, "unknown collection")
+    if body.op not in {"find", "insert", "patch", "remove", "count"}:
+        raise HTTPException(400, "unknown operation")
+    try:
+        filt = clean_filter(body.filter)
+        fields = clean_fields(body.fields) if body.op == "patch" else {}
+        doc = clean_fields(body.doc) if body.op == "insert" else {}
+    except ValueError:
+        raise HTTPException(400, "query is not allowed")
+    sort = {}
+    for key, direction in (body.sort or {}).items():
+        if not isinstance(key, str) or key.startswith("$") or direction not in (1, -1):
+            raise HTTPException(400, "sort is not allowed")
+        sort[key] = direction
+    if body.op in {"remove", "patch"} and not filt:
+        raise HTTPException(400, "filter is required")
+    limit = min(max(int(body.limit or 0), 0), 2000)
+    if body.op == "find" and limit == 0:
+        limit = 2000
+    try:
+        if body.op == "find":
+            return {"docs": find_docs(body.collection, filt, sort or None, limit)}
+        if body.op == "insert":
+            insert_doc(body.collection, doc)
+            return {"ok": True}
+        if body.op == "patch":
+            return {"matched": patch_docs(body.collection, filt, fields)}
+        if body.op == "remove":
+            return {"deleted": remove_docs(body.collection, filt)}
+        return {"n": count_docs(body.collection, filt)}
+    except RuntimeError:
+        raise HTTPException(503, "database unavailable")
 
 
 @app.get(f"{settings.api_prefix}/store/{{collection}}")

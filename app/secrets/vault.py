@@ -6,16 +6,82 @@ Secret values are never logged, stored in MongoDB, or returned to the UI.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+from pathlib import Path
 from typing import Optional
 
-from app.config import get_settings
+from app.config import ROOT, get_settings
 
 logger = logging.getLogger(__name__)
 
 # Production vault used by the SproutsAI gpt-gateway backend.
 DEFAULT_VAULT_URL = "https://nlp-cred.vault.azure.net/"
+
+# Filled once. Secret values are never logged.
+_credentials_loaded = False
+
+
+def load_azure_credentials() -> None:
+    """Make the service principal visible to DefaultAzureCredential.
+
+    Settings reads .env but does not copy those keys into the process environment,
+    and nothing was reading keyfile.json. This fills only the keys that are still empty.
+    """
+    global _credentials_loaded
+    if _credentials_loaded:
+        return
+    _credentials_loaded = True
+    # Logic block: .env first, then keyfile.json for any of the three that are still blank.
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(ROOT / ".env")
+    except Exception as exc:
+        logger.info("keyvault dotenv skipped error=%s", type(exc).__name__)
+    needed = ("AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_TENANT_ID")
+    if all(os.environ.get(name) for name in needed):
+        logger.info("keyvault credentials ready source=environment")
+        return
+    path = _keyfile_path()
+    if path is None:
+        logger.info("keyvault credentials missing reason=azure env is incomplete and keyfile.json was not found")
+        return
+    try:
+        data = json.loads(path.read_text())
+    except Exception as exc:
+        logger.info("keyvault keyfile unreadable error=%s", type(exc).__name__)
+        return
+    if not isinstance(data, dict):
+        logger.info("keyvault keyfile unreadable error=not-an-object")
+        return
+    mapping = {
+        "AZURE_CLIENT_ID": data.get("appId") or data.get("clientId") or "",
+        "AZURE_CLIENT_SECRET": data.get("password") or data.get("clientSecret") or "",
+        "AZURE_TENANT_ID": data.get("tenant") or data.get("tenantId") or "",
+    }
+    for key, value in mapping.items():
+        text = str(value or "").strip()
+        if not os.environ.get(key) and text:
+            os.environ[key] = text
+    if all(os.environ.get(name) for name in needed):
+        logger.info("keyvault credentials ready source=keyfile")
+    else:
+        logger.info("keyvault credentials incomplete source=keyfile")
+
+
+def _keyfile_path() -> Optional[Path]:
+    """The configured path when that file exists, otherwise keyfile.json next to the app."""
+    configured = (os.environ.get("AZURE_KEYFILE_PATH") or "").strip()
+    candidates: list[Path] = []
+    if configured:
+        candidates.append(Path(configured))
+    candidates.append(ROOT / "keyfile.json")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
 
 
 def get_cred_from_voult(secret_name: str) -> str:
@@ -86,6 +152,7 @@ class SecretVault:
 
     def read_vault(self, logical_name: str) -> tuple[Optional[str], Optional[str]]:
         """Return (value, vault secret name) from Key Vault only. Environment is not consulted."""
+        load_azure_credentials()
         if not (os.environ.get("AZURE_CLIENT_ID") or os.environ.get("AZURE_TENANT_ID")):
             return None, None
         # Alias order matches the console: the first name that exists is the one we keep.
@@ -168,6 +235,7 @@ def log_keyvault_inventory() -> None:
     Secret values are never written. A name that exists only in the environment is
     reported as missing from Key Vault, with a note that an env fallback is set.
     """
+    load_azure_credentials()
     settings = get_settings()
     vault_url = os.environ.get("AZURE_KEY_VAULT_URL") or settings.azure_key_vault_url or DEFAULT_VAULT_URL
     # No service principal means the vault cannot be listed. Say so and stop.
