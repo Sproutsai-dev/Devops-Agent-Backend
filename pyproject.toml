@@ -28,6 +28,11 @@ dependencies = [
   "paramiko>=3.5.0",
   "email-validator>=2.2.0",
   "boto3>=1.35.0",
+  "jinja2>=3.1.4",
+  "langgraph>=1.0.0",
+  "langgraph-checkpoint-mongodb>=0.2.0",
+  "langchain-core>=1.0.0",
+  "langchain-aws>=1.0.0",
 ]
 
 [project.optional-dependencies]
@@ -44,7 +49,11 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["app*"]
 
+[tool.setuptools.package-data]
+"app.notify" = ["templates/*.j2"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["."]

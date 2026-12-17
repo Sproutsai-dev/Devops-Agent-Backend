@@ -1,0 +1,320 @@
+"""Run gates: the backend decides whether each step of a run may execute.
+
+The console executes steps, but before every write it asks authorize(). A step runs only when:
+  * the run was registered from a decision at confidence 100 with the same plan hash,
+  * the step is the registered step at that position (same tool, job and target),
+  * writes are not paused by the kill switch,
+  * a member's writes were approved by an admin (an admin's writes need no approval).
+If this service cannot be reached, the console must not run the write (fail closed).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
+
+from app.decide.planner import WRITE_TOOLS, plan_hash
+from app.decide.store import DocStore, default_store, now_iso
+
+GATES = "run_gates"
+TOKENS = "approval_tokens_v2"
+SYSTEM = "counters"
+SYSTEM_ID = "system_state"
+TOKEN_TTL = timedelta(hours=24)
+
+# Arguments that identify the target. Other arguments (question text, progress) may differ.
+TARGET_ARGS = ("service", "machine", "targets", "action", "tag", "TAG", "group", "container", "datasource_uid", "command", "host")
+
+
+class GateError(Exception):
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+def _store(store: Optional[DocStore]) -> DocStore:
+    return store or default_store()
+
+
+# System state -----------------------------------------------------------------------------------
+
+
+def system_state(store: Optional[DocStore] = None) -> dict[str, Any]:
+    row = _store(store).get(SYSTEM, SYSTEM_ID) or {}
+    return {"kill_switch": bool(row.get("kill_switch")), "live_writes": bool(row.get("live_writes", True)), "updated_by": row.get("updated_by", "")}
+
+
+def set_system_state(changes: dict[str, Any], by: str, store: Optional[DocStore] = None) -> dict[str, Any]:
+    st = _store(store)
+    current = st.get(SYSTEM, SYSTEM_ID) or {}
+    body = {k: v for k, v in current.items() if k not in {"_id", "version", "created_at", "updated_at"}}
+    for key in ("kill_switch", "live_writes"):
+        if key in changes and changes[key] is not None:
+            body[key] = bool(changes[key])
+    body["updated_by"] = by
+    st.put(SYSTEM, SYSTEM_ID, body)
+    return system_state(st)
+
+
+# Gates ----------------------------------------------------------------------------------------
+
+
+def _is_write(step: dict[str, Any]) -> bool:
+    return step.get("tool") in WRITE_TOOLS or step.get("tier", "T0") != "T0"
+
+
+def _target(step: dict[str, Any]) -> dict[str, Any]:
+    args = step.get("args") or {}
+    return {"tool": step.get("tool"), "job": step.get("job") or "", **{k: str(args[k]) for k in TARGET_ARGS if args.get(k) not in (None, "")}}
+
+
+def register(run_id: str, decision: dict[str, Any], principal: dict[str, Any], store: Optional[DocStore] = None) -> dict[str, Any]:
+    st = _store(store)
+    existing = st.get(GATES, run_id)
+    if existing:
+        if existing.get("decision_id") != decision.get("id"):
+            raise GateError(409, "This run is registered to another decision.")
+        return existing
+    if decision.get("status") != "planned":
+        raise GateError(409, "The decision has no settled plan to run.")
+    steps = decision.get("steps") or []
+    if plan_hash(steps) != decision.get("plan_hash"):
+        raise GateError(409, "The plan changed after it was decided.")
+    if int(decision.get("confidence") or 0) < 100 and decision.get("kind") == "plan":
+        raise GateError(409, "The plan is not at confidence 100.")
+    writes = [s for s in steps if _is_write(s)]
+    role = decision.get("requester_role") or principal.get("role", "member")
+    state = "approved" if (not writes or role == "admin") else "awaiting_approval"
+    st.claim("decisions", decision["id"], {"status": "planned"}, {"status": "running", "run_id": run_id})
+    return st.put(
+        GATES,
+        run_id,
+        {
+            "run_id": run_id,
+            "decision_id": decision["id"],
+            "chat_id": decision.get("chat_id", ""),
+            "plan_hash": decision.get("plan_hash"),
+            "steps": [_target(s) | {"id": s.get("id"), "write": _is_write(s)} for s in steps],
+            "requested_by": decision.get("requested_by", ""),
+            "requester_role": role,
+            "state": state,
+            "approved_by": principal.get("user_id", "") if state == "approved" and writes else "",
+            "authorized": [],
+        },
+    )
+
+
+FOLLOWUP_READS = frozenset(
+    {"logs.search", "prom.query", "grafana.query", "obs.service_health", "jenkins.query", "vm.status", "vm.inspect", "vm.ssh", "azure.health", "cost.query"}
+)
+MAX_FOLLOWUP_ROUNDS = 3
+MAX_RUN_STEPS = 20
+
+
+def extend(run_id: str, decision: dict[str, Any], steps: list[dict[str, Any]], store: Optional[DocStore] = None) -> dict[str, Any]:
+    """Add read-only follow-up steps to a running plan: the observe-and-read-more loop.
+
+    Only reads are accepted, each is checked like a delegated step, and the plan hash is renewed on both
+    the decision and the gate, so authorize() keeps refusing anything that was not checked here."""
+    from app.decide.planner import TOOLS_BY_INTENT, validate_steps
+
+    st = _store(store)
+    gate = st.get(GATES, run_id)
+    if not gate or gate.get("decision_id") != decision.get("id"):
+        raise GateError(404, "This run was not registered from that decision.")
+    if gate.get("state") not in {"approved", "running"}:
+        raise GateError(409, f"The run is {gate.get('state')}; no more steps can be added.")
+    rounds = int(gate.get("followup_rounds") or 0)
+    if rounds >= MAX_FOLLOWUP_ROUNDS:
+        raise GateError(409, f"This run already had {MAX_FOLLOWUP_ROUNDS} follow-up rounds.")
+    current = list(decision.get("steps") or [])
+    if not steps:
+        return {"ok": True, "rejected": [], "plan_hash": decision.get("plan_hash"), "steps": current, "added": []}
+    room = MAX_RUN_STEPS - len(current)
+    if room <= 0:
+        raise GateError(409, f"The run already has {MAX_RUN_STEPS} steps.")
+    added: list[dict[str, Any]] = []
+    for offset, step in enumerate(steps[: min(4, room)], start=1):
+        tool = str(step.get("tool") or "")
+        added.append({"id": len(current) + offset, "tool": tool, "tier": "T0", "job": str(step.get("job") or ""), "args": {k: str(v) for k, v in (step.get("args") or {}).items()}, "confidence": 100, "followup": rounds + 1})
+    intent = decision.get("intent", "other")
+    constraints = dict(decision.get("constraints") or {})
+    constraints["allowed_tools"] = sorted((set(constraints.get("allowed_tools") or TOOLS_BY_INTENT.get(intent, frozenset())) | FOLLOWUP_READS) - WRITE_TOOLS)
+    constraints["writes"] = False
+    rejected = validate_steps(intent, constraints, added)
+    flagged = {r["step"] for r in rejected}
+    for index, step in enumerate(added, start=1):
+        if step.get("tier", "T0") != "T0" and str(index) not in flagged:
+            rejected.append({"step": str(index), "tool": step["tool"], "reason": "a follow-up step may only read"})
+    if rejected:
+        return {"ok": False, "rejected": rejected, "plan_hash": decision.get("plan_hash"), "steps": current, "added": []}
+    combined = current + added
+    digest = plan_hash(combined)
+    if not st.claim(GATES, run_id, {"plan_hash": gate.get("plan_hash")}, {
+        "plan_hash": digest,
+        "steps": list(gate.get("steps") or []) + [_target(s) | {"id": s["id"], "write": False} for s in added],
+        "followup_rounds": rounds + 1,
+    }):
+        raise GateError(409, "The run changed while the follow-up was being added. Try again.")
+    st.claim("decisions", decision["id"], {"plan_hash": decision.get("plan_hash")}, {"steps": combined, "plan_hash": digest})
+    return {"ok": True, "rejected": [], "plan_hash": digest, "steps": combined, "added": added}
+
+
+def get_gate(run_id: str, store: Optional[DocStore] = None) -> Optional[dict[str, Any]]:
+    return _store(store).get(GATES, run_id)
+
+
+def authorize(run_id: str, step_id: int, step: dict[str, Any], plan: str, store: Optional[DocStore] = None) -> dict[str, Any]:
+    st = _store(store)
+    gate = st.get(GATES, run_id)
+    if not gate:
+        return {"ok": False, "reason": "This run was not registered from a decision, so its steps may not run."}
+    if plan != gate.get("plan_hash"):
+        return {"ok": False, "reason": "The plan hash does not match the decided plan."}
+    registered = next((s for s in gate.get("steps") or [] if int(s.get("id") or 0) == int(step_id)), None)
+    if registered is None:
+        return {"ok": False, "reason": f"Step {step_id} is not in the decided plan."}
+    asked = _target(step)
+    for key, value in asked.items():
+        if key in registered and str(registered[key]) != str(value):
+            return {"ok": False, "reason": f"Step {step_id} {key} is {value}, but the decided plan says {registered[key]}."}
+    if registered.get("write"):
+        system = system_state(st)
+        if system["kill_switch"]:
+            return {"ok": False, "reason": "Writes are paused by the kill switch."}
+        if gate.get("state") != "approved":
+            return {"ok": False, "reason": "An admin has not approved this run yet." if gate.get("state") == "awaiting_approval" else f"The run is {gate.get('state')}."}
+    log = list(gate.get("authorized") or []) + [{"step": int(step_id), "at": now_iso()}]
+    st.claim(GATES, run_id, {"plan_hash": gate.get("plan_hash")}, {"authorized": log[-50:]})
+    return {"ok": True, "reason": "", "write": bool(registered.get("write")), "live_writes": system_state(st)["live_writes"]}
+
+
+def decide_gate(run_id: str, action: str, by: dict[str, Any], store: Optional[DocStore] = None) -> dict[str, Any]:
+    """approve or reject a waiting run. Only an admin; the first answer wins."""
+    st = _store(store)
+    if by.get("role") != "admin":
+        raise GateError(403, "Only an admin can approve or reject.")
+    if action not in {"approve", "reject"}:
+        raise GateError(400, "action must be approve or reject")
+    gate = st.get(GATES, run_id)
+    if not gate:
+        raise GateError(404, "Unknown run.")
+    new_state = "approved" if action == "approve" else "rejected"
+    if not st.claim(GATES, run_id, {"state": "awaiting_approval"}, {"state": new_state, "approved_by" if action == "approve" else "rejected_by": by.get("user_id", ""), "decided_at": now_iso()}):
+        current = (st.get(GATES, run_id) or {}).get("state")
+        raise GateError(409, f"The run is already {current}.")
+    return st.get(GATES, run_id) or {}
+
+
+def close_gate(run_id: str, state: str, store: Optional[DocStore] = None) -> None:
+    st = _store(store)
+    gate = st.get(GATES, run_id)
+    if gate:
+        st.claim(GATES, run_id, {"run_id": run_id}, {"state": state, "closed_at": now_iso()})
+        st.claim("decisions", gate["decision_id"], {"status": "running"}, {"status": state})
+
+
+# Approval tokens (v2) ---------------------------------------------------------------------------------
+
+
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def issue_token(run_id: str, action: str, admin: dict[str, Any], store: Optional[DocStore] = None) -> str:
+    """A one-time link token. Only its sha256 is stored."""
+    raw = secrets.token_urlsafe(32)
+    _store(store).put(
+        TOKENS,
+        _digest(raw),
+        {
+            "run_id": run_id,
+            "action": action,
+            "admin_id": admin.get("user_id", ""),
+            "admin_email": admin.get("email", ""),
+            "expires_at": (datetime.now(timezone.utc) + TOKEN_TTL).isoformat(),
+            "used": False,
+        },
+    )
+    return raw
+
+
+def peek_token(raw: str, store: Optional[DocStore] = None) -> dict[str, Any]:
+    """What a link would do, for the confirmation page. Does not use the token."""
+    row = _store(store).get(TOKENS, _digest(raw or ""))
+    if not row:
+        return {"ok": False, "reason": "This link is not valid."}
+    if row.get("used"):
+        return {"ok": False, "reason": "This link was already used.", "run_id": row["run_id"], "action": row["action"]}
+    if row.get("expires_at", "") < datetime.now(timezone.utc).isoformat():
+        return {"ok": False, "reason": "This link has expired.", "run_id": row["run_id"], "action": row["action"]}
+    return {"ok": True, "run_id": row["run_id"], "action": row["action"]}
+
+
+def consume_token(raw: str, store: Optional[DocStore] = None) -> dict[str, Any]:
+    """POST only. Marks the token used, then approves or rejects as the admin it was issued to."""
+    st = _store(store)
+    digest = _digest(raw or "")
+    seen = peek_token(raw, st)
+    if not seen["ok"]:
+        raise GateError(410, seen["reason"])
+    if not st.claim(TOKENS, digest, {"used": False}, {"used": True, "used_at": now_iso()}):
+        raise GateError(410, "This link was already used.")
+    row = st.get(TOKENS, digest) or {}
+    gate = decide_gate(row["run_id"], row["action"], {"role": "admin", "user_id": row.get("admin_id") or row.get("admin_email", "")}, st)
+    # Sibling links for the same run stop working once one is used.
+    for other in st.find(TOKENS, {"run_id": row["run_id"], "used": False}):
+        st.claim(TOKENS, other["id"], {"used": False}, {"used": True, "used_at": now_iso(), "superseded": True})
+    return gate
+
+
+def approval_mail(
+    run_id: str,
+    admins: list[dict[str, Any]],
+    origin: str,
+    summary: dict[str, Any],
+    store: Optional[DocStore] = None,
+) -> list[str]:
+    """One mail per admin, each with its own approve and reject links, through the outbox."""
+    from app.notify.outbox import get_outbox, render
+
+    st = _store(store)
+    gate = st.get(GATES, run_id)
+    if not gate:
+        raise GateError(404, "Unknown run.")
+    decision = st.get("decisions", gate["decision_id"]) or {}
+    steps = [
+        {"id": s.get("id"), "tool": s.get("tool"), "target": s.get("job") or s.get("machine") or s.get("service") or "", "tier": "write" if s.get("write") else "read"}
+        for s in gate.get("steps") or []
+    ]
+    queued: list[str] = []
+    base = origin.rstrip("/")
+    for admin in admins:
+        email = str(admin.get("email") or "").strip()
+        if not email:
+            continue
+        approve = issue_token(run_id, "approve", admin, st)
+        reject = issue_token(run_id, "reject", admin, st)
+        values = {
+            "title": summary.get("title") or f"run {run_id}",
+            "requester": summary.get("requester") or gate.get("requested_by", "A member"),
+            "question": summary.get("question") or decision.get("question", ""),
+            "steps": steps,
+            "confidence": decision.get("confidence", 100),
+            "why": summary.get("why", ""),
+            "approve_url": f"{base}/approvals/{approve}",
+            "reject_url": f"{base}/approvals/{reject}",
+        }
+        mail = get_outbox().enqueue(
+            email,
+            f"Approval needed: {values['title']}",
+            render("approval.txt.j2", **values),
+            render("approval.html.j2", **values),
+            kind="approval",
+            ref=run_id,
+        )
+        queued.append(mail["id"])
+    return queued

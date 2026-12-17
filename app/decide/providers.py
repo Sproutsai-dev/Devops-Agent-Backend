@@ -1,0 +1,317 @@
+"""Live lists the decision reads before it scores: Jenkins jobs, ACR tags, Grafana datasources, Azure groups, machines.
+
+Every list is cached for a minute and can be swapped for a fake in tests. A list that cannot be read
+records its error, and the decision turns that error into a reply instead of a guess.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+import httpx
+
+CACHE_SECONDS = 60.0
+# A list older than CACHE_SECONDS is still served (and refreshed in the background) until it is this old.
+STALE_SECONDS = 600.0
+TIMEOUT = 15.0
+
+
+@dataclass
+class Listing:
+    items: list[Any]
+    error: str = ""
+    stale: bool = False  # served from the last good read while the system did not answer
+
+
+class _Cache:
+    """Per-list cache. Fresh hits are instant; a stale hit is served while one background refresh runs;
+    a failed read falls back to the last good list (marked stale) so a short outage does not stop a decision."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._data: dict[str, tuple[float, Listing]] = {}
+        self._good: dict[str, tuple[float, Listing]] = {}
+        self._loading: set[str] = set()
+
+    def _load(self, key: str, load: Callable[[], list[Any]]) -> Listing:
+        now = time.time()
+        try:
+            listing = Listing(list(load()))
+        except Exception as exc:  # the system did not answer; never invent a list
+            error = f"{type(exc).__name__}: {exc}"[:300]
+            with self._lock:
+                good = self._good.get(key)
+            if good and now - good[0] < STALE_SECONDS:
+                listing = Listing(list(good[1].items), error, stale=True)
+            else:
+                listing = Listing([], error)
+        with self._lock:
+            # Errors are cached for a few seconds only, so a recovered system is read again quickly.
+            self._data[key] = (now if not listing.error else now - CACHE_SECONDS + 5, listing)
+            if not listing.error:
+                self._good[key] = (now, listing)
+            self._loading.discard(key)
+        return listing
+
+    def get(self, key: str, load: Callable[[], list[Any]]) -> Listing:
+        now = time.time()
+        with self._lock:
+            hit = self._data.get(key)
+            if hit and now - hit[0] < CACHE_SECONDS:
+                return hit[1]
+            good = self._good.get(key)
+            refresh = bool(good and now - good[0] < STALE_SECONDS and key not in self._loading)
+            if refresh:
+                self._loading.add(key)
+        if refresh and good:
+            threading.Thread(target=self._load, args=(key, load), daemon=True, name=f"cache-{key}").start()
+            return good[1]
+        return self._load(key, load)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+            self._good.clear()
+
+
+@dataclass
+class Providers:
+    jenkins_jobs: Callable[[], list[str]]
+    acr_tags: Callable[[str], list[str]]
+    datasources: Callable[[], list[dict[str, Any]]]
+    datasource_ok: Callable[[str], bool]
+    azure_groups: Callable[[], list[dict[str, Any]]]
+    machines: Callable[[], list[dict[str, Any]]]
+    cache: _Cache = field(default_factory=_Cache)
+
+    def jobs(self) -> Listing:
+        return self.cache.get("jobs", self.jenkins_jobs)
+
+    def tags(self, repo: str) -> Listing:
+        return self.cache.get(f"tags:{repo}", lambda: self.acr_tags(repo))
+
+    def grafana(self) -> Listing:
+        return self.cache.get("datasources", self.datasources)
+
+    def groups(self) -> Listing:
+        return self.cache.get("groups", self.azure_groups)
+
+    def fleet(self) -> Listing:
+        return self.cache.get("machines", self.machines)
+
+    def prefetch(self, repos: Optional[list[str]] = None, wait: float = 0.0) -> None:
+        """Read every list at once instead of one after another. With wait, block up to that many seconds."""
+        tasks: list[Callable[[], Listing]] = [self.jobs, self.grafana, self.groups, self.fleet]
+        tasks += [(lambda r=repo: self.tags(r)) for repo in (repos or [])]
+        threads = [threading.Thread(target=task, daemon=True) for task in tasks]
+        for thread in threads:
+            thread.start()
+        if wait:
+            deadline = time.time() + wait
+            for thread in threads:
+                thread.join(max(0.0, deadline - time.time()))
+
+
+def start_warmer(providers: "Providers", every: float = CACHE_SECONDS - 10) -> threading.Thread:
+    """Keep the lists warm so a question never waits on Jenkins, Grafana or Azure to answer."""
+
+    def loop() -> None:
+        while True:
+            try:
+                providers.prefetch()
+            except Exception:  # pragma: no cover - a warm-up failure only costs latency
+                pass
+            time.sleep(max(5.0, every))
+
+    thread = threading.Thread(target=loop, daemon=True, name="decide-warmer")
+    thread.start()
+    return thread
+
+
+# Live readers ----------------------------------------------------------------------------------------
+
+
+def _live_jobs() -> list[str]:
+    """Every job, inside folders and views. software-stack-pipelines is a view, production is a folder."""
+    from app.connectors.live import _basic, _jenkins_auth
+
+    url, user, secret = _jenkins_auth()
+    if not url or not secret:
+        raise RuntimeError("Jenkins is not connected")
+    headers = _basic(user, secret)
+    tree = "jobs[name,_class,jobs[name,_class,jobs[name,_class]]],views[name,jobs[name]]"
+    with httpx.Client(timeout=TIMEOUT) as client:
+        res = client.get(f"{url}/api/json", params={"tree": tree}, headers=headers)
+    res.raise_for_status()
+    data = res.json() or {}
+    names: list[str] = []
+
+    def walk(jobs: list[dict[str, Any]], prefix: str) -> None:
+        for job in jobs or []:
+            name = job.get("name") or ""
+            if not name:
+                continue
+            full = f"{prefix}/{name}" if prefix else name
+            if "Folder" in str(job.get("_class") or "") or job.get("jobs"):
+                walk(job.get("jobs") or [], full)
+            else:
+                names.append(full)
+
+    walk(data.get("jobs") or [], "")
+    seen = {n.split("/")[-1] for n in names if "/" in n}
+    for view in data.get("views") or []:
+        vname = view.get("name") or ""
+        if not vname or vname.lower() == "all":
+            continue
+        for job in view.get("jobs") or []:
+            leaf = job.get("name") or ""
+            if leaf and leaf not in seen:
+                full = f"{vname}/{leaf}"
+                if full not in names:
+                    names.append(full)
+    return sorted(set(names))
+
+
+def _live_tags(repo: str) -> list[str]:
+    from app.connectors.live import LiveACR
+
+    return LiveACR().list_tags(repo)
+
+
+def _grafana_headers() -> tuple[str, dict[str, str]]:
+    from app.connectors.live import _basic, _secret
+
+    url = _secret("GRAFANA_LOGS_URL", "GRAFANA_URL").rstrip("/")
+    if not url:
+        raise RuntimeError("Grafana is not connected")
+    headers: dict[str, str] = {"accept": "application/json"}
+    user, password = _secret("GRAFANA_LOGS_USER", "GRAFANA_USER"), _secret("GRAFANA_LOGS_PASSWORD", "GRAFANA_PASSWORD")
+    token = _secret("GRAFANA_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    elif user and password:
+        headers.update(_basic(user, password))
+    return url, headers
+
+
+def _live_datasources() -> list[dict[str, Any]]:
+    from app.connectors.live import _secret
+
+    rows: list[dict[str, Any]] = []
+    try:
+        url, headers = _grafana_headers()
+        with httpx.Client(timeout=TIMEOUT) as client:
+            res = client.get(f"{url}/api/datasources", headers=headers)
+        res.raise_for_status()
+        for row in res.json() or []:
+            rows.append({k: row.get(k) for k in ("uid", "name", "type", "isDefault")})
+    except Exception:
+        if not _secret("PROMETHEUS_URL"):
+            raise
+    if _secret("PROMETHEUS_URL") and not any(str(r.get("type")) == "prometheus" for r in rows):
+        rows.append({"uid": "direct-prometheus", "name": "prometheus", "type": "prometheus", "isDefault": True})
+    return rows
+
+
+def _live_datasource_ok(uid: str) -> bool:
+    if uid == "direct-prometheus":
+        return True
+    url, headers = _grafana_headers()
+    with httpx.Client(timeout=TIMEOUT) as client:
+        res = client.get(f"{url}/api/datasources/uid/{uid}/health", headers=headers)
+    return res.status_code < 400
+
+
+def _live_groups() -> list[dict[str, Any]]:
+    from app.connectors.live import _arm_token, _secret
+
+    token = _arm_token()
+    sub = _secret("AZURE_SUBSCRIPTION_ID")
+    if not token or not sub:
+        raise RuntimeError("Azure is not connected")
+    headers = {"Authorization": f"Bearer {token}"}
+    base = f"https://management.azure.com/subscriptions/{sub}"
+    with httpx.Client(timeout=TIMEOUT) as client:
+        res = client.get(f"{base}/resourcegroups", params={"api-version": "2021-04-01"}, headers=headers)
+        res.raise_for_status()
+        groups = [{"name": g.get("name"), "resources": []} for g in (res.json() or {}).get("value") or []]
+        listed = client.get(f"{base}/resources", params={"api-version": "2021-04-01", "$top": 1000}, headers=headers)
+        if listed.status_code < 400:
+            by_group: dict[str, list[str]] = {}
+            for item in (listed.json() or {}).get("value") or []:
+                rid = str(item.get("id") or "")
+                parts = rid.split("/")
+                if "resourceGroups" in parts:
+                    gname = parts[parts.index("resourceGroups") + 1].lower()
+                    by_group.setdefault(gname, []).append(str(item.get("name") or ""))
+            for g in groups:
+                g["resources"] = by_group.get(str(g["name"]).lower(), [])
+    return groups
+
+
+def _machines() -> list[dict[str, Any]]:
+    from app.fleet.machines import load_machines
+
+    return load_machines()
+
+
+def live_providers() -> Providers:
+    return Providers(_live_jobs, _live_tags, _live_datasources, _live_datasource_ok, _live_groups, _machines)
+
+
+def mock_providers(world: Any = None) -> Providers:
+    """Fakes for tests and MOCK_CONNECTORS=true. Jobs and tags come from the mock world when given."""
+    from app.registry.schema import load_registry
+
+    registry = load_registry()
+
+    def jobs() -> list[str]:
+        names: set[str] = set()
+        for svc in registry.services.values():
+            names.update(svc.prod_deploy_jobs)
+            for job in (svc.staging_deploy_job, svc.patch_build_job, svc.staging_build_job):
+                if job:
+                    names.add(job)
+        if world is not None:
+            names.update(getattr(world.jenkins, "jobs", {}).keys())
+        return sorted(names)
+
+    def tags(repo: str) -> list[str]:
+        if world is not None:
+            return world.acr.list_tags(repo)
+        return ["0.01.28.05", "0.01.28.06", "0.01.29.01"]
+
+    def datasources() -> list[dict[str, Any]]:
+        return [
+            {"uid": "loki-prod", "name": "Loki prod", "type": "loki", "isDefault": False},
+            {"uid": "loki-test", "name": "Loki test", "type": "loki", "isDefault": False},
+            {"uid": "prom", "name": "Prometheus prod", "type": "prometheus", "isDefault": True},
+        ]
+
+    def groups() -> list[dict[str, Any]]:
+        return [
+            {"name": "sprouts-prod-rg", "resources": ["sprouts-prod-app", "sprouts-prod-db"]},
+            {"name": "sprouts-test-rg", "resources": ["sprouts-test-app", "sprouts-test-db"]},
+        ]
+
+    return Providers(jobs, tags, datasources, lambda uid: True, groups, _machines)
+
+
+_providers: Optional[Providers] = None
+
+
+def get_providers() -> Providers:
+    global _providers
+    if _providers is None:
+        mock = os.environ.get("MOCK_CONNECTORS", "").lower() in {"1", "true", "yes"}
+        _providers = mock_providers() if mock else live_providers()
+    return _providers
+
+
+def set_providers(providers: Optional[Providers]) -> None:
+    global _providers
+    _providers = providers

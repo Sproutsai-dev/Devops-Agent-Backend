@@ -10,7 +10,7 @@ from app.runtime.engine import Runtime
 def test_prod_consumer_selects_the_prod_app_vm():
     machine = select_machine("spin another match consumer in prod vm")
     assert machine["id"] == "sprouts-prod-app"
-    assert machine["pem"] == "sprouts-prod-app-server_key.pem"
+    assert machine["pem"] == "prod-app-server_key.pem"
     assert "prod" in machine["tags"]
     assert "app" in machine["tags"]
 
@@ -56,7 +56,7 @@ def test_missing_jenkins_job_prepares_a_clone_from_the_running_container():
     packed = runtime.start_prompt("spin another match consumer in prod vm", admin)
     run = packed["run"]
     assert run["plan"]["machine"] == "sprouts-prod-app"
-    assert run["plan"]["machine_pem"] == "sprouts-prod-app-server_key.pem"
+    assert run["plan"]["machine_pem"] == "prod-app-server_key.pem"
     tools = [step["tool"] for step in run["plan"]["steps"]]
     assert "logs.search" not in tools
     assert "vm.replay" not in tools

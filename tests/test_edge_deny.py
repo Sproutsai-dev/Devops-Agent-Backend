@@ -1,8 +1,19 @@
-import sys
+"""The sub-agent's deny list. It lives in Devops-Sub-Agent/agent.py beside this repository."""
+
+import importlib.util
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "edge-collector"))
-from collector import denied
+import pytest
+
+_AGENT = Path(__file__).resolve().parents[2] / "Devops-Sub-Agent" / "agent.py"
+
+if not _AGENT.is_file():
+    pytest.skip("Devops-Sub-Agent is not checked out beside this repository", allow_module_level=True)
+
+_spec = importlib.util.spec_from_file_location("sub_agent", _AGENT)
+sub_agent = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(sub_agent)
+denied = sub_agent.denied
 
 
 def test_denied_paths():

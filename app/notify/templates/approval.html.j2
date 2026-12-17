@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+<body style="font-family: -apple-system, Segoe UI, Arial, sans-serif; color: #1f2328; max-width: 640px;">
+  <h2 style="margin: 0 0 12px;">Approval needed: {{ title }}</h2>
+  <p>{{ requester }} asked: <em>{{ question }}</em></p>
+  <table style="border-collapse: collapse; width: 100%; margin: 12px 0;">
+    <tr><th align="left" style="border-bottom: 1px solid #d0d7de; padding: 6px;">#</th><th align="left" style="border-bottom: 1px solid #d0d7de; padding: 6px;">Step</th><th align="left" style="border-bottom: 1px solid #d0d7de; padding: 6px;">Target</th><th align="left" style="border-bottom: 1px solid #d0d7de; padding: 6px;">Tier</th></tr>
+    {% for step in steps %}
+    <tr><td style="padding: 6px;">{{ step.id }}</td><td style="padding: 6px;">{{ step.tool }}</td><td style="padding: 6px;">{{ step.target }}</td><td style="padding: 6px;">{{ step.tier }}</td></tr>
+    {% endfor %}
+  </table>
+  <p>Confidence: {{ confidence }}. {{ why }}</p>
+  <p>
+    <a href="{{ approve_url }}" style="background: #1f883d; color: #fff; padding: 8px 14px; text-decoration: none; border-radius: 6px;">Approve</a>
+    &nbsp;
+    <a href="{{ reject_url }}" style="background: #cf222e; color: #fff; padding: 8px 14px; text-decoration: none; border-radius: 6px;">Reject</a>
+  </p>
+  <p style="color: #59636e; font-size: 12px;">These links open a confirmation page and expire in 24 hours. Each works once.</p>
+</body>
+</html>
