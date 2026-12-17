@@ -1,0 +1,15 @@
+Approval needed: {{ title }}
+
+{{ requester }} asked: {{ question }}
+
+Steps:
+{% for step in steps %}
+  {{ step.id }}. {{ step.tool }} {{ step.target }} ({{ step.tier }})
+{% endfor %}
+
+Confidence: {{ confidence }}. {{ why }}
+
+Approve: {{ approve_url }}
+Reject:  {{ reject_url }}
+
+These links open a confirmation page and expire in 24 hours. Each works once.

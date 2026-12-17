@@ -95,13 +95,21 @@ def log_ses_status() -> None:
     logger.info("ses missing reason=SMTP credentials and the AWS access key are not available")
 
 
-def _send_smtp(smtp: dict[str, str], sender: str, to: str, subject: str, text: str) -> None:
-    """SES SMTP on port 465. The same host the product mailer uses."""
+def build_message(sender: str, to: str, subject: str, text: str, html: str | None = None) -> EmailMessage:
+    """Plain text always; an HTML part as multipart/alternative when given."""
     message = EmailMessage()
     message["From"] = sender
     message["To"] = to
     message["Subject"] = subject
     message.set_content(text)
+    if html:
+        message.add_alternative(html, subtype="html")
+    return message
+
+
+def _send_smtp(smtp: dict[str, str], sender: str, to: str, subject: str, text: str, html: str | None = None) -> None:
+    """SES SMTP on port 465. The same host the product mailer uses."""
+    message = build_message(sender, to, subject, text, html)
     try:
         with smtplib.SMTP_SSL(smtp["host"], int(smtp["port"]), timeout=20) as client:
             client.login(smtp["user"], smtp["password"])
@@ -111,13 +119,13 @@ def _send_smtp(smtp: dict[str, str], sender: str, to: str, subject: str, text: s
         raise RuntimeError("Amazon SES did not accept the message")
 
 
-def send_mail(to: str, subject: str, text: str) -> None:
-    """Send one plain-text message. SMTP is used when those credentials exist."""
+def send_mail(to: str, subject: str, text: str, html: str | None = None) -> None:
+    """Send one message, plain text with an optional HTML part. SMTP is used when those credentials exist."""
     sender = (os.environ.get("SES_FROM") or _DEFAULT_FROM).strip()
     smtp = smtp_credentials()
     # The IAM user in this vault cannot call ses:SendEmail. SMTP can.
     if smtp["user"] and smtp["password"] and sender:
-        _send_smtp(smtp, sender, to, subject, text)
+        _send_smtp(smtp, sender, to, subject, text, html)
         return
     creds = ses_credentials()
     if not creds["access_key"] or not creds["secret_key"] or not creds["sender"]:
@@ -135,6 +143,9 @@ def send_mail(to: str, subject: str, text: str) -> None:
         Destination={"ToAddresses": [to]},
         Message={
             "Subject": {"Data": subject, "Charset": "UTF-8"},
-            "Body": {"Text": {"Data": text, "Charset": "UTF-8"}},
+            "Body": {
+                "Text": {"Data": text, "Charset": "UTF-8"},
+                **({"Html": {"Data": html, "Charset": "UTF-8"}} if html else {}),
+            },
         },
     )
