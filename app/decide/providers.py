@@ -1,4 +1,5 @@
-"""Live lists the decision reads before it scores: Jenkins jobs, ACR tags, Grafana datasources, Azure groups, machines.
+"""Live lists the decision reads before it scores: Jenkins jobs, ACR tags, Grafana datasources, Azure groups, machines,
+and the services actually running (Prometheus containers, with the hosts they run on).
 
 Every list is cached for a minute and can be swapped for a fake in tests. A list that cannot be read
 records its error, and the decision turns that error into a reply instead of a guess.
@@ -7,6 +8,7 @@ records its error, and the decision turns that error into a reply instead of a g
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -86,6 +88,7 @@ class Providers:
     datasource_ok: Callable[[str], bool]
     azure_groups: Callable[[], list[dict[str, Any]]]
     machines: Callable[[], list[dict[str, Any]]]
+    live_services: Callable[[], list[dict[str, Any]]] = field(default=lambda: [])
     cache: _Cache = field(default_factory=_Cache)
 
     def jobs(self) -> Listing:
@@ -103,9 +106,13 @@ class Providers:
     def fleet(self) -> Listing:
         return self.cache.get("machines", self.machines)
 
+    def services(self) -> Listing:
+        """Services running now: [{name, hosts: [instance...], logs: bool}], from Prometheus (and Loki labels)."""
+        return self.cache.get("live_services", self.live_services)
+
     def prefetch(self, repos: Optional[list[str]] = None, wait: float = 0.0) -> None:
         """Read every list at once instead of one after another. With wait, block up to that many seconds."""
-        tasks: list[Callable[[], Listing]] = [self.jobs, self.grafana, self.groups, self.fleet]
+        tasks: list[Callable[[], Listing]] = [self.jobs, self.grafana, self.groups, self.fleet, self.services]
         tasks += [(lambda r=repo: self.tags(r)) for repo in (repos or [])]
         threads = [threading.Thread(target=task, daemon=True) for task in tasks]
         for thread in threads:
@@ -212,7 +219,10 @@ def _live_datasources() -> list[dict[str, Any]]:
     except Exception:
         if not _secret("PROMETHEUS_URL"):
             raise
-    if _secret("PROMETHEUS_URL") and not any(str(r.get("type")) == "prometheus" for r in rows):
+    if _secret("PROMETHEUS_URL"):
+        # The console reads metrics from PROMETHEUS_URL itself. A Grafana Prometheus datasource on the logs host
+        # may have no URL configured (its health check fails), so the direct one is the metrics source.
+        rows = [r for r in rows if str(r.get("type")) != "prometheus"]
         rows.append({"uid": "direct-prometheus", "name": "prometheus", "type": "prometheus", "isDefault": True})
     return rows
 
@@ -253,6 +263,51 @@ def _live_groups() -> list[dict[str, Any]]:
     return groups
 
 
+# Agents that run on every host. They are not what a person asks about.
+_SKIP_CONTAINERS = {"cadvisor", "node-exporter", "promtail"}
+_CONTAINER_NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,79}$")
+
+
+def _loki_containers(client: httpx.Client) -> set[str]:
+    """Container labels Loki holds logs for (last 6 hours), across every Loki datasource. Empty when unreadable."""
+    names: set[str] = set()
+    try:
+        url, headers = _grafana_headers()
+        listed = client.get(f"{url}/api/datasources", headers=headers, timeout=10.0)
+        listed.raise_for_status()
+        for ds in listed.json() or []:
+            if str(ds.get("type") or "").lower() != "loki" or re.search(r"amaara|amara", str(ds.get("name") or ""), re.I):
+                continue
+            res = client.get(f"{url}/api/datasources/proxy/uid/{ds.get('uid')}/loki/api/v1/label/container/values", headers=headers, timeout=10.0)
+            if res.status_code < 400:
+                names.update(str(n) for n in (res.json() or {}).get("data") or [])
+    except Exception:
+        return names
+    return names
+
+
+def _live_services() -> list[dict[str, Any]]:
+    from app.connectors.live import _secret
+
+    url = _secret("PROMETHEUS_URL").rstrip("/")
+    if not url:
+        raise RuntimeError("Prometheus is not connected")
+    query = 'max by (name, instance) (container_last_seen{name!="",name!="/",name!="POD"})'
+    with httpx.Client(timeout=TIMEOUT) as client:
+        res = client.get(f"{url}/api/v1/query", params={"query": query})
+        res.raise_for_status()
+        rows = ((res.json() or {}).get("data") or {}).get("result") or []
+        logged = _loki_containers(client)
+    hosts: dict[str, set[str]] = {}
+    for row in rows:
+        metric = row.get("metric") or {}
+        name, instance = str(metric.get("name") or ""), str(metric.get("instance") or "")
+        if not _CONTAINER_NAME.match(name) or name in _SKIP_CONTAINERS:
+            continue
+        hosts.setdefault(name, set()).add(instance)
+    return [{"name": name, "hosts": sorted(h for h in found if h), "logs": name in logged} for name, found in sorted(hosts.items())]
+
+
 def _machines() -> list[dict[str, Any]]:
     from app.fleet.machines import load_machines
 
@@ -260,7 +315,7 @@ def _machines() -> list[dict[str, Any]]:
 
 
 def live_providers() -> Providers:
-    return Providers(_live_jobs, _live_tags, _live_datasources, _live_datasource_ok, _live_groups, _machines)
+    return Providers(_live_jobs, _live_tags, _live_datasources, _live_datasource_ok, _live_groups, _machines, _live_services)
 
 
 def mock_providers(world: Any = None) -> Providers:

@@ -82,6 +82,33 @@ def match_services(text: str, registry: ServiceRegistry) -> list[tuple[Service, 
     return top
 
 
+def match_live(text: str, live: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The running service the sentence names by whole words (qwen36-prod, dcgm-exporter). Longest name wins."""
+    norm = f" {_norm(text)} "
+    best: Optional[dict[str, Any]] = None
+    for row in live or []:
+        name = str(row.get("name") or "")
+        needle = _norm(name)
+        if len(needle) < 3:
+            continue
+        if re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", norm):
+            if best is None or len(name) > len(str(best.get("name") or "")):
+                best = row
+    return best
+
+
+def named_in(question: str, service: Service) -> bool:
+    """True when the sentence carries one of the service's own words: the model may not invent a service."""
+    words = set(re.findall(r"[a-z0-9]+", (question or "").lower()))
+    qc = compact(question)
+    for label in service_labels(service):
+        if len(compact(label)) >= 4 and compact(label) in qc:
+            return True
+        if any(len(part) >= 5 and part in words for part in re.findall(r"[a-z0-9]+", label.lower())):
+            return True
+    return False
+
+
 @dataclass
 class Slots:
     question: str
@@ -103,6 +130,10 @@ class Slots:
     intent_confidence: int = 100
     intent_rule: str = ""
     intent_candidates: list[dict[str, Any]] = field(default_factory=list)
+    # A running service the question names that is not in services.yaml (a Prometheus container).
+    live_service: str = ""
+    live_hosts: list[str] = field(default_factory=list)
+    live_logs: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -231,13 +262,19 @@ def needs_model(slots: Slots, context: Optional[dict[str, Any]] = None) -> bool:
         return True
     if slots.refers_job or slots.refers_tag or slots.refers_service or _REFERS.search(slots.question or ""):
         return True
-    if slots.intent not in _NO_SERVICE_NEEDED and not (slots.service or slots.service_candidates):
+    if slots.intent not in _NO_SERVICE_NEEDED and not (slots.service or slots.service_candidates or slots.live_service):
         return True
     return False
 
 
 def extract_with_model(
-    model, slots: Slots, registry: ServiceRegistry, turns: list[dict[str, Any]], bindings: dict[str, Any], timeout: Optional[float] = None
+    model,
+    slots: Slots,
+    registry: ServiceRegistry,
+    turns: list[dict[str, Any]],
+    bindings: dict[str, Any],
+    timeout: Optional[float] = None,
+    live_names: Optional[list[str]] = None,
 ) -> Slots:
     """Let Claude fill empty slots. Code-filled slots stay; a conflict is recorded.
 
@@ -252,7 +289,10 @@ def extract_with_model(
         content=(
             "You read one DevOps chat question and fill a fixed form. Use only the allowed service names. "
             "Never invent a tag. Use the earlier turns to resolve words such as it, again, and same tag. "
-            f"Allowed services: {', '.join(sorted(registry.services))}. Bound in this chat: {bound or 'nothing'}."
+            "Leave service empty unless the person names it or clearly refers to the one bound in this chat; never pick a default. "
+            f"Allowed services: {', '.join(sorted(registry.services))}. "
+            + (f"Also running now (Prometheus containers): {', '.join(sorted(live_names)[:200])}. " if live_names else "")
+            + f"Bound in this chat: {bound or 'nothing'}."
         )
     )
     try:
@@ -285,8 +325,13 @@ def extract_with_model(
         slots.env = result.env
     elif result.env not in {slots.env, "none"}:
         slots.disagreement.append(f"env: words say {slots.env}, model says {result.env}")
-    if not slots.service and not slots.service_candidates and result.service in registry.services:
-        slots.service = result.service
+    named = not slots.service and not slots.service_candidates and not slots.live_service
+    if named and result.service in registry.services:
+        # Only a service the sentence carries, or the one this chat is about. Never a default.
+        if named_in(slots.question, registry.services[result.service]) or (slots.refers_service and bound.get("service") == result.service):
+            slots.service = result.service
+        else:
+            slots.disagreement.append(f"service: model suggested {result.service}, which the question does not name")
     elif result.service and slots.service and result.service != slots.service:
         slots.disagreement.append(f"service: words say {slots.service}, model says {result.service}")
     # A tag only counts when it is in the person's own sentence.

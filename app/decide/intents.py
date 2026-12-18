@@ -46,7 +46,7 @@ _SIGNALS: dict[str, list[tuple[str, int]]] = {
     "remediate": [(r"\b(fix|resolve|repair|remediate)\b", 70)],
     "containers": [(r"\b(restart|stop|start)\b[\s\S]{0,40}\b(containers?|services?|nginx|consumers?)\b", 60), (r"\b(containers?|services?)\b[\s\S]{0,30}\b(restart|stop|start)\b", 40)],
     "logs": [(r"\b(logs?|log lines|stack ?traces?|loki)\b", 60), (r"\bgrafana\b[\s\S]*\b(errors?|exceptions?)\b", 20)],
-    "metrics": [(r"\b(metrics?|cpu|memory|latency|throughput|prometheus|requests per)\b", 60), (r"\bgrafana\b", 15)],
+    "metrics": [(r"\b(metrics?|cpu|memory|latency|throughput|prometheus|requests per)\b", 60), (r"\bgrafana\b", 15), (r"\b(slow|slower|slowness|sluggish|lagging|laggy|performance|high load|hanging)\b", 55)],
     "azure": [(r"\b(azure|resource groups?)\b", 60)],
     "health": [(r"\b(health|healthy|status|is (it|\w+) (up|down))\b", 45)],
     "jenkins_read": [(r"\bbuild\s*#?\s*\d{1,8}\b", 50), (r"\b(console|failed build|which tests?|why did the build)\b", 30), (r"\bjenkins\b", 25)],

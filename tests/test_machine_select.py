@@ -22,9 +22,15 @@ def test_database_question_selects_the_db_pem():
 
 
 def test_metantz_selects_its_own_pem():
+    machine = select_machine("check the metantz prod consumer")
+    assert machine["id"] == "metantz-prod-app"
+    assert machine["pem"] == "metantz-prod-app-server_key.pem"
+
+
+def test_metantz_without_prod_never_reaches_production():
+    # There is no metantz test server, so a test question stays on a test VM.
     machine = select_machine("spin another metantz consumer")
-    assert machine["id"] == "metantz-test-app"
-    assert machine["pem"] == "metantz-test-app-server_key.pem"
+    assert machine["env"] == "test"
 
 
 def test_spin_consumer_routes_to_consumer_create():

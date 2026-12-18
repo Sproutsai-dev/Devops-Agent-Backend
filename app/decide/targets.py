@@ -6,23 +6,110 @@ import re
 from typing import Any, Callable, Optional
 
 from app.decide.rules import Candidate, Resolution, resolve
-from app.decide.slots import Slots, compact
+from app.decide.slots import Slots, compact, service_labels
 from app.registry.schema import Service, ServiceRegistry
 
 
 # Service ----------------------------------------------------------------------
 
 
-def resolve_service(slots: Slots, registry: ServiceRegistry, bound: Optional[dict[str, Any]]) -> Resolution:
+def resolve_service(
+    slots: Slots,
+    registry: ServiceRegistry,
+    bound: Optional[dict[str, Any]],
+    live: Optional[list[dict[str, Any]]] = None,
+    machines: Optional[list[dict[str, Any]]] = None,
+    live_error: str = "",
+) -> Resolution:
+    live = live or []
+    live_names = {str(row.get("name") or "") for row in live}
     if slots.service:
         svc = registry.services[slots.service]
         return resolve("service", [Candidate(svc.name, 100, "named in the question")], exact=Candidate(svc.name, 100, "named in the question"))
     if slots.service_candidates:
         cands = [Candidate(name, 60, "the question's words match this service") for name in slots.service_candidates]
         return resolve("service", cands)
-    if bound and bound.get("value") and bound["value"] in registry.services:
+    if slots.live_service:
+        hosts = ", ".join(slots.live_hosts) or "a host Prometheus scrapes"
+        chosen = Candidate(slots.live_service, 100, f"named in the question; running on {hosts}", extra={"live": True, "hosts": list(slots.live_hosts), "logs": slots.live_logs})
+        res = resolve("service", [chosen], exact=chosen)
+        res.rule = "live_service"
+        return res
+    if bound and bound.get("value") and (bound["value"] in registry.services or bound["value"] in live_names):
         return resolve("service", [], bound=Candidate(bound["value"], 100, "chosen earlier in this chat"))
-    return resolve("service", [], none_reason="The question does not name a service from the registry.")
+    return _closest_services(slots, registry, live, machines or [], live_error)
+
+
+def _host_words(question: str, machines: list[dict[str, Any]]) -> set[str]:
+    """Hosts the sentence names: an instance name, a machine id, or one of its hints (dgx-2 -> spark-dd23)."""
+    low = (question or "").lower()
+    named: set[str] = set()
+    for m in machines:
+        labels = [str(m.get("id") or ""), *[str(h) for h in m.get("host_hints") or []]]
+        if any(label and len(label) >= 4 and label.lower() in low for label in labels):
+            named.update(label.lower() for label in labels if label)
+    return named
+
+
+def _closest_services(slots: Slots, registry: ServiceRegistry, live: list[dict[str, Any]], machines: list[dict[str, Any]], live_error: str) -> Resolution:
+    """No service is named exactly: offer the closest registry and running services instead of a dead end."""
+    from difflib import SequenceMatcher
+
+    question = slots.question or ""
+    words = [w for w in re.findall(r"[a-z0-9][a-z0-9._-]*[a-z0-9]", question.lower()) if len(w) >= 3]
+    stop = {"why", "the", "and", "for", "with", "since", "slow", "what", "show", "logs", "errors", "last", "minutes", "hours", "service", "server", "prod", "test", "staging", "from", "this", "that", "is", "are", "how"}
+    words = [w for w in words if w not in stop]
+    hosts_named = _host_words(question, machines)
+    hosts_named.update(w for w in words if any(w == str(h).lower() for row in live for h in row.get("hosts") or []))
+
+    def similarity(label: str) -> float:
+        target = compact(label)
+        if len(target) < 3:
+            return 0.0
+        best = 0.0
+        for w in words:
+            cw = compact(w)
+            if len(cw) < 3:
+                continue
+            ratio = SequenceMatcher(None, cw, target).ratio()
+            if len(cw) >= 4 and (cw in target or target in cw):
+                ratio = max(ratio, 0.8)
+            best = max(best, ratio)
+        return best
+
+    scored: dict[str, Candidate] = {}
+    for svc in registry.services.values():
+        ratio = max([similarity(label) for label in service_labels(svc)] or [0.0])
+        if ratio >= 0.6:
+            scored[svc.name] = Candidate(svc.name, int(ratio * 60), "a close name in the service registry", {"name": int(ratio * 60)})
+    for row in live:
+        name = str(row.get("name") or "")
+        ratio = similarity(name)
+        on_host = bool(hosts_named & {str(h).lower() for h in row.get("hosts") or []})
+        if ratio < 0.6 and not on_host:
+            continue
+        score = int(ratio * 60) + (15 if on_host else 0)
+        hosts = ", ".join(row.get("hosts") or [])
+        why = f"running on {hosts}" + (" (the host you named)" if on_host else "")
+        if name not in scored or scored[name].score < score:
+            scored[name] = Candidate(name, score, why, {"name": int(ratio * 60), **({"host": 15} if on_host else {})}, {"live": True, "hosts": list(row.get("hosts") or []), "logs": bool(row.get("logs"))})
+    cands = sorted(scored.values(), key=lambda c: (-c.score, c.name))
+    if cands:
+        res = resolve("service", cands[:4])
+        # A close name is never a sure pick: the person chooses.
+        res.outcome, res.chosen, res.rule = "ask", None, "closest_names"
+        res.confidence = min(res.confidence, 69)
+        res.reason = "No service matched that name exactly. These are the closest ones in the registry and running now."
+        return res
+    searched = f"the service registry ({len(registry.services)} services)"
+    searched += f" and the containers running now ({len(live)})" if live else (f"; the running containers could not be read ({live_error})" if live_error else "")
+    example = next((str(row.get("name")) for row in live if row.get("name")), "") or next(iter(registry.services), "")
+    return resolve(
+        "service",
+        [],
+        none_reason=f"I could not find a service in that question. I searched {searched}. Name the service or container as it is deployed"
+        + (f", for example: Why is {example} slow in the last hour?" if example else "."),
+    )
 
 
 # Tag ----------------------------------------------------------------------------

@@ -21,7 +21,7 @@ from app.decide.providers import Providers
 from app.decide.rules import Candidate, Resolution, resolve
 from app.decide.slots import Slots
 from app.decide.targets import resolve_build, resolve_datasource, resolve_group, resolve_machine, resolve_service, resolve_tag
-from app.registry.schema import Service, ServiceRegistry
+from app.registry.schema import LokiLabels, Service, ServiceRegistry
 
 # Tools each intent may use. A delegated plan is checked against this list before it runs.
 TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
@@ -181,15 +181,48 @@ class Planner:
     def _bind(self, key: str, value: str, source: str, **extra: Any) -> None:
         self.bindings[key] = {"value": value, "source": source, **extra}
 
+    def _live(self) -> tuple[list[dict[str, Any]], str]:
+        try:
+            listing = self.providers.services()
+        except Exception as exc:  # a provider without the list (older fakes) reads as empty
+            return [], type(exc).__name__
+        return list(listing.items or []), listing.error
+
     def _service(self, intent: str, required: bool = True) -> Optional[Service]:
-        bound = self._bound("service") if (self.slots.refers_service or not (self.slots.service or self.slots.service_candidates)) else None
-        res = resolve_service(self.slots, self.registry, bound)
+        named = self.slots.service or self.slots.service_candidates or self.slots.live_service
+        bound = self._bound("service") if (self.slots.refers_service or not named) else None
+        live, live_error = self._live()
+        machines = list(self.providers.fleet().items or []) if not named else []
+        res = resolve_service(self.slots, self.registry, bound, live, machines, live_error)
         if res.outcome == "none" and not required and "service" not in self.pinned:
             return None
         chosen = self._settle(res, intent)
-        self.slots.service = chosen.name
-        self._bind("service", chosen.name, res.rule)
-        return self.registry.services.get(chosen.name)
+        self.slots.service = chosen.name if chosen.name in self.registry.services else ""
+        row = next((r for r in live if r.get("name") == chosen.name), None)
+        hosts = list(chosen.extra.get("hosts") or (row or {}).get("hosts") or [])
+        self._bind("service", chosen.name, self.resolutions[-1].rule, **({"hosts": hosts} if hosts else {}))
+        found = self.registry.services.get(chosen.name)
+        if found is not None:
+            return found
+        # A running service that services.yaml does not list: its container name is its only label.
+        logs = bool(chosen.extra.get("logs") if "logs" in chosen.extra else (row or {}).get("logs"))
+        self.slots.live_service = chosen.name
+        self.slots.live_hosts = hosts
+        self.slots.live_logs = logs
+        return Service(name=chosen.name, containers=[chosen.name], logs=LokiLabels(container=chosen.name if logs else ""), full_release=False)
+
+    def _hosts_for(self, service: Service) -> list[str]:
+        """The hosts to read: the one the question names, else every host the service runs on."""
+        if service.name in self.registry.services or not self.slots.live_hosts:
+            return []
+        low = self.slots.question.lower()
+        named = [h for h in self.slots.live_hosts if h.lower() in low]
+        if not named:
+            for m in self.providers.fleet().items or []:
+                labels = [str(m.get("id") or ""), *[str(x) for x in m.get("host_hints") or []]]
+                if any(len(label) >= 4 and label.lower() in low for label in labels):
+                    named += [h for h in self.slots.live_hosts if h.lower() in {label.lower() for label in labels}]
+        return named or list(self.slots.live_hosts)
 
     # Intents ---------------------------------------------------------------
 
@@ -315,6 +348,9 @@ class Planner:
         service = self._service(intent)
         assert service is not None
         if not service.logs.container:
+            if self.slots.live_service == service.name:
+                hosts = ", ".join(self.slots.live_hosts) or "its host"
+                raise _Stop(Outcome("reply", intent, resolutions=list(self.resolutions), reply=f"{service.name} is running on {hosts}, but Loki has no logs for it (no container label {service.name}), so there are no log lines to read. Its metrics can be read: ask \"Why is {service.name} slow in the last hour?\""))
             raise _Stop(Outcome("reply", intent, reply=f"{service.name} has no Loki labels in services.yaml (logs.app and logs.container), so its logs cannot be read without guessing. Add them and ask again."))
         ds = self._datasource("logs", service, intent)
         query = "error" if self.slots.wants_errors else ""
@@ -339,11 +375,19 @@ class Planner:
         assert service is not None
         ds = self._datasource("metrics", service, intent)
         container = service.logs.container or (service.containers[0] if service.containers else service.name)
+        hosts = self._hosts_for(service)
         return [
             {
                 "tool": "prom.query",
                 "tier": "T0",
-                "args": {"service": service.name, "container": container, "datasource_uid": ds.extra.get("uid", ""), "datasource": ds.name},
+                "args": {
+                    "service": service.name,
+                    "container": container,
+                    "datasource_uid": ds.extra.get("uid", ""),
+                    "datasource": ds.name,
+                    **({"instances": ",".join(hosts)} if hosts else {}),
+                    "question": self.slots.question,
+                },
             }
         ]
 

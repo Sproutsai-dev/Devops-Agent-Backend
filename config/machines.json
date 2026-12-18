@@ -6,8 +6,17 @@
       "product": "sprouts",
       "env": "test",
       "role": "db",
-      "tags": ["sprouts", "test", "staging", "db", "database"],
-      "host_hints": ["sprouts-test-db-vm", "sprouts-test-db"]
+      "tags": [
+        "sprouts",
+        "test",
+        "staging",
+        "db",
+        "database"
+      ],
+      "host_hints": [
+        "sprouts-test-db-vm",
+        "sprouts-test-db"
+      ]
     },
     {
       "id": "sprouts-prod-db",
@@ -15,8 +24,17 @@
       "product": "sprouts",
       "env": "prod",
       "role": "db",
-      "tags": ["sprouts", "prod", "production", "db", "database"],
-      "host_hints": ["sprouts-prod-db-vm", "sprouts-prod-db"]
+      "tags": [
+        "sprouts",
+        "prod",
+        "production",
+        "db",
+        "database"
+      ],
+      "host_hints": [
+        "sprouts-prod-db-vm",
+        "sprouts-prod-db"
+      ]
     },
     {
       "id": "sprouts-test-app",
@@ -24,8 +42,20 @@
       "product": "sprouts",
       "env": "test",
       "role": "app",
-      "tags": ["sprouts", "test", "staging", "app", "vm", "consumer"],
-      "host_hints": ["sprouts-test-app-server", "sprouts-test-app-vm", "sprouts-test-app", "sprouts-test-vm"]
+      "tags": [
+        "sprouts",
+        "test",
+        "staging",
+        "app",
+        "vm",
+        "consumer"
+      ],
+      "host_hints": [
+        "sprouts-test-app-server",
+        "sprouts-test-app-vm",
+        "sprouts-test-app",
+        "sprouts-test-vm"
+      ]
     },
     {
       "id": "sprouts-prod-app",
@@ -33,17 +63,20 @@
       "product": "sprouts",
       "env": "prod",
       "role": "app",
-      "tags": ["sprouts", "prod", "production", "app", "vm", "consumer"],
-      "host_hints": ["sprouts-prod-app-server", "sprouts-prod-app-vm", "sprouts-prod-app", "sprouts-prod-vm"]
-    },
-    {
-      "id": "metantz-test-app",
-      "pem": "metantz-test-app-server_key.pem",
-      "product": "metantz",
-      "env": "test",
-      "role": "app",
-      "tags": ["metantz", "test", "staging", "app", "vm", "consumer"],
-      "host_hints": ["metantz-test-app-server", "metantz-test-app", "metantz-test"]
+      "tags": [
+        "sprouts",
+        "prod",
+        "production",
+        "app",
+        "vm",
+        "consumer"
+      ],
+      "host_hints": [
+        "sprouts-prod-app-server",
+        "sprouts-prod-app-vm",
+        "sprouts-prod-app",
+        "sprouts-prod-vm"
+      ]
     },
     {
       "id": "metantz-prod-app",
@@ -51,8 +84,19 @@
       "product": "metantz",
       "env": "prod",
       "role": "app",
-      "tags": ["metantz", "prod", "production", "app", "vm", "consumer"],
-      "host_hints": ["metantz-prod-app-server", "metantz-prod-app", "metantz-prod"]
+      "tags": [
+        "metantz",
+        "prod",
+        "production",
+        "app",
+        "vm",
+        "consumer"
+      ],
+      "host_hints": [
+        "metantz-prod-app-server",
+        "metantz-prod-app",
+        "metantz-prod"
+      ]
     },
     {
       "id": "dgx-1",
@@ -62,8 +106,17 @@
       "product": "sprouts",
       "env": "prod",
       "role": "dgx",
-      "tags": ["dgx", "spark"],
-      "host_hints": ["dgx 1", "dgx-1", "spark-539e", "sproutsaispark01"]
+      "tags": [
+        "dgx",
+        "spark"
+      ],
+      "host_hints": [
+        "dgx 1",
+        "dgx-1",
+        "spark-539e",
+        "sproutsaispark01"
+      ],
+      "keyless": true
     },
     {
       "id": "dgx-2",
@@ -73,8 +126,18 @@
       "product": "sprouts",
       "env": "prod",
       "role": "dgx",
-      "tags": ["dgx", "spark"],
-      "host_hints": ["dgx 2", "dgx-2", "dgxspark-02", "sproutsaidgxspark01"]
+      "tags": [
+        "dgx",
+        "spark"
+      ],
+      "host_hints": [
+        "dgx 2",
+        "dgx-2",
+        "spark-dd23",
+        "dgxspark-02",
+        "sproutsaidgxspark01"
+      ],
+      "keyless": true
     },
     {
       "id": "elastic-node-1",
@@ -84,8 +147,17 @@
       "product": "sprouts",
       "env": "prod",
       "role": "windows",
-      "tags": ["elastic", "windows"],
-      "host_hints": ["node 1", "elastic node 1", "elastic-node-1", "sprouts-elastic-01"]
+      "tags": [
+        "elastic",
+        "windows"
+      ],
+      "host_hints": [
+        "node 1",
+        "elastic node 1",
+        "elastic-node-1",
+        "sprouts-elastic-01"
+      ],
+      "keyless": true
     },
     {
       "id": "elastic-node-2",
@@ -95,8 +167,17 @@
       "product": "sprouts",
       "env": "prod",
       "role": "windows",
-      "tags": ["elastic", "windows"],
-      "host_hints": ["node 2", "elastic node 2", "elastic-node-2", "sprouts-elastic-02"]
+      "tags": [
+        "elastic",
+        "windows"
+      ],
+      "host_hints": [
+        "node 2",
+        "elastic node 2",
+        "elastic-node-2",
+        "sprouts-elastic-02"
+      ],
+      "keyless": true
     }
   ]
 }

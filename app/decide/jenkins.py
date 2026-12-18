@@ -104,6 +104,14 @@ def score_job(job: str, slots: Slots, service: Optional[Service], question_compa
     if len(reg) == 1 and reg[0] == job:
         features["single_registry_default"] = 10
     asked = slots.question.lower()
+    leaf_words = set(re.split(r"[^a-z]+", job.split("/")[-1].lower()))
+    # "deploy X to staging": the job whose own environment is staging and that deploys (not a build, not CP or dev).
+    if slots.env != "none" and env_of(job) == slots.env:
+        features["same_env"] = 25
+    if re.search(r"\bdeploy", asked) and "build" in leaf_words and "build" not in asked:
+        features["build_not_asked"] = -30
+    if "cp" in leaf_words and not re.search(r"\b(cp|candidate)\b", asked):
+        features["unasked_cp"] = -30
     for word in QUALIFIERS:
         if re.search(rf"(?<![a-z]){word}(?![a-z])", job.split("/")[-1].lower().replace("-", " ")) and word not in asked:
             features[f"unasked_{word}"] = -15

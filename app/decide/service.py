@@ -8,7 +8,10 @@ choose()  resumes the decision graph with the person's pick and returns the next
 from __future__ import annotations
 
 import logging
+import os
+import re
 import threading
+import time
 from typing import Any, Optional
 
 from langgraph.types import Command
@@ -16,7 +19,7 @@ from langgraph.types import Command
 from app.decide.context import BINDING_KEYS, ChatContextStore
 from app.decide.planner import WRITE_TOOLS, Planner, plan_hash, validate_steps
 from app.decide.providers import Providers, get_providers
-from app.decide.slots import MODEL_TIMEOUT, Slots, extract_rules, extract_with_model, make_chat_model, needs_model
+from app.decide.slots import MODEL_TIMEOUT, Slots, extract_rules, extract_with_model, history_messages, make_chat_model, match_live, needs_model
 from app.decide.store import DocStore, default_store, now_iso
 from app.graphs.checkpoint import checkpointer
 from app.graphs.decide import build_graph, config_for, pending_interrupt
@@ -25,6 +28,12 @@ from app.registry.schema import ServiceRegistry, load_registry
 logger = logging.getLogger(__name__)
 
 DECISIONS = "decisions"
+FAST_INTENTS = frozenset({"deploy", "release", "containers"})
+
+
+def needs_model_for_fast_path(slots: Slots) -> bool:
+    """The slot model still helps a deploy, release or container ask the words did not settle."""
+    return slots.intent in FAST_INTENTS
 
 
 class DecisionError(Exception):
@@ -83,23 +92,85 @@ class DecisionService:
         providers.prefetch()  # every list is read in parallel while the words are scored
         jobs = providers.jobs().items
         slots = extract_rules(state["question"], self.registry, jobs)
+        live: list[dict[str, Any]] = []
+        if not (slots.service or slots.service_candidates):
+            # A service that is running but not in services.yaml (qwen36-prod on spark-dd23) is still a service.
+            try:
+                live = list(providers.services().items or [])
+            except Exception:
+                live = []
+            hit = match_live(slots.question, live)
+            if hit:
+                slots.live_service = str(hit.get("name") or "")
+                slots.live_hosts = [str(h) for h in hit.get("hosts") or []]
+                slots.live_logs = bool(hit.get("logs"))
+                if slots.intent == "other" and re.search(r"\b(why|what|how|check|look)\b", slots.question.lower()):
+                    # "What is going on with qwen36-prod?" reads the service, it is not a free question.
+                    slots.intent, slots.intents, slots.intent_confidence, slots.intent_rule = "health", ["health"], 100, "names_running_service"
         svc = self.registry.services.get(slots.service) if slots.service else None
         if svc is not None and svc.acr_repo:
             providers.prefetch([svc.acr_repo])
-        if needs_model(slots, context):
-            slots = extract_with_model(self.model(), slots, self.registry, context.get("turns") or [], context.get("bindings") or {}, timeout=MODEL_TIMEOUT)
+        # When Claude will plan the whole question, the separate slot-filling call is skipped: one model call, not two.
+        if self._claude_plans(slots) and not needs_model_for_fast_path(slots):
+            slots.model = "rules"
+        elif needs_model(slots, context):
+            if not live:
+                try:
+                    live = list(providers.services().items or [])
+                except Exception:
+                    live = []
+            slots = extract_with_model(
+                self.model(), slots, self.registry, context.get("turns") or [], context.get("bindings") or {}, timeout=MODEL_TIMEOUT,
+                live_names=[str(row.get("name")) for row in live if row.get("name")],
+            )
         else:
             slots.model = "rules"  # the words settled everything; the model call is skipped to save time
         return slots.to_dict()
 
+    def _claude_plans(self, slots: Slots) -> bool:
+        """Claude plans every question except an exact deploy, release or container ask (the fast path)."""
+        if os.environ.get("DECIDE_PLANNER", "claude").lower() == "rules":
+            return False
+        return not (slots.intent in FAST_INTENTS and slots.intent_confidence == 100)
+
     def _resolve(self, state: dict[str, Any]) -> dict[str, Any]:
         context = self.contexts.get(state["chat_id"])
         slots = Slots(**state["slots"])
-        planner = Planner(slots, self.registry, self.providers, context, state.get("pinned") or {}, memory=self.store)
-        outcome = planner.plan()
+        pinned = state.get("pinned") or {}
+        started = time.time()
+        outcome = None
+        planner_kind, note = "rules", ""
+        if not self._claude_plans(slots):
+            outcome = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store).plan()
+            if outcome.kind == "plan" or slots.intent in {"deploy", "release"}:
+                # Deploys and releases keep the rules planner: tags, jobs and never-touch checks live there.
+                planner_kind, note = ("fast_path", "exact ask with every target bound") if outcome.kind == "plan" else ("rules", "deploy and release choices come from the rules")
+            else:
+                outcome = None
+        if outcome is None:
+            model = self.model()
+            if model is not None:
+                from app.decide.claude_planner import plan_with_claude
+                from app.decide.snapshot import build_snapshot, console_inventory
+
+                snap = build_snapshot(self.providers, self.registry, context, console_inventory())
+                turns = (context.get("turns") or [])[:-1]
+                outcome, note = plan_with_claude(model, slots.question, snap, history_messages(turns[-6:]), pinned)
+                planner_kind = "claude" if outcome is not None else "rules_fallback"
+            else:
+                planner_kind, note = "rules_fallback", "no planning model is configured"
+            if outcome is None:
+                outcome = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store).plan()
+                if model is not None:
+                    slots.model = "rules_fallback"
+            else:
+                slots.intent = outcome.intent
         body = outcome.to_dict()
         body["bindings"] = outcome.bindings
         body["slots"] = slots.to_dict()
+        body["planner"] = planner_kind
+        body["planner_note"] = note
+        body["plan_ms"] = int((time.time() - started) * 1000)
         return body
 
     # Public API ----------------------------------------------------------------
@@ -228,6 +299,9 @@ class DecisionService:
             "constraints": outcome.get("constraints") or {},
             "workflow": outcome.get("workflow", ""),
             "answers": answers if answers is not None else existing.get("answers") or [],
+            "planner": outcome.get("planner", ""),
+            "planner_note": outcome.get("planner_note", ""),
+            "plan_ms": outcome.get("plan_ms", 0),
         }
         saved = self.store.put(DECISIONS, decision_id, doc)
 

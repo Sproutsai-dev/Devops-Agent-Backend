@@ -69,6 +69,10 @@ def select_machine(prompt: str) -> dict[str, Any]:
             score += 4
         if machine.get("role") == role:
             score += 4
+        # A question never lands on the other environment's machine: with no test VM for a product,
+        # a test question stays on a test VM rather than reaching production.
+        if machine.get("env") != env:
+            score -= 20
         if score > best_score:
             best = machine
             best_score = score

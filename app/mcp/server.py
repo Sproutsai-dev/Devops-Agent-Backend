@@ -223,21 +223,22 @@ def investigation_steps(prompt: str, service: str, container: str, role: str) ->
     chosen: list[tuple[str, dict[str, str]]] = []
 
     # Every investigation starts with the three readings that explain a service.
-    if "obs.service_health" in names:
+    # Every investigation of a named service starts with the three readings that explain it.
+    if service and "obs.service_health" in names:
         chosen.append(("obs.service_health", {"service": service}))
-    if "logs.search" in names:
+    if (container or service) and "logs.search" in names:
         chosen.append(("logs.search", {"container": container or service}))
-    if "prom.query" in names:
+    if service and "prom.query" in names:
         chosen.append(("prom.query", {"service": service}))
 
     # Extra sources when the question names them, and for an admin who can read them.
     if "azure.health" in names and any(word in text for word in ("azure", "subscription", "resource", "slow", "down", "error", "why")):
         chosen.append(("azure.health", {}))
-    if "vm.status" in names and any(word in text for word in ("vm", "restart", "down", "slow", "running", "why", "host")):
+    if service and "vm.status" in names and any(word in text for word in ("vm", "restart", "down", "slow", "running", "why", "host")):
         chosen.append(("vm.status", {"unit": service}))
     if "jenkins.jobs" in names and any(word in text for word in ("jenkins", "pipeline", "job", "build")):
         chosen.append(("jenkins.jobs", {"view": "production"}))
-    if "acr.list_tags" in names and any(word in text for word in ("image", "tag", "acr", "registry", "gold")):
+    if service and "acr.list_tags" in names and any(word in text for word in ("image", "tag", "acr", "registry", "gold")):
         chosen.append(("acr.list_tags", {"repo": service}))
     if "cost.query" in names and "cost" in text:
         chosen.append(("cost.query", {"month": "2026-11"}))

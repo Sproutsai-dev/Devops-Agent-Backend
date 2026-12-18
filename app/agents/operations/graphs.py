@@ -150,8 +150,19 @@ def build_operations_plan(workflow: str, prompt: str, service, world, registry, 
         }
     # Any question that is not a named release or cost job becomes an investigation.
     # The MCP catalogue picks the reads. Members do not receive Azure or VM tools.
-    svc = service.name if service else "sptsbackend"
-    logs = (service.logs.container if service else "sproutsbackend") or "sproutsbackend"
+    if service is None:
+        # Only a service the question names by its own words; otherwise there is no service.
+        from app.decide.slots import match_services
+        from app.registry.schema import load_registry
+
+        try:
+            hits = match_services(prompt, registry or load_registry())
+        except Exception:
+            hits = []
+        service = hits[0][0] if len(hits) == 1 else None
+    # No service named: no service-scoped reads. A question never becomes one about sptsbackend.
+    svc = service.name if service else ""
+    logs = (service.logs.container if service else "") or ""
     machine = select_machine(prompt)
     steps = investigation_steps(prompt, svc, logs, principal.role)
     _stamp_machine(steps, machine)

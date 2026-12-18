@@ -13,7 +13,7 @@ from typing import Any, Optional
 from app.decide.store import DocStore, VersionConflict, default_store, now_iso
 
 MAX_TURNS = 12
-MAX_TURN_CHARS = 2000
+MAX_TURN_CHARS = 6000  # a cost review reply keeps its figures for follow-up questions
 MAX_DECISIONS = 10
 BINDING_TTL = timedelta(hours=24)
 BINDING_KEYS = ("service", "job", "tag", "resource_group", "datasource", "machine")
