@@ -91,6 +91,11 @@ async def lifespan(_app: FastAPI):
             from app.decide.providers import get_providers, start_warmer
 
             start_warmer(get_providers())
+        if os.environ.get("KNOWLEDGE_REFRESH", "on").lower() != "off" and os.environ.get("MOCK_CONNECTORS", "").lower() not in {"1", "true", "yes"}:
+            # Connected sources and the release/deploy code are saved to Mongo and kept fresh, so every question has them as context.
+            from app.decide.knowledge import start_refresher
+
+            start_refresher()
     yield
 
 
@@ -422,14 +427,27 @@ def me(principal: Principal = Depends(current_principal)):
     }
 
 
+_LEGACY_RETIRED = "This endpoint is retired. Ask through the console chat (/api/v1/decide/...)."
+
+
+def _legacy_engine_on() -> bool:
+    """The old release engine (app/runtime/engine.py) answers only when LEGACY_ENGINE is on. Default off."""
+    return os.environ.get("LEGACY_ENGINE", "off").strip().lower() in {"1", "on", "true", "yes"}
+
+
 @app.post(f"{settings.api_prefix}/conversations")
 def create_conversation(body: MessageIn, request: Request, principal: Principal = Depends(current_principal)):
+    # CSRF runs in middleware and auth in the dependency, both before this gate.
+    if not _legacy_engine_on():
+        raise HTTPException(status_code=410, detail=_LEGACY_RETIRED)
     result = runtime.start_prompt(body.content, principal)
     return result
 
 
 @app.post(f"{settings.api_prefix}/conversations/{{cid}}/messages")
 def post_message(cid: str, body: MessageIn, principal: Principal = Depends(current_principal)):
+    if not _legacy_engine_on():
+        raise HTTPException(status_code=410, detail=_LEGACY_RETIRED)
     return runtime.start_prompt(body.content, principal)
 
 

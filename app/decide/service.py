@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import copy
 import re
 import threading
 import time
@@ -29,11 +30,21 @@ logger = logging.getLogger(__name__)
 
 DECISIONS = "decisions"
 FAST_INTENTS = frozenset({"deploy", "release", "containers"})
+# Rules replies that name no target at all. Those go to Claude; a rules reply that explains why a job was left out stays.
+MAX_ASK_ROUNDS = int(os.environ.get("DECIDE_MAX_ASK_ROUNDS", "3"))
+_DEAD_END = re.compile(r"could not find a service|could not settle|could not plan that question|I can't do that", re.I)
 
 
 def needs_model_for_fast_path(slots: Slots) -> bool:
-    """The slot model still helps a deploy, release or container ask the words did not settle."""
-    return slots.intent in FAST_INTENTS
+    """The slot model still helps a deploy, release or container order the words did not settle. A question about
+    releases ("how does the full release work") is Claude's in one call, without a separate slot call."""
+    if slots.intent not in FAST_INTENTS:
+        return False
+    if os.environ.get("DECIDE_CLAUDE_FIRST", "on").lower() == "off":
+        return True
+    from app.decide.explain import asks_to_run, explain_only
+
+    return asks_to_run(slots.question) and not explain_only(slots.question)
 
 
 class DecisionError(Exception):
@@ -84,6 +95,15 @@ class DecisionService:
             self._model = make_chat_model()
         return self._model
 
+    def fast_model(self) -> Any:
+        """A quicker model (DECIDE_FAST_MODEL, e.g. a Sonnet id on Bedrock) for short read questions. None uses the main model."""
+        if getattr(self, "_fast", "auto") == "auto":
+            name = os.environ.get("DECIDE_FAST_MODEL", "").strip()
+            main = self.model()
+            # Only next to a real Bedrock model; tests and fakes keep their one model.
+            self._fast = make_chat_model(name) if name and type(main).__name__ == "ChatBedrockConverse" else None
+        return self._fast
+
     # Graph nodes -------------------------------------------------------------
 
     def _extract(self, state: dict[str, Any]) -> dict[str, Any]:
@@ -128,10 +148,17 @@ class DecisionService:
         return slots.to_dict()
 
     def _claude_plans(self, slots: Slots) -> bool:
-        """Claude plans every question except an exact deploy, release or container ask (the fast path)."""
+        """Claude decides every question. The only exception is an explicit order to run a Jenkins deploy, release or
+        container action ("deploy X to staging", "restart Y"), which keeps the rules fast path: job matching, tags and
+        never-touch checks live there. Keyword scores no longer route a question; they only help check a write."""
         if os.environ.get("DECIDE_PLANNER", "claude").lower() == "rules":
             return False
-        return not (slots.intent in FAST_INTENTS and slots.intent_confidence == 100)
+        fast = slots.intent in FAST_INTENTS and slots.intent_confidence == 100
+        if os.environ.get("DECIDE_CLAUDE_FIRST", "on").lower() == "off":
+            return not fast
+        from app.decide.explain import asks_to_run, explain_only
+
+        return not (fast and asks_to_run(slots.question) and not explain_only(slots.question))
 
     def _resolve(self, state: dict[str, Any]) -> dict[str, Any]:
         context = self.contexts.get(state["chat_id"])
@@ -142,35 +169,114 @@ class DecisionService:
         planner_kind, note = "rules", ""
         if not self._claude_plans(slots):
             outcome = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store).plan()
-            if outcome.kind == "plan" or slots.intent in {"deploy", "release"}:
+            if outcome.kind == "reply" and _DEAD_END.search(outcome.reply or "") and self.model() is not None:
+                # The rules found no target or job ("could not find a service", "no job fits"). Claude answers
+                # instead, with the registry and live inventory in context, so an order never ends in a dead end.
+                outcome = None
+            elif outcome.kind == "plan" or slots.intent in {"deploy", "release"}:
                 # Deploys and releases keep the rules planner: tags, jobs and never-touch checks live there.
                 planner_kind, note = ("fast_path", "exact ask with every target bound") if outcome.kind == "plan" else ("rules", "deploy and release choices come from the rules")
             else:
                 outcome = None
+        from app.decide.explain import explain_only
+
+        explain = explain_only(slots.question)
+        excerpts: list[dict[str, Any]] = []
         if outcome is None:
             model = self.model()
             if model is not None:
                 from app.decide.claude_planner import plan_with_claude
+                from app.decide.knowledge import excerpt_prompt, retrieve
                 from app.decide.snapshot import build_snapshot, console_inventory
 
                 snap = build_snapshot(self.providers, self.registry, context, console_inventory())
                 turns = (context.get("turns") or [])[:-1]
-                outcome, note = plan_with_claude(model, slots.question, snap, history_messages(turns[-6:]), pinned)
+                try:
+                    excerpts = retrieve(slots.question, store=self.store)
+                except Exception as exc:  # stored knowledge only adds context; a question never fails on it
+                    logger.info("knowledge retrieval failed error=%s", type(exc).__name__)
+                if _CREATE_PIPELINE.search(slots.question or ""):
+                    excerpts = _pipeline_templates(self.store, slots.question, excerpts)
+                cache_key = _answer_key(slots.question, turns, self.store) if explain and not pinned else ""
+                answers = self.__dict__.setdefault("_answers", {})
+                cached = answers.get(cache_key) if cache_key else None
+                if cached and time.time() - cached[0] < ANSWER_CACHE_SECONDS:
+                    outcome, note = copy.deepcopy(cached[1]), "answered from the 10-minute answer cache"
+                else:
+                    fast = self.fast_model() if _simple_read(slots.question, explain) else None
+                    outcome, note = plan_with_claude(
+                        fast or model, slots.question, snap, history_messages(turns[-6:]), pinned, explain=explain,
+                        excerpts=excerpt_prompt(excerpts) if excerpts else "",
+                    )
+                    if outcome is None and fast is not None:
+                        # The quick model could not plan it: the full model tries before the rules answer.
+                        outcome, note = plan_with_claude(
+                            model, slots.question, snap, history_messages(turns[-6:]), pinned, explain=explain,
+                            excerpts=excerpt_prompt(excerpts) if excerpts else "",
+                        )
+                    if cache_key and outcome is not None and outcome.kind == "reply":
+                        answers[cache_key] = (time.time(), copy.deepcopy(outcome))
+                        while len(answers) > 200:
+                            answers.pop(next(iter(answers)))
                 planner_kind = "claude" if outcome is not None else "rules_fallback"
             else:
                 planner_kind, note = "rules_fallback", "no planning model is configured"
             if outcome is None:
                 outcome = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store).plan()
+                if (
+                    self.model() is not None
+                    and "did not answer" in (note or "")
+                    and outcome.kind == "choice"
+                    and str((outcome.choice or {}).get("kind")) == "intent"
+                ):
+                    # Claude was busy or down, and the rules could only guess what kind of question it is: say so, keep the
+                    # question open, and offer it again with one click instead of a "which kind of question" card.
+                    from app.decide.planner import Outcome
+
+                    outcome = Outcome(
+                        "reply",
+                        "reply",
+                        reply=f"The planning model did not answer just now ({note.split('(')[-1].rstrip(')') if '(' in note else 'no answer'}). Nothing was run.",
+                    )
+                    outcome.ask = {"question": "Send it again in a minute, or add any detail (the server, service or exact change).", "suggestions": [slots.question.split("\n\n")[0][:300]]}
                 if model is not None:
                     slots.model = "rules_fallback"
+                if explain and (_writes_or_runs(outcome) or (model is not None and outcome.kind == "reply")):
+                    # Without the model an explain-only question is never turned into a run, nor into a rules dead end.
+                    from app.decide.planner import Outcome
+
+                    outcome = Outcome("reply", "explain", reply=_offline_answer(slots.question, note, excerpts))
+            elif outcome.kind == "plan" and not outcome.steps and outcome.intent in {"deploy", "release"}:
+                # Claude read an order to deploy or release through Jenkins. Jobs, tags and the never-touch list come
+                # from the rules planner, exactly as for a sentence that took the fast path.
+                slots.intent, slots.intent_confidence = outcome.intent, 100
+                ruled = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store).plan()
+                planner_kind, note = "claude+rules", f"Claude read a Jenkins {outcome.intent}; jobs and tags come from the rules"
+                outcome = ruled
             else:
                 slots.intent = outcome.intent
+        if explain and _writes_or_runs(outcome):
+            from app.decide.planner import Outcome
+
+            outcome = Outcome("reply", "explain", reply=_offline_answer(slots.question, "the plan contained a change", excerpts))
+        if outcome.kind == "reply" and not outcome.ask and len(re.findall(r"[^\W_]{2,}", slots.question or "")) < 2:
+            # "?", "hi", "help": answer, and still ask what they need so the chat does not stop there.
+            outcome.ask = {"question": "What would you like me to look at? Name a service, server, release or question.", "suggestions": []}
+        if outcome.kind == "reply" and not outcome.ask and _DEAD_END.search(outcome.reply or ""):
+            # A rules answer that found nothing (no model to answer it) still asks for the missing detail.
+            outcome.ask = _context_ask(slots, self.providers, self.registry)
         body = outcome.to_dict()
         body["bindings"] = outcome.bindings
         body["slots"] = slots.to_dict()
         body["planner"] = planner_kind
         body["planner_note"] = note
         body["plan_ms"] = int((time.time() - started) * 1000)
+        body["explain_only"] = explain
+        # "Explain X and then deploy Y": the explanation is answered here; the order is offered as its own plan.
+        from app.decide.explain import split_order
+
+        body["next_order"] = split_order((slots.question or "").split("\n\n")[0]) if explain else ""
+        body["sources_used"] = [f"{c['source']} part {int(c.get('part') or 0) + 1}" for c in excerpts][:10]
         return body
 
     # Public API ----------------------------------------------------------------
@@ -183,10 +289,34 @@ class DecisionService:
             if found:
                 return found[0]
         decision_id = self.store.next_id("D")
-        self.contexts.update(chat_id, lambda ctx: (ChatContextStore.add_turn(ctx, "user", question), ctx.__setitem__("open_choice", None)), owner=principal.get("user_id", ""))
-        state = {"decision_id": decision_id, "chat_id": chat_id, "question": question, "pinned": {}, "asked": []}
+        planned = question
+        base = question
+        open_ask = (self.contexts.get(chat_id) or {}).get("open_ask") or {}
+        if open_ask.get("question") and _is_more_context(question):
+            # The person answered our question for more context: plan the original question with what they added.
+            base = open_ask["question"]
+            rounds = int(open_ask.get("rounds") or 0)
+            planned = f"{base}\n\nMore context from the person: {question.strip()}"
+            if rounds >= MAX_ASK_ROUNDS:
+                planned += "\n\nYou already asked for more context several times. Answer now with your best assumption, stated plainly; do not ask again."
+        elif open_ask.get("question"):
+            # A longer message while a question is open: Claude decides whether it answers that question or starts a new one.
+            asked = open_ask.get("ask") or "for more context"
+            planned = (
+                f"{question.strip()}\n\n(Earlier in this chat you asked the person {asked!r} about their question {open_ask['question']!r}. "
+                "If this message answers that, answer the earlier question using it. If it is a new question, answer it on its own.)"
+            )
+            base = question
+
+        def opened(ctx: dict[str, Any]) -> None:
+            ChatContextStore.add_turn(ctx, "user", question)
+            ctx["open_choice"] = None
+            ctx["_asking_base"] = base
+
+        self.contexts.update(chat_id, opened, owner=principal.get("user_id", ""))
+        state = {"decision_id": decision_id, "chat_id": chat_id, "question": planned, "pinned": {}, "asked": []}
         self.graph.invoke(state, config_for(decision_id))
-        return self._finish(decision_id, chat_id, question, principal, client_turn_id, created=True)
+        return self._finish(decision_id, chat_id, planned, principal, client_turn_id, created=True)
 
     def choose(self, chat_id: str, choice_id: str, option_id: str, principal: dict[str, Any]) -> dict[str, Any]:
         found = self.store.find(DECISIONS, {"chat_id": chat_id, "choice.choice_id": choice_id}, limit=1)
@@ -222,7 +352,12 @@ class DecisionService:
         decision = found[0]
         if not self.store.claim(DECISIONS, decision["id"], {"status": "awaiting_choice"}, {"status": "cancelled", "cancelled_at": now_iso()}):
             raise DecisionError(409, "That choice was already answered or cancelled.")
-        self.contexts.update(chat_id, lambda ctx: ctx.__setitem__("open_choice", None))
+        def none_of_these(ctx: dict[str, Any]) -> None:
+            # "None of these": the person's next message tells us more about the same question.
+            ctx["open_choice"] = None
+            ctx["open_ask"] = {"decision_id": decision["id"], "question": decision.get("question", ""), "rounds": 1}
+
+        self.contexts.update(chat_id, none_of_these)
         return self.get(decision["id"]) or decision
 
     def get(self, decision_id: str) -> Optional[dict[str, Any]]:
@@ -235,16 +370,46 @@ class DecisionService:
             raise DecisionError(404, "Unknown decision.")
         if decision.get("kind") != "delegate":
             raise DecisionError(409, "Only a delegated decision takes planned steps.")
+        from app.decide.ops import enrich_steps, needs_review, plan_confidence, review_items
+        from app.decide.planner import tier_of
+
         clean = []
         for index, step in enumerate(steps[:8], start=1):
             tool = str(step.get("tool") or "")
-            clean.append({"id": index, "tool": tool, "tier": "T1" if tool in WRITE_TOOLS else "T0", "job": str(step.get("job") or ""), "args": {k: str(v) for k, v in (step.get("args") or {}).items()}, "confidence": 100})
+            args = {k: str(v) for k, v in (step.get("args") or {}).items() if not str(k).startswith("_") or k in {"_unsure", "_expect"}}
+            tier = tier_of(tool, args, str(step.get("job") or "")) if tool in {"aws.call", "az.call", "jenkins.delete_job"} else ("T1" if tool in WRITE_TOOLS else "T0")
+            conf = max(0, min(100, int(step.get("confidence") or 100)))
+            clean.append({"id": index, "tool": tool, "tier": tier, "job": str(step.get("job") or ""), "args": args, "confidence": conf})
         rejected = validate_steps(decision.get("intent", "other"), decision.get("constraints") or {}, clean)
         if rejected:
             return {"ok": False, "rejected": rejected, "plan_hash": ""}
+        clean = enrich_steps(clean)
         digest = plan_hash(clean)
-        self.store.put(DECISIONS, decision_id, {**_strip(decision), "steps": clean, "plan_hash": digest, "status": "planned", "needs_approval": _needs_approval(clean, decision.get("requester_role", "member"))})
-        return {"ok": True, "rejected": [], "plan_hash": digest, "steps": clean}
+        confidence = plan_confidence(clean)
+        review = review_items(clean) if needs_review(clean, confidence) else []
+        status = "needs_review" if review else "planned"
+        self.store.put(DECISIONS, decision_id, {**_strip(decision), "steps": clean, "plan_hash": digest, "status": status, "confidence": confidence, "review": review, "needs_approval": _needs_approval(clean, decision.get("requester_role", "member"))})
+        return {"ok": True, "rejected": [], "plan_hash": digest, "steps": clean, "status": status, "review": review, "confidence": confidence}
+
+    def review(self, decision_id: str, principal: dict[str, Any], action: str, note: str = "") -> dict[str, Any]:
+        """The person reviewed a plan below the threshold: confirm sends it on to approval (an admin still approves)."""
+        decision = self.get(decision_id)
+        if not decision:
+            raise DecisionError(404, "Unknown decision.")
+        if principal.get("role") != "admin" and principal.get("user_id") != decision.get("requested_by"):
+            raise DecisionError(403, "Only the person who asked, or an admin, can review this plan.")
+        if action == "confirm":
+            if not self.store.claim(DECISIONS, decision_id, {"status": "needs_review"}, {"status": "planned", "reviewed_by": principal.get("user_id", ""), "reviewed_at": now_iso(), "review_note": note[:500]}):
+                current = (self.get(decision_id) or {}).get("status")
+                if current == "planned" and (self.get(decision_id) or {}).get("reviewed_by"):
+                    return self.get(decision_id) or {}
+                raise DecisionError(409, f"The plan is {current}; it is not waiting for a review.")
+            return self.get(decision_id) or {}
+        if action == "change":
+            if not self.store.claim(DECISIONS, decision_id, {"status": "needs_review"}, {"status": "cancelled", "cancelled_at": now_iso(), "review_note": note[:500]}):
+                raise DecisionError(409, "The plan is not waiting for a review.")
+            return self.get(decision_id) or {}
+        raise DecisionError(400, "action must be confirm or change")
 
     # Internals ---------------------------------------------------------------
 
@@ -273,10 +438,19 @@ class DecisionService:
         elif kind == "choice":
             # The graph stopped asking (too many questions in a row); say so instead of guessing.
             kind, choice = "reply", None
-            outcome["reply"] = "I could not settle this question after several choices. Ask it again with the service, environment and target named."
+            outcome["reply"] = "I still could not tell which target you mean after several choices."
+            outcome["ask"] = {"question": "Tell me the service, environment and server as they are deployed, or anything else that narrows it down.", "suggestions": []}
         requester_role = principal.get("role", "member") if created else (self.get(decision_id) or {}).get("requester_role", "member")
         steps = outcome.get("steps") or []
-        status = {"plan": "planned", "choice": "awaiting_choice", "delegate": "awaiting_steps"}.get(kind, "closed")
+        ask = outcome.get("ask") if kind == "reply" else None
+        status = {"plan": "planned", "choice": "awaiting_choice", "delegate": "awaiting_steps"}.get(kind, "awaiting_input" if ask else "closed")
+        from app.decide.ops import needs_review, review_items, review_threshold
+
+        review: list[dict[str, Any]] = []
+        if kind == "plan" and steps and needs_review(steps, int(outcome.get("confidence", 100) or 0)):
+            # Below the review threshold a change is reviewed by the person before anyone can approve it.
+            status = "needs_review"
+            review = review_items(steps) or [{"step": None, "tool": "", "confidence": int(outcome.get("confidence", 0) or 0), "reason": "The plan as a whole is below the review threshold."}]
         existing = self.get(decision_id) or {}
         doc = {
             **_strip(existing),
@@ -302,6 +476,12 @@ class DecisionService:
             "planner": outcome.get("planner", ""),
             "planner_note": outcome.get("planner_note", ""),
             "plan_ms": outcome.get("plan_ms", 0),
+            "explain_only": outcome.get("explain_only", False),
+            "sources_used": outcome.get("sources_used") or [],
+            "ask": ask,
+            "next_order": outcome.get("next_order", ""),
+            "review": review,
+            "review_threshold": review_threshold(),
         }
         saved = self.store.put(DECISIONS, decision_id, doc)
 
@@ -318,9 +498,83 @@ class DecisionService:
                     ChatContextStore.bind(ctx, key, value["value"], value.get("source", ""), decision_id, **extra)
             ChatContextStore.remember_decision(ctx, summary)
             ctx["open_choice"] = {"decision_id": decision_id, "choice_id": choice["choice_id"], "kind": choice.get("kind")} if choice else None
+            # An open ask: the person's next short message is read as more context for this same question.
+            rounds = int(((ctx.get("open_ask") or {}).get("rounds") or 0)) if (ctx.get("open_ask") or {}).get("question") == ctx.get("_asking_base") else 0
+            ctx["open_ask"] = (
+                {"decision_id": decision_id, "question": ctx.get("_asking_base") or question, "rounds": rounds + 1, "ask": (ask or {}).get("question", "")}
+                if ask
+                else None
+            )
+            ctx.pop("_asking_base", None)
 
         self.contexts.update(chat_id, mutate)
         return saved
+
+
+ANSWER_CACHE_SECONDS = float(os.environ.get("DECIDE_ANSWER_CACHE_SECONDS", "600"))
+_CREATE_PIPELINE = re.compile(r"\b(create|new|add|set ?up|make)\b[\s\S]{0,40}\b(jenkins|pipeline|job)s?\b", re.I)
+
+
+def _answer_key(question: str, turns: list[dict[str, Any]], store: Any) -> str:
+    """Same question, same recent chat and same stored knowledge: the same answer for 10 minutes."""
+    import hashlib
+
+    try:
+        from app.decide.knowledge import load_source
+
+        version = str((load_source("knowledge_refresh", store) or {}).get("refreshed_at") or "")
+    except Exception:
+        version = ""
+    recent = "|".join(str(t.get("text") or "")[:400] for t in turns[-4:])
+    body = f"{' '.join((question or '').lower().split())}\n{recent}\n{version}"
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def _simple_read(question: str, explain: bool) -> bool:
+    """A short read question (is X up, show errors for Y): the quick model plans it."""
+    from app.decide.claude_planner import asks_for_write
+
+    words = (question or "").split()
+    return not explain and 0 < len(words) <= 14 and "\n" not in (question or "").strip() and not asks_for_write(question)
+
+
+def _pipeline_templates(store: Any, question: str, excerpts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """For "create a Jenkins pipeline": the stored pipelines that build and push an image, most similar first, ahead of the rest."""
+    try:
+        from app.decide.knowledge import DOCS
+    except Exception:
+        return excerpts
+    words = {w for w in re.findall(r"[a-z0-9]{4,}", (question or "").lower())}
+    scored = []
+    for doc in store.find(DOCS, {"kind": "jenkins_pipeline"}, limit=5000):
+        text = str(doc.get("text") or "")
+        if doc.get("stale") or not text or int(doc.get("part") or 0) > 0:
+            continue
+        shape = sum(bool(re.search(p, text, re.I)) for p in (r"docker (build|push)", r"acr|azurecr", r"Parameter TAG", r"Pipeline script", r"deploy"))
+        overlap = sum(1 for w in words if w in text.lower())
+        if shape >= 2:
+            scored.append((shape * 3 + overlap, doc))
+    picked = [d for _, d in sorted(scored, key=lambda x: -x[0])[:3]]
+    seen = {(d.get("source"), d.get("part")) for d in picked}
+    return picked + [e for e in excerpts if (e.get("source"), e.get("part")) not in seen][:7]
+
+
+def _writes_or_runs(outcome: Any) -> bool:
+    """A plan step that changes something, or a release/deploy workflow handed to the console."""
+    if outcome is None:
+        return False
+    if outcome.kind == "delegate" and outcome.workflow not in {"reply", "question", ""}:
+        return True
+    return any(step.get("tier", "T0") != "T0" for step in (outcome.steps or []))
+
+
+def _offline_answer(question: str, why: str, excerpts: list[dict[str, Any]]) -> str:
+    lines = [f"Nothing was run: you asked for an explanation, and {why or 'the planning model did not answer'}."]
+    if excerpts:
+        lines.append("These are the stored code and pipeline sections that match your question:")
+        lines += [f"- {c['title']} (part {int(c.get('part') or 0) + 1})" for c in excerpts[:6]]
+    lines.append("Ask again in a moment for the full explanation.")
+    return "\n".join(lines)
 
 
 def _strip(doc: dict[str, Any]) -> dict[str, Any]:
@@ -346,3 +600,36 @@ def get_service() -> DecisionService:
 def set_service(service: Optional[DecisionService]) -> None:
     global _service
     _service = service
+
+
+def _context_ask(slots, providers, registry) -> dict:
+    """The question put back when nothing matched: which service, with the closest real names to click."""
+    import difflib
+
+    names: list[str] = []
+    try:
+        names = [s.get("name") for s in (providers.live_services() or []) if s.get("name")]
+    except Exception:  # the ask still goes out without live names
+        names = []
+    names += list(getattr(registry, "services", {}) or {})
+    names = list(dict.fromkeys(names))
+    words = [w for w in re.findall(r"[a-z0-9][a-z0-9_-]{2,}", (slots.question or "").lower())]
+    close: list[str] = []
+    for w in words:
+        close += difflib.get_close_matches(w, names, n=3, cutoff=0.6)
+    close = list(dict.fromkeys(close))[:4] or names[:4]
+    return {
+        "question": "Which service, container or server do you mean? Add the name as it is deployed, or any detail you have (environment, time, error).",
+        "suggestions": close,
+    }
+
+
+def _is_more_context(text: str) -> bool:
+    """A short answer (a name, a host, a time) adds to the open question; a full new question starts fresh."""
+    words = (text or "").split()
+    if not words:
+        return False
+    if len(words) <= 3:
+        return True
+    return not re.match(r"^\s*(what|why|how|which|who|when|where|is|are|can|could|show|list|deploy|release|restart|explain)\b", text, re.I)
+

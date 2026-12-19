@@ -1,0 +1,20 @@
+[
+  {
+    "id": "OP07",
+    "good_answer": "aws.call reads",
+    "turns": [
+      {
+        "message": "list our s3 buckets and their sizes",
+        "kind": "delegate",
+        "status": "awaiting_steps",
+        "planner": "rules_fallback",
+        "steps": [],
+        "ask": null,
+        "choice": null,
+        "next_order": "",
+        "reply": "",
+        "seconds": 6.6
+      }
+    ]
+  }
+]

@@ -1086,7 +1086,7 @@
   {
    "id": "S063",
    "area": "gates",
-   "title": "Admin run is approved and its steps authorized",
+   "title": "Admin run is approved and its steps authorized (with DECIDE_ADMIN_WRITES_NEED_APPROVAL=off)",
    "type": "flow",
    "steps": [
     {
@@ -1114,7 +1114,10 @@
       "ok": true
      }
     }
-   ]
+   ],
+   "env": {
+    "DECIDE_ADMIN_WRITES_NEED_APPROVAL": "off"
+   }
   },
   {
    "id": "S064",

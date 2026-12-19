@@ -385,6 +385,10 @@ def execute_step(step: dict[str, Any], world, store, run_id: str, plan: dict[str
         repo = args.get("repo")
         tag = args.get("tag", "latest")
         digest = world.acr.get_digest(repo, tag) if repo else None
+        expected = plan.get("latest") if plan.get("workflow") == "single_service_release" and tag == "GOLD" else None
+        if tool == "acr.verify_digest" and expected and digest != expected:
+            # GOLD must now be the exact digest pinned in the approved plan; anything else stops before Jenkins deploys it.
+            return {"ok": False, "summary": f"{repo}:GOLD is {digest}, not the approved digest {expected}. Nothing was deployed.", "digest": digest}
         if tool == "acr.verify_digest" and digest:
             store.insert(
                 "images",
@@ -422,7 +426,13 @@ def execute_step(step: dict[str, Any], world, store, run_id: str, plan: dict[str
         return {"ok": True, "summary": "script accepts arguments"}
     if tool == "vm.run_script":
         script = args["script"]
-        extra = [args.get("arg") or args.get("digest") or args.get("repo")]
+        if script == "gold_single.sh":
+            # gold_single.sh <acr-repo> <digest>: both, and only a real digest read when the plan was approved.
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.get("digest") or "") or set((args.get("digest") or "")[7:]) == {"0"}:
+                return {"ok": False, "summary": f"No :latest digest was read for {args.get('repo')} when this plan was made, so GOLD was not changed."}
+            extra = [args["repo"], args["digest"]]
+        else:
+            extra = [args.get("arg") or args.get("digest") or args.get("repo")]
         extra = [e for e in extra if e]
         result = world.vm.run_script(script, extra)
         if not result.get("ok") and result.get("reason") == "script_no_args":
@@ -446,6 +456,7 @@ def execute_step(step: dict[str, Any], world, store, run_id: str, plan: dict[str
             },
         )
         if script == "gold_single.sh":
+            previous = plan.get("previous_gold") or world.acr.get_digest(args["repo"], "GOLD")
             world.acr.set_tag(args["repo"], "GOLD", args["digest"])
             store.insert(
                 "images",
@@ -456,7 +467,7 @@ def execute_step(step: dict[str, Any], world, store, run_id: str, plan: dict[str
                     "source_digest": args["digest"],
                     "deployed_tag": "GOLD",
                     "deployed_digest": args["digest"],
-                    "previous_digest": world.acr.get_digest(args["repo"], "GOLD"),
+                    "previous_digest": previous,
                 },
             )
         return {"ok": True, "summary": f"{script} exit 0", "shadow": True}

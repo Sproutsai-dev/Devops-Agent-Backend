@@ -36,7 +36,18 @@ _VM_T0_CMDS = {
     "whoami",
     "id",
     "date",
+    "ss",
+    "netstat",
+    "lsblk",
+    "du",
+    "nproc",
+    "lscpu",
+    "dig",
+    "nslookup",
 }
+# GPU reads. These flags change the GPU (reset, power, clocks, modes) and are never reads.
+_NVIDIA_CHANGES = {"-r", "--gpu-reset", "-pm", "--persistence-mode", "-pl", "--power-limit", "-ac", "--applications-clocks", "-rac",
+                   "-c", "--compute-mode", "-e", "--ecc-config", "-am", "-lgc", "-rgc", "-lmc", "-rmc", "-mig", "--multi-instance-gpu"}
 _VM_T0_COMPOUND = {
     ("top", "-b", "-n1"),
     ("docker", "ps"),
@@ -44,6 +55,16 @@ _VM_T0_COMPOUND = {
     ("docker", "inspect"),
     ("docker", "logs"),
     ("systemctl", "status"),
+    ("systemctl", "is-active"),
+    ("systemctl", "is-enabled"),
+    ("systemctl", "list-units"),
+    ("systemctl", "list-timers"),
+    ("nginx", "-t"),
+    ("nginx", "-T"),
+    ("crontab", "-l"),
+    ("certbot", "certificates"),
+    ("docker", "stats", "--no-stream"),
+    ("docker", "compose", "ps"),
 }
 _VM_T0_PREFIX = {"journalctl", "tail", "head", "grep", "cat"}
 _VM_T2 = {
@@ -51,6 +72,11 @@ _VM_T2 = {
     ("docker", "rm"),
     ("docker", "rmi"),
     ("docker", "system", "prune"),
+    ("docker", "image", "prune"),
+    ("docker", "container", "prune"),
+    ("docker", "volume", "prune"),
+    ("docker", "volume", "rm"),
+    ("docker", "network", "prune"),
     ("kubectl", "delete"),
 }
 
@@ -185,12 +211,18 @@ def _classify_vm(tokens: tuple[str, ...]) -> Classification:
                 "vm",
             )
 
+    if cmd[0] == "nvidia-smi":
+        if any(a.split("=")[0] in _NVIDIA_CHANGES for a in cmd[1:]):
+            return Classification(_raise_sudo(RiskTier.T1, sudo), "nvidia-smi setting change", tokens, "vm")
+        return Classification(RiskTier.T0, "vm allow-listed read (GPU)", tokens, "vm")
+
+    # sudo in front of an allow-listed read is still a read (root is often needed to see logs and units).
     if cmd[0] in _VM_T0_CMDS:
-        return Classification(_raise_sudo(RiskTier.T0, sudo), "vm allow-listed read", tokens, "vm")
+        return Classification(RiskTier.T0, "vm allow-listed read", tokens, "vm")
 
     for compound in _VM_T0_COMPOUND:
         if tuple(cmd[: len(compound)]) == compound:
-            return Classification(_raise_sudo(RiskTier.T0, sudo), "vm allow-listed read", tokens, "vm")
+            return Classification(RiskTier.T0, "vm allow-listed read", tokens, "vm")
 
     if cmd[0] in _VM_T0_PREFIX:
         # cat/head/tail/grep limited to log and config paths
@@ -203,7 +235,7 @@ def _classify_vm(tokens: tuple[str, ...]) -> Classification:
                     tokens,
                     "vm",
                 )
-        return Classification(_raise_sudo(RiskTier.T0, sudo), "vm allow-listed read", tokens, "vm")
+        return Classification(RiskTier.T0, "vm allow-listed read", tokens, "vm")
 
     if cmd[0] in {"bash", "sh"} and any(s.endswith((".sh",)) for s in cmd):
         return Classification(_raise_sudo(RiskTier.T1, sudo), "fixed script", tokens, "vm")

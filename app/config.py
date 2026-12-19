@@ -1,5 +1,6 @@
 """Platform settings. Secret values are never logged (D15, D32, section 6.8)."""
 
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -13,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 class Settings(BaseSettings):
     """Runtime configuration. Names match section 6.8 and table 15."""
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # OPS_ENV_FILE picks another env file; set it to "" (tests do) to read no file at all.
+    model_config = SettingsConfigDict(env_file=os.environ.get("OPS_ENV_FILE", ".env") or None, extra="ignore")
 
     app_name: str = "SproutsAI Operations Console"
     api_prefix: str = "/api/v1"

@@ -157,14 +157,41 @@ def build_snapshot(
         "datasources": {f"datasource:{d.get('name')}": d.get("type") for d in datasources},
         "jenkins_jobs": [f"job:{j}" for j in jobs],
         "metrics": "Prometheus keeps about 16 days of container_* (cAdvisor) and node_* (node-exporter) series per host.",
+        "aws": _aws_part(errors),
         "chat": {"bindings": bindings, "recent_turns": turns},
         "unreadable": errors,
     }
     return snap
 
 
+def _aws_part(errors: dict[str, str]) -> dict[str, Any]:
+    """Hosted zones (zone:<name>), EC2 instances and S3 buckets when AWS is connected."""
+    try:
+        from app.connectors.aws import inventory
+
+        inv = inventory()
+    except Exception as exc:
+        errors["aws"] = type(exc).__name__
+        return {"connected": False}
+    if inv is None:
+        return {"connected": False, "note": "AWS is not connected (Settings, Sources, AWS). Say so when a question needs it."}
+    ids = inv.get("zone_ids") or {}
+    return {
+        "connected": True,
+        "regions_scanned": inv.get("regions") or [],
+        "zones": {f"zone:{z}": f"route53 hosted zone {ids.get(z, '')}".strip() for z in inv.get("zones") or []},
+        "ec2": inv.get("instances") or [],
+        "s3_buckets": inv.get("buckets") or [],
+        "ses_identities": inv.get("ses_identities") or [],
+        "resources": inv.get("other") or {},
+        "counts_by_region": inv.get("counts") or {},
+        "reads_denied": inv.get("denied") or [],
+    }
+
+
 def snapshot_ids(snap: dict[str, Any]) -> set[str]:
     ids: set[str] = set()
+    ids.update(((snap.get("aws") or {}).get("zones") or {}).keys())
     for key in ("machines", "prometheus_hosts", "running_services", "registry_services", "azure_groups", "datasources"):
         ids.update((snap.get(key) or {}).keys())
     ids.update(snap.get("jenkins_jobs") or [])

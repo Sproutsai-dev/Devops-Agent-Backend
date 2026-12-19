@@ -6,6 +6,8 @@ The console forwards the signed-in person's id and role in x-ops-user and x-ops-
 
 from __future__ import annotations
 
+import json
+
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -14,7 +16,10 @@ from pydantic import BaseModel, Field
 from app.decide.context import ChatContextStore
 from app.decide.gates import (
     GateError,
+    abort_gate,
+    authorize_undo,
     extend,
+    record_output,
     approval_mail,
     authorize,
     close_gate,
@@ -31,6 +36,29 @@ from app.decide.service import DecisionError, get_service
 from app.decide.store import VersionConflict, default_store
 from app.notify.outbox import get_outbox
 from app.policy.engine import Principal
+
+
+class ExecuteIn(BaseModel):
+    plan_hash: str
+    live: bool = True
+
+
+class ReviewIn(BaseModel):
+    action: str = "confirm"
+    note: str = Field(default="", max_length=2000)
+
+
+class UndoIn(BaseModel):
+    undo: dict[str, Any] = Field(default_factory=dict)
+    live: bool = True
+
+
+class OpenAskIn(BaseModel):
+    question: str = Field(max_length=20000)
+    ask: str = Field(default="", max_length=2000)
+    progress: str = Field(default="", max_length=8000)
+    decision_id: str = ""
+    run_id: str = ""
 
 
 class DecideIn(BaseModel):
@@ -142,6 +170,28 @@ def build_router(prefix: str, current_principal: Callable[..., Principal]) -> AP
     def set_failure(chat_id: str, body: FailureIn, principal: Principal = Depends(current_principal)):
         return ChatContextStore(default_store()).update(chat_id, lambda ctx: ctx.__setitem__("last_failure", body.failure), owner=principal.user_id)
 
+    # Stored knowledge -------------------------------------------------------------
+
+    @router.get("/knowledge")
+    def knowledge_status(principal: Principal = Depends(current_principal)):
+        from app.decide.knowledge import sources_summary
+
+        return {"sources": sources_summary()}
+
+    @router.post("/knowledge/refresh")
+    def knowledge_refresh(principal: Principal = Depends(current_principal)):
+        if getattr(principal, "role", "") != "admin":
+            raise HTTPException(403, "admin only")
+        from app.decide.knowledge import refresh
+
+        return {"counts": refresh()}
+
+    @router.get("/knowledge/search")
+    def knowledge_search(q: str, principal: Principal = Depends(current_principal)):
+        from app.decide.knowledge import retrieve
+
+        return {"chunks": [{k: v for k, v in c.items() if k != "text"} | {"preview": c["text"][:300]} for c in retrieve(q)]}
+
     # Decisions and choices --------------------------------------------------------
 
     @router.post("/decide")
@@ -203,6 +253,142 @@ def build_router(prefix: str, current_principal: Callable[..., Principal]) -> AP
     @router.post("/runs/{run_id}/authorize")
     def authorize_step(run_id: str, body: AuthorizeIn, principal: Principal = Depends(current_principal)):
         return authorize(run_id, body.step_id, body.step, body.plan_hash)
+
+    @router.post("/runs/{run_id}/steps/{step_id}/execute")
+    def execute_step(run_id: str, step_id: int, body: ExecuteIn, principal: Principal = Depends(current_principal)):
+        """Steps the backend runs itself (AWS). The approved step is taken from the decision, never from the caller."""
+        found = get_gate(run_id)
+        decision = get_service().get(str((found or {}).get("decision_id") or ""))
+        if not found or not decision:
+            raise HTTPException(404, "unknown run")
+        step = next((s for s in decision.get("steps") or [] if int(s.get("id") or 0) == int(step_id)), None)
+        if step is None:
+            raise HTTPException(404, f"step {step_id} is not in the decided plan")
+        auth = authorize(run_id, step_id, step, body.plan_hash)
+        if not auth.get("ok"):
+            return {"ok": False, "summary": f"Not run: {auth.get('reason')}"}
+        from app.connectors import aws
+        from app.decide.planner import _json_args
+
+        args = {k: v for k, v in (step.get("args") or {}).items() if not str(k).startswith("_") and k != "undo"}
+        write = bool(auth.get("write"))
+        if write and not (body.live and auth.get("live_writes", True)):
+            return {"ok": True, "summary": f"Would run {step.get('tool')} {json.dumps(args)[:400]}. Live writes are off, so AWS was not changed."}
+        if step.get("tool") == "aws.call":
+            service, operation, params, region = str(args.get("service") or ""), str(args.get("operation") or ""), _json_args(args.get("params")), str(args.get("region") or "")
+            if write:
+                # The plan said this would be new: if it is already there, stop instead of improvising.
+                pre = aws.precheck(service, operation, params, region)
+                if not pre.get("ok"):
+                    return pre
+            result = aws.call(service, operation, params, region)
+            if write and result.get("ok"):
+                record_output(run_id, step_id, {"data": result.get("data")})
+            return result
+        if step.get("tool") == "aws.route53_record":
+            before = aws.route53_current(str(args.get("zone") or ""), str(args.get("name") or ""), str(args.get("type") or "A")) if write else {}
+            result = aws.route53_record(
+                str(args.get("action") or "upsert"), str(args.get("zone") or ""), str(args.get("name") or ""), str(args.get("type") or "A"),
+                str(args.get("value") or ""), int(str(args.get("ttl") or "300") or 300),
+            )
+            if write and result.get("ok"):
+                record_output(run_id, step_id, {"before": before, **(result.get("data") or {})})
+            return result
+        raise HTTPException(400, f"{step.get('tool')} is not run by the backend")
+
+    @router.post("/decisions/{decision_id}/review")
+    def review_decision(decision_id: str, body: ReviewIn, principal: Principal = Depends(current_principal)):
+        """A plan below the review threshold: the person confirms it (then an admin approves it) or asks for a change."""
+        try:
+            return get_service().review(decision_id, _who(principal), body.action, body.note)
+        except DecisionError as exc:
+            raise HTTPException(exc.status, exc.detail)
+
+    @router.post("/runs/{run_id}/abort")
+    def abort_run(run_id: str, principal: Principal = Depends(current_principal)):
+        """Stop a run. Nothing further is authorized; the undo steps approved with the plan may run. Idempotent."""
+        try:
+            return abort_gate(run_id, _who(principal))
+        except GateError as exc:
+            raise _fail(exc)
+
+    @router.post("/runs/{run_id}/steps/{step_id}/undo/authorize")
+    def authorize_undo_step(run_id: str, step_id: int, body: UndoIn, principal: Principal = Depends(current_principal)):
+        return authorize_undo(run_id, step_id, body.undo)
+
+    @router.post("/runs/{run_id}/steps/{step_id}/undo")
+    def undo_step(run_id: str, step_id: int, body: UndoIn, principal: Principal = Depends(current_principal)):
+        """Undo one AWS step during an abort: wait until AWS has finished it, undo it, then check it is gone."""
+        found = get_gate(run_id)
+        if not found:
+            raise HTTPException(404, "unknown run")
+        registered = next((s for s in found.get("steps") or [] if int(s.get("id") or 0) == int(step_id)), None)
+        undo = (registered or {}).get("undo") or {}
+        auth = authorize_undo(run_id, step_id, undo)
+        if not auth.get("ok"):
+            return {"ok": False, "summary": f"Not undone: {auth.get('reason')}"}
+        decision = get_service().get(str(found.get("decision_id") or "")) or {}
+        step = next((s for s in decision.get("steps") or [] if int(s.get("id") or 0) == int(step_id)), {})
+        if not (body.live and auth.get("live_writes", True)):
+            return {"ok": True, "summary": f"Would undo step {step_id} with {json.dumps(undo)[:400]}. Live writes are off, so AWS was not changed."}
+        from app.connectors import aws
+        from app.decide.planner import _json_args
+
+        out = ((found.get("outputs") or {}).get(str(step_id)) or {})
+        lines: list[str] = []
+        sargs = step.get("args") or {}
+        if undo.get("tool") == "aws.route53_record":
+            waited = aws.route53_wait(str(out.get("change_id") or ""))
+            if waited.get("summary"):
+                lines.append(waited["summary"])
+            before = out.get("before") or {}
+            uargs = undo.get("args") or {}
+            if before.get("value"):
+                res = aws.route53_record("upsert", str(uargs.get("zone") or ""), str(uargs.get("name") or ""), str(uargs.get("type") or "A"), str(before["value"]), int(before.get("ttl") or 300))
+                lines.append(f"Put the record back to {before['value']}. " + res.get("summary", ""))
+            else:
+                res = aws.route53_record("delete", str(uargs.get("zone") or ""), str(uargs.get("name") or ""), str(uargs.get("type") or "A"), str(uargs.get("value") or ""), int(str(uargs.get("ttl") or "300") or 300))
+                lines.append(res.get("summary", ""))
+            return {"ok": bool(res.get("ok")), "summary": "\n".join(x for x in lines if x)}
+        if undo.get("tool") == "aws.call":
+            service, operation = str(sargs.get("service") or ""), str(sargs.get("operation") or "")
+            params, region = _json_args(sargs.get("params")), str(sargs.get("region") or "")
+            data = out.get("data")
+            waited = aws.wait_done(service, operation, params, data, region)
+            if waited.get("summary"):
+                lines.append(waited["summary"])
+            if not waited.get("ok"):
+                return {"ok": False, "summary": "\n".join(lines)}
+            uargs = undo.get("args") or {}
+            res = aws.call(str(uargs.get("service") or ""), str(uargs.get("operation") or ""), aws.resolve_undo(uargs, data), str(uargs.get("region") or region))
+            lines.append(res.get("summary", ""))
+            if res.get("ok"):
+                gone = aws.wait_gone(service, operation, params, data, region)
+                if gone.get("summary"):
+                    lines.append(gone["summary"])
+                return {"ok": bool(gone.get("ok", True)), "summary": "\n".join(x for x in lines if x)}
+            return {"ok": False, "summary": "\n".join(x for x in lines if x)}
+        raise HTTPException(400, f"{undo.get('tool')} is not undone by the backend")
+
+    @router.get("/aws/status")
+    def aws_status(scan: bool = False, principal: Principal = Depends(current_principal)):
+        """scan=true also tries one harmless read per service in every enabled region (Test connection)."""
+        from app.connectors import aws
+
+        return aws.status(scan=scan)
+
+    @router.post("/chats/{chat_id}/open-ask")
+    def open_ask(chat_id: str, body: OpenAskIn, principal: Principal = Depends(current_principal)):
+        """A run stopped for a missing value: the person's next message is read as the answer, with the progress so far."""
+        base = body.question.strip()
+        if body.progress.strip():
+            base += f"\n\nProgress so far (these steps already ran; plan only what is left):\n{body.progress.strip()}"
+
+        def mutate(ctx: dict[str, Any]) -> None:
+            ctx["open_ask"] = {"decision_id": body.decision_id, "question": base, "rounds": 1, "ask": body.ask, "run_id": body.run_id}
+
+        ChatContextStore(default_store()).update(chat_id, mutate, owner=principal.user_id)
+        return {"ok": True}
 
     @router.post("/runs/{run_id}/extend")
     def extend_run(run_id: str, body: ExtendIn, principal: Principal = Depends(current_principal)):

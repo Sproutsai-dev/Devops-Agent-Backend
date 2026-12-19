@@ -80,6 +80,107 @@ CATALOG: dict[str, dict[str, Any]] = {
         "returns": "The sub-agent's report from that server.",
         "use": "Ask the sub-agent on a server.",
     },
+    # Operations: each change is planned whole, approved once by an admin, and run in order. Every write tool reports how to undo it.
+    "vm.write_file": {
+        "args": {"machine": "machine id", "path": "absolute file path", "content": "the full file content", "mode": "optional, e.g. 0644", "owner": "optional user:group"},
+        "required": ["machine", "path", "content"],
+        "returns": "The file written; an existing file is first copied to <path>.bak-<time>.",
+        "use": "Put a script, config or unit file on a server. A change: an admin approves it.",
+    },
+    "vm.cron": {
+        "args": {
+            "machine": "machine id",
+            "name": "short cron name, letters, digits, - and _",
+            "schedule": "five cron fields, e.g. 0 2 * * *",
+            "user": "the Linux user whose crontab gets the line",
+            "script": "the script the person pasted (written to script_path)",
+            "script_path": "optional, default /opt/ops-cron/<name>.sh",
+            "action": "install | remove",
+        },
+        "required": ["machine", "name", "action"],
+        "returns": "The script written and the exact crontab line installed (marked with # ops-cron:<name>), then crontab -l.",
+        "use": "Create, replace or remove a cron job. Ask for the server, name, schedule and user when they are not given.",
+    },
+    "nginx.site": {
+        "args": {
+            "machine": "machine id",
+            "domain": "the DNS name for server_name",
+            "upstream": "where to proxy, e.g. http://127.0.0.1:8080",
+            "conf_path": "the nginx file to add the block to, e.g. /etc/nginx/sites-available/default or /etc/nginx/conf.d/<domain>.conf",
+            "action": "add | remove",
+            "extra": "optional extra lines inside the location block",
+        },
+        "required": ["machine", "domain", "conf_path", "action"],
+        "returns": "The server block added (or removed), nginx -t, and a reload. A failed nginx -t restores the backup and reloads nothing.",
+        "use": "Serve a new DNS name through nginx on a server. Ask for the conf path when nobody gave it and it was not read.",
+    },
+    "vm.certbot": {
+        "args": {"machine": "machine id", "domain": "the DNS name", "email": "optional contact email for Let's Encrypt"},
+        "required": ["machine", "domain"],
+        "returns": "certbot --nginx issues a certificate for the name and adds the TLS lines to its server block.",
+        "use": "HTTPS for a name already served by nginx and already pointing at the server.",
+    },
+    "dns.check": {
+        "args": {"name": "DNS name", "expect": "optional IP or target it should resolve to", "wait_seconds": "optional, up to 300"},
+        "required": ["name"],
+        "returns": "What the name resolves to now (waiting up to wait_seconds for expect).",
+        "use": "Check or wait for a DNS record before certbot.",
+    },
+    "https.check": {
+        "args": {"url": "https URL"},
+        "required": ["url"],
+        "returns": "HTTP status, the certificate's issuer and expiry.",
+        "use": "Verify a site after nginx and certbot.",
+    },
+    "aws.call": {
+        "args": {
+            "service": "boto3 service name: s3, ec2, route53, ses, sesv2, cloudwatch, logs, ce, iam, rds, lambda, elbv2, acm, ...",
+            "operation": "boto3 operation, e.g. list_buckets, describe_instances, get_send_statistics, put_bucket_policy",
+            "params": "JSON object of the call's parameters, {} when none",
+            "region": "the resource's region (e.g. ap-south-1); empty for global services (iam, route53, cloudfront, organizations, ce); \"all\" for a read in every enabled region",
+        },
+        "required": ["service", "operation"],
+        "returns": "The AWS API answer. list/describe/get calls are reads; every other call is a change an admin approves; delete-family calls are the highest tier.",
+        "use": "Anything in the AWS account: S3, EC2, Route 53, SES, CloudWatch, Cost Explorer (ce get_cost_and_usage), RDS, Lambda.",
+    },
+    "aws.route53_record": {
+        "args": {"action": "upsert | delete", "zone": "hosted zone name or id (empty finds it from the name)", "name": "the DNS name", "type": "A | AAAA | CNAME | TXT | MX", "value": "IP or target, comma separated for several", "ttl": "optional, default 300"},
+        "required": ["action", "name", "type", "value"],
+        "returns": "The Route 53 change and its status, with the change that undoes it.",
+        "use": "Point a DNS name at a server. An A record to the server's public IP, or a CNAME.",
+    },
+    "az.call": {
+        "args": {"command": "one az CLI command, e.g. az vm list -g sprouts -o table, az vm create -g rg -n name --image Ubuntu2204 --size Standard_B2s", "undo": "optional: the az command that reverses a change"},
+        "required": ["command"],
+        "returns": "The az answer (JSON). list/show/query are reads; create/update/set/start are changes; delete/stop/restart are the highest tier. Commands that read secrets are refused.",
+        "use": "Anything in Azure the other Azure tools do not cover: VMs, storage accounts, networks, NSG rules, DNS zones, app services, AKS.",
+    },
+    "jenkins.delete_job": {
+        "args": {"name": "Jenkins job path"},
+        "required": ["name"],
+        "returns": "The job is deleted (highest tier).",
+        "use": "Only when the person orders a job deleted.",
+    },
+    "jenkins.read_config": {
+        "args": {"job": "Jenkins job path"},
+        "required": ["job"],
+        "returns": "The job's parameters, repository, Jenkinsfile path and pipeline script (credentials removed).",
+        "use": "Read an existing job to copy its pattern, before creating a similar one.",
+    },
+    "jenkins.create_job": {
+        "args": {
+            "name": "new job path, folder/Name, in an existing folder",
+            "template": "an existing job of the same kind to copy (its config.xml is the base)",
+            "script": "the new pipeline script, written in the template's style (when the template has an inline script)",
+            "repo_url": "the GitHub URL (replaces the template's repository URL)",
+            "branch": "optional branch, e.g. */main",
+            "script_path": "optional Jenkinsfile path (for a Jenkinsfile-from-SCM template)",
+            "description": "one line",
+        },
+        "required": ["name", "template"],
+        "returns": "The job created from the template with the new script, repository and image; nothing is built.",
+        "use": "A new pipeline from a GitHub URL and an image name, the same shape as the existing ones (build and push, then deploy per environment).",
+    },
     "report.answer": {
         "args": {"answer": "the full answer in plain sentences, with the arithmetic shown", "sources": "which earlier turns or figures it uses"},
         "required": ["answer"],
@@ -91,7 +192,7 @@ CATALOG: dict[str, dict[str, Any]] = {
 # The intent each tool belongs to, used to check a plan the planner drafted.
 PLANNER_TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
     "cost_review": frozenset({"azure.cost_review"}),
-    "azure": frozenset({"azure.health"}),
+    "azure": frozenset({"azure.health", "az.call"}),
     "cost": frozenset({"cost.query"}),
     "metrics": frozenset({"prom.query", "obs.service_health"}),
     "health": frozenset({"obs.service_health", "prom.query"}),
@@ -102,6 +203,11 @@ PLANNER_TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
     "operate": frozenset({"vm.ssh", "vm.status", "vm.inspect", "vm.containers"}),
     "edge": frozenset({"edge.instruct"}),
     "answer": frozenset({"report.answer"}),
+    "operation": frozenset(
+        {"vm.ssh", "vm.status", "vm.inspect", "vm.containers", "vm.write_file", "vm.cron", "nginx.site", "vm.certbot", "dns.check", "https.check",
+         "aws.call", "aws.route53_record", "jenkins.read_config", "jenkins.create_job", "jenkins.query", "az.call", "jenkins.delete_job"}
+    ),
+    "aws": frozenset({"aws.call", "aws.route53_record", "dns.check"}),
 }
 
 

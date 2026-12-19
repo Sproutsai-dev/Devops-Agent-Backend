@@ -502,4 +502,6 @@ def test_scenario(sc, env, monkeypatch):
     if sc["type"] in API_RUNNERS:
         API_RUNNERS[sc["type"]](sc, env, monkeypatch)
     else:
+        for name, value in (sc.get("env") or {}).items():
+            monkeypatch.setenv(name, str(value))
         RUNNERS[sc["type"]](sc, env)

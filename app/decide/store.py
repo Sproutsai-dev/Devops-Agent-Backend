@@ -108,11 +108,51 @@ class MemoryDocStore:
             return f"{prefix}-{self._seq[prefix]:04d}"
 
 
+# Stale knowledge chunks (stale=True, stale_at set) are removed by Mongo this long after they went stale.
+STALE_TTL_SECONDS = 7 * 24 * 3600
+
+# (collection, keys, options). Every index has a fixed name, so creating it again is a no-op.
+INDEX_SPECS: list[tuple[str, list[tuple[str, int]], dict[str, Any]]] = [
+    ("knowledge_docs", [("id", 1)], {"name": "id_1"}),
+    ("knowledge_docs", [("source", 1)], {"name": "source_1"}),
+    ("knowledge_docs", [("stale", 1)], {"name": "stale_1"}),
+    (
+        "knowledge_docs",
+        [("stale_at", 1)],
+        {"name": "stale_at_ttl", "expireAfterSeconds": STALE_TTL_SECONDS, "partialFilterExpression": {"stale": True}},
+    ),
+    ("source_snapshots", [("id", 1)], {"name": "id_1"}),
+    ("decisions", [("id", 1)], {"name": "id_1"}),
+    ("decisions", [("chat_id", 1)], {"name": "chat_id_1"}),
+    ("decisions", [("status", 1)], {"name": "status_1"}),
+    ("run_gates", [("id", 1)], {"name": "id_1"}),
+    ("run_gates", [("decision_id", 1)], {"name": "decision_id_1"}),
+]
+
+
+def ensure_indexes(db: Any) -> dict[str, str]:
+    """Create the decision and knowledge indexes. Idempotent and best effort: an index that fails is logged and skipped."""
+    results: dict[str, str] = {}
+    for collection, keys, options in INDEX_SPECS:
+        label = f"{collection}.{options.get('name')}"
+        try:
+            db[collection].create_index(keys, **options)
+            results[label] = "ok"
+        except Exception as exc:
+            # An index with the same keys but other options already exists, or the server does not support it.
+            results[label] = f"error: {type(exc).__name__}"
+            logger.warning("mongo index skipped index=%s error=%s detail=%s", label, type(exc).__name__, str(exc)[:200])
+    logger.info("mongo indexes checked ok=%d failed=%d", sum(1 for v in results.values() if v == "ok"), sum(1 for v in results.values() if v != "ok"))
+    return results
+
+
 class MongoDocStore:
     """The console database. Writes are atomic per document."""
 
-    def __init__(self, db: Any) -> None:
+    def __init__(self, db: Any, create_indexes: bool = True) -> None:
         self.db = db
+        if create_indexes:
+            ensure_indexes(db)
 
     def get(self, collection: str, doc_id: str) -> Optional[dict[str, Any]]:
         row = self.db[collection].find_one({"id": doc_id})

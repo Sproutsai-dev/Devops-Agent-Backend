@@ -9,3 +9,6 @@ keyfile.json
 .mongo-data/
 .mongo-log/
 .DS_Store
+
+# Local data and reports
+.data/

@@ -48,16 +48,44 @@ TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
     ),
 }
 
-WRITE_TOOLS = frozenset({"jenkins.set_tag", "jenkins.build", "vm.containers", "vm.clone", "vm.replay", "obs.verify_release"})
+WRITE_TOOLS = frozenset(
+    {"jenkins.set_tag", "jenkins.build", "vm.containers", "vm.clone", "vm.replay", "obs.verify_release",
+     "vm.write_file", "vm.cron", "nginx.site", "vm.certbot", "aws.route53_record", "jenkins.create_job", "jenkins.delete_job"}
+)
+# Tools whose tier depends on the call: aws.call is a read for list/describe/get and a change otherwise.
+CALL_TIER_TOOLS = frozenset({"aws.call", "az.call"})
 PROD_ENVS = frozenset({"prod", "cp_prod", "preprod", "patch"})
 
 
 def tier_of(tool: str, args: Optional[dict[str, Any]] = None, job: str = "") -> str:
+    args = args or {}
+    if tool == "aws.call":
+        from app.connectors.aws import tier as aws_tier
+
+        return aws_tier(str(args.get("service") or ""), str(args.get("operation") or ""), _json_args(args.get("params")))[0]
+    if tool == "az.call":
+        from app.decide.ops import az_tier
+
+        return az_tier(str(args.get("command") or ""))[0]
+    if tool == "jenkins.delete_job":
+        return "T2"
     if tool not in WRITE_TOOLS:
         return "T0"
-    if tool == "vm.containers" and str((args or {}).get("action") or "") in {"rm", "remove", "delete", "prune"}:
+    if tool == "vm.containers" and str(args.get("action") or "") in {"rm", "remove", "delete", "prune"}:
+        return "T2"
+    if tool in {"aws.route53_record", "vm.cron", "nginx.site"} and str(args.get("action") or "").lower() in {"delete", "remove"}:
         return "T2"
     return "T1"
+
+
+def _json_args(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    try:
+        got = json.loads(value or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
 
 
 def plan_hash(steps: list[dict[str, Any]]) -> str:
@@ -72,6 +100,8 @@ class Outcome:
     steps: list[dict[str, Any]] = field(default_factory=list)
     resolutions: list[Resolution] = field(default_factory=list)
     choice: Optional[dict[str, Any]] = None
+    # When something was not found or the ask is too vague: the question put back to the person, with quick answers.
+    ask: Optional[dict[str, Any]] = None
     reply: str = ""
     constraints: dict[str, Any] = field(default_factory=dict)
     workflow: str = ""
@@ -83,17 +113,22 @@ class Outcome:
         return min(values) if values else 100
 
     def to_dict(self) -> dict[str, Any]:
+        from app.decide.ops import enrich_steps, plan_confidence
+
+        # Each change carries its undo and reversibility before the hash is taken, so the admin approves them with it.
+        self.steps = enrich_steps(self.steps) if self.steps else self.steps
         return {
             "kind": self.kind,
             "intent": self.intent,
             "steps": self.steps,
             "plan_hash": plan_hash(self.steps) if self.steps else "",
             "resolutions": [r.to_dict() for r in self.resolutions],
-            "confidence": self.confidence if self.kind != "choice" else min(self.confidence, 99),
+            "confidence": plan_confidence(self.steps, self.confidence) if self.kind != "choice" else min(self.confidence, 99),
             "choice": self.choice,
             "reply": self.reply,
             "constraints": self.constraints,
             "workflow": self.workflow,
+            "ask": self.ask,
         }
 
 
@@ -629,6 +664,8 @@ def ssh_tier(command: str) -> tuple[str, str]:
     """Tier of a shell line. Pipes into read-only filters (or xargs into a read) keep the first command's tier;
     `a && b` takes the higher tier of the two. `;`, a lone `&`, backticks, `$( )`, redirection and new lines are refused."""
     text = (command or "").strip()
+    # "2>&1" only joins the error output to the output: it is not a redirection to a file.
+    text = re.sub(r"\s+2>&1(?=\s*(\||&&|$))", "", text)
     if not text:
         return "T3", "empty command"
     if re.search(r"[;`<>\n]|\$\(|(?<!&)&(?!&)", text):

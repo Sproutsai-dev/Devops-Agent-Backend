@@ -4,11 +4,13 @@ The console executes steps, but before every write it asks authorize(). A step r
   * the run was registered from a decision at confidence 100 with the same plan hash,
   * the step is the registered step at that position (same tool, job and target),
   * writes are not paused by the kill switch,
-  * a member's writes were approved by an admin (an admin's writes need no approval).
+  * every write was approved by an admin (an admin's own writes too, unless DECIDE_ADMIN_WRITES_NEED_APPROVAL=off).
 If this service cannot be reached, the console must not run the write (fail closed).
 """
 
 from __future__ import annotations
+
+import json
 
 import hashlib
 import secrets
@@ -25,7 +27,17 @@ SYSTEM_ID = "system_state"
 TOKEN_TTL = timedelta(hours=24)
 
 # Arguments that identify the target. Other arguments (question text, progress) may differ.
-TARGET_ARGS = ("service", "machine", "targets", "action", "tag", "TAG", "group", "container", "datasource_uid", "command", "host")
+TARGET_ARGS = (
+    "service", "machine", "targets", "action", "tag", "TAG", "group", "container", "datasource_uid", "command", "host",
+    "path", "domain", "conf_path", "upstream", "name", "zone", "type", "value", "operation", "schedule", "user", "template", "repo_url", "digest",
+)
+
+
+def admin_writes_need_approval() -> bool:
+    """Every write waits for an admin's approval, also when an admin asked for it (DECIDE_ADMIN_WRITES_NEED_APPROVAL=off restores self-run)."""
+    import os
+
+    return os.environ.get("DECIDE_ADMIN_WRITES_NEED_APPROVAL", "on").lower() not in {"off", "false", "0", "no"}
 
 
 class GateError(Exception):
@@ -83,11 +95,13 @@ def register(run_id: str, decision: dict[str, Any], principal: dict[str, Any], s
     steps = decision.get("steps") or []
     if plan_hash(steps) != decision.get("plan_hash"):
         raise GateError(409, "The plan changed after it was decided.")
-    if int(decision.get("confidence") or 0) < 100 and decision.get("kind") == "plan":
-        raise GateError(409, "The plan is not at confidence 100.")
+    from app.decide.ops import has_writes, review_threshold, undo_of
+
+    if decision.get("kind") == "plan" and has_writes(steps) and int(decision.get("confidence") or 0) < review_threshold() and not decision.get("reviewed_by"):
+        raise GateError(409, f"The plan is below {review_threshold()}% confidence and has not been reviewed.")
     writes = [s for s in steps if _is_write(s)]
     role = decision.get("requester_role") or principal.get("role", "member")
-    state = "approved" if (not writes or role == "admin") else "awaiting_approval"
+    state = "approved" if (not writes or (role == "admin" and not admin_writes_need_approval())) else "awaiting_approval"
     st.claim("decisions", decision["id"], {"status": "planned"}, {"status": "running", "run_id": run_id})
     return st.put(
         GATES,
@@ -97,7 +111,8 @@ def register(run_id: str, decision: dict[str, Any], principal: dict[str, Any], s
             "decision_id": decision["id"],
             "chat_id": decision.get("chat_id", ""),
             "plan_hash": decision.get("plan_hash"),
-            "steps": [_target(s) | {"id": s.get("id"), "write": _is_write(s)} for s in steps],
+            "steps": [_target(s) | {"id": s.get("id"), "write": _is_write(s), "undo": undo_of(s), "rev": str((s.get("args") or {}).get("_rev") or "")} for s in steps],
+            "reviewed_by": decision.get("reviewed_by", ""),
             "requested_by": decision.get("requested_by", ""),
             "requester_role": role,
             "state": state,
@@ -207,6 +222,61 @@ def decide_gate(run_id: str, action: str, by: dict[str, Any], store: Optional[Do
         current = (st.get(GATES, run_id) or {}).get("state")
         raise GateError(409, f"The run is already {current}.")
     return st.get(GATES, run_id) or {}
+
+
+ABORTABLE = {"awaiting_approval", "approved", "running", "awaiting_input", "paused"}
+
+
+def abort_gate(run_id: str, by: dict[str, Any], store: Optional[DocStore] = None) -> dict[str, Any]:
+    """Stop a run: no further step is authorized; only the undo steps approved with the plan may run. Idempotent."""
+    st = _store(store)
+    gate = st.get(GATES, run_id)
+    if not gate:
+        raise GateError(404, "Unknown run.")
+    if by.get("role") != "admin" and by.get("user_id") != gate.get("requested_by"):
+        raise GateError(403, "Only the person who asked, or an admin, can abort this run.")
+    state = gate.get("state")
+    if state in {"aborting", "aborted", "abort_failed"}:
+        return gate
+    if state not in ABORTABLE:
+        raise GateError(409, f"The run is already {state}.")
+    audit = list(gate.get("abort_log") or []) + [{"by": by.get("user_id", ""), "at": now_iso(), "from": state}]
+    if not st.claim(GATES, run_id, {"state": state}, {"state": "aborting", "aborted_by": by.get("user_id", ""), "abort_requested_at": now_iso(), "abort_from": state, "abort_log": audit[-20:]}):
+        return abort_gate(run_id, by, st)
+    return st.get(GATES, run_id) or {}
+
+
+def authorize_undo(run_id: str, step_id: int, undo: dict[str, Any], store: Optional[DocStore] = None) -> dict[str, Any]:
+    """An undo may run only while the run is aborting, only for a step that ran, and only as approved with the plan."""
+    st = _store(store)
+    gate = st.get(GATES, run_id)
+    if not gate:
+        return {"ok": False, "reason": "Unknown run."}
+    if gate.get("state") not in {"aborting", "abort_failed"}:
+        return {"ok": False, "reason": f"The run is {gate.get('state')}; undo steps run only during an abort."}
+    registered = next((s for s in gate.get("steps") or [] if int(s.get("id") or 0) == int(step_id)), None)
+    if registered is None:
+        return {"ok": False, "reason": f"Step {step_id} is not in the decided plan."}
+    if not registered.get("undo"):
+        return {"ok": False, "reason": f"Step {step_id} has no approved undo."}
+    if json.dumps(registered["undo"], sort_keys=True) != json.dumps(undo or {}, sort_keys=True):
+        return {"ok": False, "reason": f"The undo for step {step_id} is not the one approved with the plan."}
+    if not any(int(a.get("step") or 0) == int(step_id) for a in gate.get("authorized") or []):
+        return {"ok": False, "reason": f"Step {step_id} never ran, so there is nothing to undo."}
+    log = list(gate.get("undone") or []) + [{"step": int(step_id), "at": now_iso()}]
+    st.claim(GATES, run_id, {"run_id": run_id}, {"undone": log[-50:]})
+    return {"ok": True, "reason": "", "live_writes": system_state(st)["live_writes"], "registered": registered}
+
+
+def record_output(run_id: str, step_id: int, output: dict[str, Any], store: Optional[DocStore] = None) -> None:
+    """What an approved call returned (new ids, the record as it was before), for its undo."""
+    st = _store(store)
+    gate = st.get(GATES, run_id)
+    if not gate:
+        return
+    outputs = dict(gate.get("outputs") or {})
+    outputs[str(step_id)] = output
+    st.claim(GATES, run_id, {"run_id": run_id}, {"outputs": outputs})
 
 
 def close_gate(run_id: str, state: str, store: Optional[DocStore] = None) -> None:

@@ -212,7 +212,7 @@ class SlotModel(BaseModel):
     refers_to_previous_tag: bool = Field(default=False, description="True when the sentence asks for the same tag as before.")
 
 
-def make_chat_model():
+def make_chat_model(model_name: str = ""):
     """LangChain chat model for slot extraction and diagnosis. None when no model is configured."""
     if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("DECIDE_LLM", "on").lower() == "off":
         return None
@@ -222,10 +222,11 @@ def make_chat_model():
         from langchain_aws import ChatBedrockConverse
 
         return ChatBedrockConverse(
-            model=os.environ.get("LLM_BEDROCK_MODEL") or "global.anthropic.claude-opus-4-6-v1",
+            model=model_name or os.environ.get("LLM_BEDROCK_MODEL") or "global.anthropic.claude-opus-4-6-v1",
             region_name=os.environ.get("LLM_BEDROCK_REGION") or "ap-southeast-2",
             temperature=0,
-            max_tokens=1024,
+            # Answers are written by this model too (explain a flow, theory), so it needs room for a full reply.
+            max_tokens=int(os.environ.get("DECIDE_MAX_TOKENS", "8192")),
         )
     except Exception as exc:  # pragma: no cover - depends on installed provider packages
         logger.info("slot model unavailable error=%s", type(exc).__name__)

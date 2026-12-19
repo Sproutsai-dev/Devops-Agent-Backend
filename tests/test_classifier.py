@@ -28,7 +28,12 @@ def test_vm_allow_list():
     assert classify(["docker", "ps"], system="vm").tier == RiskTier.T0
     assert classify(["cat", "/var/log/syslog"], system="vm").tier == RiskTier.T0
     assert classify(["docker", "rm", "abc"], system="vm").tier == RiskTier.T2
-    assert classify(["sudo", "uptime"], system="vm").tier == RiskTier.T1
+    # sudo in front of an allow-listed read stays a read; sudo in front of a change still raises it.
+    assert classify(["sudo", "uptime"], system="vm").tier == RiskTier.T0
+    assert classify(["sudo", "systemctl", "restart", "nginx"], system="vm").tier == RiskTier.T2
+    assert classify(["nvidia-smi"], system="vm").tier == RiskTier.T0
+    assert classify(["nvidia-smi", "-r"], system="vm").tier == RiskTier.T1
+    assert classify(["docker", "image", "prune", "-f"], system="vm").tier == RiskTier.T2
 
 
 def test_github_force_push_blocked():

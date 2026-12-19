@@ -222,7 +222,16 @@ def _planned(env, who, question="deploy sprouts backend prod 0.01.28.06"):
     return d
 
 
-def test_admin_run_is_approved_and_steps_authorized(env):
+def test_admin_write_waits_for_approval_by_default(env):
+    d = _planned(env, ADMIN)
+    gate = register("R-0", d, ADMIN)
+    assert gate["state"] == "awaiting_approval"
+    step = d["steps"][0]
+    assert authorize("R-0", step["id"], step, d["plan_hash"])["ok"] is False
+
+
+def test_admin_run_is_approved_and_steps_authorized(env, monkeypatch):
+    monkeypatch.setenv("DECIDE_ADMIN_WRITES_NEED_APPROVAL", "off")
     d = _planned(env, ADMIN)
     gate = register("R-1", d, ADMIN)
     assert gate["state"] == "approved"
