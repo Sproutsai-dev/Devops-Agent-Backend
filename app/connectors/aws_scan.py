@@ -196,7 +196,7 @@ class Scanner:
             for (region, service, operation, _, _), answer in pool.map(one, jobs):
                 results.setdefault(f"{service}.{operation}", {})[region] = answer
         self._bucket_regions(results)
-        body: dict[str, Any] = {"regions": regions, "region_error": region_error, "results": results, "seconds": round(time.time() - started, 1)}
+        body: dict[str, Any] = {"regions": regions, "region_error": region_error, "results": results, "seconds": round(time.time() - started, 1), "scanned_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")}
         if with_cost:
             body["cost"] = self.cost()
         body["matrix"] = matrix(results)

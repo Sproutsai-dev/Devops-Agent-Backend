@@ -4,7 +4,8 @@ Credentials are never read from a file here. boto3 takes them, in order, from:
   1. AWS_OPS_PROFILE (or AWS_PROFILE): a named profile the AWS CLI already set up on this machine;
   2. Azure Key Vault secrets named by AWS_ACCESS_KEY_SECRET_NAME and AWS_SECRET_KEY_SECRET_NAME
      (defaults "aws-access-key-id" and "aws-secret-access-key"), read the same way as the Mongo password;
-  3. the standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY variables in the backend's environment (.env),
+  3. AWS_OPS_ACCESS_KEY_ID / AWS_OPS_SECRET_ACCESS_KEY: the agent's own user, separate from Bedrock's keys;
+  4. the standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY variables in the backend's environment (.env),
      unless AWS_OPS_USE_ENV=off (for a machine where those keys are meant for Bedrock only).
 
 Regions: AWS has no global region. Global services (IAM, Route 53, CloudFront, Organizations, Cost Explorer) are
@@ -121,8 +122,12 @@ def session(force: bool = False):
             # Dedicated agent keys in Key Vault win over the .env keys, which may also serve Bedrock.
             key = _vault(os.environ.get("AWS_ACCESS_KEY_SECRET_NAME", "aws-access-key-id"))
             secret = _vault(os.environ.get("AWS_SECRET_KEY_SECRET_NAME", "aws-secret-access-key"))
+            ops_key, ops_secret = os.environ.get("AWS_OPS_ACCESS_KEY_ID", "").strip(), os.environ.get("AWS_OPS_SECRET_ACCESS_KEY", "").strip()
             if key and secret:
                 made, source = boto3.Session(aws_access_key_id=key, aws_secret_access_key=secret, region_name=region), "Key Vault"
+            elif ops_key and ops_secret:
+                # The agent's own user, kept apart from the Bedrock keys in AWS_ACCESS_KEY_ID.
+                made, source = boto3.Session(aws_access_key_id=ops_key, aws_secret_access_key=ops_secret, region_name=region), "backend environment (AWS_OPS_ACCESS_KEY_ID)"
             elif use_env and os.environ.get("AWS_ACCESS_KEY_ID") and os.environ.get("AWS_SECRET_ACCESS_KEY"):
                 # boto3 reads the keys from the environment itself; they are never copied here.
                 made, source = boto3.Session(region_name=region), "backend environment (AWS_ACCESS_KEY_ID)"
@@ -316,6 +321,9 @@ def inventory(max_age: float = 900.0) -> Optional[dict[str, Any]]:
         "zone_ids": {z["name"]: z["id"] for z in zones},
         "instances": items(scan, "ec2.describe_instances")[:80],
         "buckets": [b["name"] for b in items(scan, "s3.list_buckets")][:100],
+        "bucket_regions": {b["name"]: b.get("region", "") for b in items(scan, "s3.list_buckets")[:300]},
+        "zone_list": zones,
+        "ses_list": items(scan, "ses.list_identities")[:60],
         "ses_identities": [f"{i['name']} ({i['region']})" for i in items(scan, "ses.list_identities")][:40],
         "counts": {row["call"]: {"total": row["count"], "where": row["where"]} for row in scan.get("matrix") or [] if row.get("count")},
         "denied": [row["call"] for row in scan.get("matrix") or [] if row.get("access") in {"denied", "partly denied"}],

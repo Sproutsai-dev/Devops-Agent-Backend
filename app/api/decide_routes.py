@@ -377,6 +377,18 @@ def build_router(prefix: str, current_principal: Callable[..., Principal]) -> AP
 
         return aws.status(scan=scan)
 
+    @router.get("/aws/inventory")
+    def aws_inventory(principal: Principal = Depends(current_principal)):
+        """What the account holds in every enabled region (cached 15 minutes), for Fleet and Integrations."""
+        from app.connectors import aws
+        from app.connectors.aws_scan import cached_scan
+
+        inv = aws.inventory()
+        if inv is None:
+            return {"connected": False}
+        scan = cached_scan() or {}
+        return {"connected": True, "scanned_at": scan.get("scanned_at", ""), "matrix": scan.get("matrix") or [], **inv}
+
     @router.post("/chats/{chat_id}/open-ask")
     def open_ask(chat_id: str, body: OpenAskIn, principal: Principal = Depends(current_principal)):
         """A run stopped for a missing value: the person's next message is read as the answer, with the progress so far."""
