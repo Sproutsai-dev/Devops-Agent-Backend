@@ -333,30 +333,49 @@ def _failure():
     return {"run_id": "R-9", "step_id": 1, "tool": "vm.status", "args": {"machine": "sprouts-prod-app", "service": "sproutsbackend"}, "system": "vm", "error_class": "unhealthy", "message": "container sproutsbackend exited"}
 
 
-def test_fix_loop_admin_runs_without_approval(env):
+def test_fix_loop_admin_change_still_waits_for_approval(env):
+    """Every change needs an admin's approval, also when an admin started the loop."""
     restart = {"tool": "vm.containers", "args": {"machine": "sprouts-prod-app", "action": "restart", "targets": "sproutsbackend"}, "why": "restart"}
-    model = FakeModel([{"cause": "exited", "confidence": 80, "steps": [restart]}])
+    model = FakeModel([{"cause": "exited", "confidence": 95, "steps": [restart]}])
     fixes = Remediations(store=env["store"], executor=env["executor"], model=model, saver=InMemorySaver(), background=False)
     doc = fixes.start("c1", {"id": "D-x", "constraints": {"failure": _failure(), "service": "sptsbackend"}}, ADMIN)
+    assert doc["status"] == "awaiting_approval"
+    assert not any(c["tool"] == "vm.containers" for c in env["executor"].calls)
+    doc = fixes.answer(doc["id"], True, ADMIN)
     assert doc["status"] == "fixed"
     assert any(c["tool"] == "vm.containers" for c in env["executor"].calls)
 
 
-def test_fix_loop_member_waits_for_admin(env):
+def test_fix_loop_admin_runs_at_once_when_the_setting_is_off(env, monkeypatch):
+    monkeypatch.setenv("DECIDE_ADMIN_WRITES_NEED_APPROVAL", "off")
+    restart = {"tool": "vm.containers", "args": {"machine": "sprouts-prod-app", "action": "restart", "targets": "sproutsbackend"}, "why": "restart"}
+    model = FakeModel([{"cause": "exited", "confidence": 95, "steps": [restart]}])
+    fixes = Remediations(store=env["store"], executor=env["executor"], model=model, saver=InMemorySaver(), background=False)
+    doc = fixes.start("c1", {"id": "D-x2", "constraints": {"failure": _failure(), "service": "sptsbackend"}}, ADMIN)
+    assert doc["status"] == "fixed"
+
+
+def test_fix_loop_member_waits_for_review_then_admin(env):
     restart = {"tool": "vm.containers", "args": {"machine": "sprouts-prod-app", "action": "restart", "targets": "sproutsbackend"}}
     model = FakeModel([{"cause": "exited", "confidence": 80, "steps": [restart]}])
     fixes = Remediations(store=env["store"], executor=env["executor"], model=model, saver=InMemorySaver(), background=False)
     doc = fixes.start("c1", {"id": "D-y", "constraints": {"failure": _failure()}}, MEMBER)
+    # Below 90%: a person reviews first; an admin cannot approve before that.
+    assert doc["status"] == "needs_review" and doc["review"]["items"][0]["confidence"] == 80
+    with pytest.raises(Exception):
+        fixes.answer(doc["id"], True, ADMIN)
+    doc = fixes.review(doc["id"], "confirm", MEMBER)
     assert doc["status"] == "awaiting_approval"
     assert not any(c["tool"] == "vm.containers" for c in env["executor"].calls)
     doc = fixes.answer(doc["id"], True, ADMIN)
     assert doc["status"] == "fixed"
 
 
-def test_fix_loop_stops_on_same_error_twice(env):
+def test_fix_loop_stops_on_same_error_twice(env, monkeypatch):
+    monkeypatch.setenv("DECIDE_ADMIN_WRITES_NEED_APPROVAL", "off")
     failing = FakeExecutor(lambda step, n: {"ok": step.get("tool") != "vm.status", "summary": "", "error": {"class": "unhealthy", "message": "exited 1"}})
-    step = {"tool": "vm.ssh", "args": {"machine": "sprouts-prod-app", "command": "docker start sproutsbackend"}}
-    model = FakeModel([{"cause": "a", "confidence": 50, "steps": [step]}] * 3)
+    step = {"tool": "vm.ssh", "args": {"machine": "sprouts-prod-app", "command": "docker start sproutsbackend"}, "confidence": 95}
+    model = FakeModel([{"cause": "a", "confidence": 95, "steps": [step]}] * 3)
     fixes = Remediations(store=env["store"], executor=failing, model=model, saver=InMemorySaver(), background=False)
     doc = fixes.start("c1", {"id": "D-z", "constraints": {"failure": _failure()}}, ADMIN)
     assert doc["status"] == "stopped" and "same error" in doc["stop_reason"]

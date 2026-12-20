@@ -55,7 +55,11 @@ CODE_FILES = [
     "Devops-Agent-Backend/app/registry/discover.py",
     "Devops-Agent-Backend/app/decide/jenkins.py",
     "Devops-Agent-Backend/app/decide/gates.py",
-    "Devops-Agent-Backend/app/graphs/fix.py",
+    "Devops-Agent-Backend/app/agentic/loop.py",
+    "Devops-Agent-Backend/app/agentic/selfcheck.py",
+    "Devops-Agent-Backend/app/agentic/watch.py",
+    "Devops-Agent-Backend/app/agentic/triggers.py",
+    "Devops-Agent-Backend/app/agentic/learning.py",
     "Devops-Agent-Backend/scripts/gold_single.sh",
     "Devops-Agent-Backend/scripts/release_branch.sh",
     "Devops-Agent-Backend/scripts/azure-release.sh",
@@ -71,6 +75,11 @@ CODE_FILES = [
 # What each file is for. The title travels with every chunk, so an answer can tell what the console really runs
 # from code that only the backend's own runtime uses.
 CODE_ROLES = {
+    "Devops-Agent-Backend/app/agentic/loop.py": "LIVE agent loop: act, observe, re-plan for fixes, investigations and deploy watches",
+    "Devops-Agent-Backend/app/agentic/selfcheck.py": "LIVE self-checks run after every change the loop makes",
+    "Devops-Agent-Backend/app/agentic/watch.py": "LIVE post-deploy watch rules (when errors count as a regression)",
+    "Devops-Agent-Backend/app/agentic/triggers.py": "LIVE proactive triggers: alerts and failed builds open investigations",
+    "Devops-Agent-Backend/app/agentic/learning.py": "LIVE lessons from past runs, per incident type",
     "Devops-Agent-Ui/lib/engine/runtime.ts": "LIVE executor: the console plans, approves and runs every chat step here",
     "Devops-Agent-Ui/lib/connectors/live.ts": "LIVE connectors: how the console calls Jenkins, ACR, Grafana and VMs",
     "Devops-Agent-Backend/app/agents/release/graphs.py": "Backend reference release engine (FastAPI Runtime); console chats do not run these plans",

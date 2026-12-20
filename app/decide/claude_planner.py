@@ -462,6 +462,7 @@ def plan_with_claude(
     timeout: float = PLAN_TIMEOUT,
     explain: bool = False,
     excerpts: str = "",
+    lessons: str = "",
 ) -> tuple[Optional[Outcome], str]:
     """(outcome, note). outcome is None when the caller should fall back to the rules planner."""
     if model is None:
@@ -479,6 +480,7 @@ def plan_with_claude(
             + "\nSnapshot:\n"
             + to_prompt(snap)
             + ("\n\nCode, config and pipeline excerpts that match the question (read from disk and Jenkins, never run):\n" + excerpts if excerpts else "")
+            + ("\n\nLearned from earlier runs on this system (what worked and what failed; use it, do not invent from it):\n" + lessons if lessons else "")
         ),
         *history,
         HumanMessage(content=question + picked),

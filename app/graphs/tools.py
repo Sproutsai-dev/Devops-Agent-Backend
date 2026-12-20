@@ -1,4 +1,4 @@
-"""Read-only evidence tools for the fix graph, as LangChain tools.
+"""Read-only evidence tools for the agent loop, as LangChain tools.
 
 Each tool asks the console to run one T0 step and returns its text. None of them can write:
 the console's internal execute route refuses a write that was not authorized by a run gate.

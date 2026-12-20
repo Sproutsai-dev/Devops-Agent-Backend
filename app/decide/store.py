@@ -16,7 +16,8 @@ logger = logging.getLogger(__name__)
 
 # Collections owned by the decision service. They are not reachable through the generic /store routes.
 DECIDE_COLLECTIONS = frozenset(
-    {"chat_context", "decisions", "run_gates", "approval_tokens_v2", "mail_outbox", "remediations", "counters"}
+    {"chat_context", "decisions", "run_gates", "approval_tokens_v2", "mail_outbox", "remediations", "counters",
+     "incident_lessons", "agent_grants", "agent_triggers", "deploy_watches"}
 )
 
 
@@ -127,6 +128,16 @@ INDEX_SPECS: list[tuple[str, list[tuple[str, int]], dict[str, Any]]] = [
     ("decisions", [("status", 1)], {"name": "status_1"}),
     ("run_gates", [("id", 1)], {"name": "id_1"}),
     ("run_gates", [("decision_id", 1)], {"name": "decision_id_1"}),
+    # Agent loop: lessons per incident type, single-use write grants, proactive triggers, deploy watches.
+    ("incident_lessons", [("id", 1)], {"name": "id_1"}),
+    ("incident_lessons", [("kind", 1), ("service", 1)], {"name": "kind_service_1"}),
+    ("agent_grants", [("id", 1)], {"name": "id_1"}),
+    ("agent_grants", [("loop_id", 1)], {"name": "loop_id_1"}),
+    ("agent_triggers", [("id", 1)], {"name": "id_1"}),
+    ("agent_triggers", [("fingerprint", 1)], {"name": "fingerprint_1"}),
+    ("remediations", [("id", 1)], {"name": "id_1"}),
+    ("remediations", [("status", 1)], {"name": "status_1"}),
+    ("deploy_watches", [("id", 1)], {"name": "id_1"}),
 ]
 
 

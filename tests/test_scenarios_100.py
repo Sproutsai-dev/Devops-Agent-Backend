@@ -353,6 +353,23 @@ class _Executor:
 def run_fix(sc: dict[str, Any], env: dict[str, Any]) -> None:
     from app.decide.remediation import Remediations
 
+    import os
+
+    saved = {k: os.environ.get(k) for k in sc.get("env", {})}
+    os.environ.update(sc.get("env", {}))
+    try:
+        _run_fix(sc, env)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _run_fix(sc: dict[str, Any], env: dict[str, Any]) -> None:
+    from app.decide.remediation import Remediations
+
     executor = _Executor(sc.get("executor", "ok"))
     fixes = Remediations(store=env["store"], executor=executor, model=_FakeModel(sc["diagnoses"]), saver=InMemorySaver(), background=False)
     doc = fixes.start(f"chat-{sc['id']}", {"id": f"D-{sc['id']}", "constraints": {"failure": sc["failure"]}}, ROLES[sc["role"]])
@@ -361,6 +378,10 @@ def run_fix(sc: dict[str, Any], env: dict[str, Any]) -> None:
         assert doc["status"] == e["status_before"], doc["status"]
     if "not_called_before" in e:
         assert not any(c["tool"] == e["not_called_before"] for c in executor.calls)
+    if sc.get("review_as"):
+        doc = fixes.review(doc["id"], "confirm", ROLES[sc["review_as"]])
+        if "status_after_review" in e:
+            assert doc["status"] == e["status_after_review"], doc["status"]
     if sc.get("approve_as"):
         doc = fixes.answer(doc["id"], True, ROLES[sc["approve_as"]])
     if sc.get("reject_as"):

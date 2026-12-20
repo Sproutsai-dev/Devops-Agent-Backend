@@ -8,6 +8,15 @@ Credentials are never read from a file here. boto3 takes them, in order, from:
   4. the standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY variables in the backend's environment (.env),
      unless AWS_OPS_USE_ENV=off (for a machine where those keys are meant for Bedrock only).
 
+Read-only credentials (recommended): a separate IAM user with the AWS managed ViewOnlyAccess policy. When set, every
+read (tier T0, including the loop's investigations and the account scan) uses it, and the ops keys above are used
+only for an approved change. Taken, in order, from:
+  1. AWS_READONLY_PROFILE: a named AWS CLI profile;
+  2. Key Vault secrets named by AWS_READONLY_KEY_SECRET_NAME / AWS_READONLY_SECRET_SECRET_NAME
+     (defaults "aws-readonly-access-key-id" and "aws-readonly-secret-access-key");
+  3. AWS_READONLY_ACCESS_KEY_ID / AWS_READONLY_SECRET_ACCESS_KEY in the backend's environment.
+Without them, reads fall back to the ops credentials (today's behaviour).
+
 Regions: AWS has no global region. Global services (IAM, Route 53, CloudFront, Organizations, Cost Explorer) are
 called in us-east-1; every other service needs a region, and region "all" runs a read in every enabled region
 (see aws_scan). AWS_REGION, when set, is only the home endpoint (the region list, and calls whose region is unknown).
@@ -33,7 +42,9 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-_READ = re.compile(r"^(list|describe|get|head|lookup|search|test_dns_answer|estimate|check)_?", re.I)
+_READ = re.compile(r"^(list|describe|get|head|lookup|search|test_dns_answer|estimate|check|batch_get|batch_describe|simulate)_?", re.I)
+# Reads by name that do not start with a read verb: CloudWatch Logs queries (they start and read a query, they change nothing).
+_READ_EXTRA = {("logs", "filter_log_events"), ("logs", "start_query"), ("logs", "stop_query"), ("cloudtrail", "lookup_events")}
 _DESTROY = re.compile(r"^(delete|terminate|remove|deregister|purge|detach|revoke|disable|cancel|abort|empty)_", re.I)
 _REFUSED = {
     ("secretsmanager", "get_secret_value"),
@@ -49,9 +60,20 @@ _REFUSED = {
     ("iam", "create_login_profile"),
     ("iam", "update_login_profile"),
     ("lambda", "get_function_configuration"),
+    ("ec2", "get_password_data"),
+    ("rds", "generate_db_auth_token"),
+    ("redshift", "get_cluster_credentials"),
+    ("codeartifact", "get_authorization_token"),
+    ("sso", "get_role_credentials"),
+    ("cognito-identity", "get_credentials_for_identity"),
 }
 # Reads whose answer can carry secrets or file contents: they run only after approval, like a change.
-_SENSITIVE_READS = {("s3", "get_object"), ("ssm", "get_parameter"), ("ssm", "get_parameters"), ("ssm", "get_parameters_by_path"), ("lambda", "get_function")}
+_SENSITIVE_READS = {
+    ("s3", "get_object"), ("s3", "select_object_content"), ("ssm", "get_parameter"), ("ssm", "get_parameters"), ("ssm", "get_parameters_by_path"),
+    ("ssm", "get_parameter_history"), ("lambda", "get_function"), ("dynamodb", "get_item"), ("dynamodb", "batch_get_item"), ("dynamodb", "query"),
+    ("dynamodb", "scan"), ("dynamodb", "execute_statement"), ("kinesis", "get_records"), ("ec2", "get_console_output"), ("ecr", "get_download_url_for_layer"),
+    ("sqs", "receive_message"), ("athena", "get_query_results"),
+}
 
 _SERVICE = re.compile(r"^[a-z0-9-]{2,40}$")
 _OPERATION = re.compile(r"^[a-z][a-z0-9_]{2,80}$")
@@ -68,7 +90,7 @@ def tier(service: str, operation: str, params: Optional[dict[str, Any]] = None) 
         if svc == "ssm" and not (params or {}).get("WithDecryption"):
             return "T0", "AWS read"
         return "T1", f"{svc}.{op} returns stored contents; it runs after approval"
-    if _READ.match(op):
+    if _READ.match(op) or (svc, op) in _READ_EXTRA:
         return "T0", "AWS read"
     if _DESTROY.match(op):
         return "T2", "AWS delete-family call"
@@ -135,6 +157,45 @@ def session(force: bool = False):
         return made
 
 
+_ro_cached: dict[str, Any] = {"at": 0.0, "session": None, "source": "", "error": ""}
+
+
+def readonly_session(force: bool = False):
+    """The read-only identity (ViewOnlyAccess), or None when it is not set up. Cached for 10 minutes."""
+    if os.environ.get("MOCK_CONNECTORS", "").lower() == "true" and not os.environ.get("AWS_ALLOW_IN_TESTS"):
+        return None
+    with _session_lock:
+        if not force and _ro_cached["session"] is not None and time.time() - _ro_cached["at"] < 600:
+            return _ro_cached["session"]
+        if not force and _ro_cached["session"] is None and _ro_cached["at"] and time.time() - _ro_cached["at"] < 60:
+            return None
+        try:
+            import boto3
+        except Exception:
+            _ro_cached.update(session=None, error="boto3 is not installed", at=time.time())
+            return None
+        region = home_region()
+        made, source = None, ""
+        profile = (os.environ.get("AWS_READONLY_PROFILE") or "").strip()
+        if profile:
+            made, source = boto3.Session(profile_name=profile, region_name=region), f"profile {profile}"
+        else:
+            key = _vault(os.environ.get("AWS_READONLY_KEY_SECRET_NAME", "aws-readonly-access-key-id")) if os.environ.get("AWS_READONLY_FROM_VAULT", "on").lower() not in {"0", "off", "false", "no"} else ""
+            secret = _vault(os.environ.get("AWS_READONLY_SECRET_SECRET_NAME", "aws-readonly-secret-access-key")) if key else ""
+            env_key, env_secret = os.environ.get("AWS_READONLY_ACCESS_KEY_ID", "").strip(), os.environ.get("AWS_READONLY_SECRET_ACCESS_KEY", "").strip()
+            if key and secret:
+                made, source = boto3.Session(aws_access_key_id=key, aws_secret_access_key=secret, region_name=region), "Key Vault (read-only user)"
+            elif env_key and env_secret:
+                made, source = boto3.Session(aws_access_key_id=env_key, aws_secret_access_key=env_secret, region_name=region), "backend environment (AWS_READONLY_ACCESS_KEY_ID)"
+        _ro_cached.update(session=made, source=source, at=time.time(), error="" if made else "no read-only AWS credentials are set up")
+        return made
+
+
+def read_session():
+    """Reads use the read-only identity when there is one, else the ops identity."""
+    return readonly_session() or session()
+
+
 def home_region() -> str:
     """Only the endpoint for account-wide calls; resources are found in every enabled region."""
     return (os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1").strip()
@@ -149,12 +210,53 @@ def region_for(service: str, region: str = "") -> str:
     return (region or "").strip() or home_region()
 
 
+def readonly_status() -> dict[str, Any]:
+    """The read-only identity: set up or not, as whom, and whether it can read beyond S3."""
+    sess = readonly_session(force=True)
+    if sess is None:
+        return {"configured": False, "error": _ro_cached.get("error") or "no read-only AWS credentials are set up", "needed": READONLY_SETUP}
+    try:
+        who = sess.client("sts").get_caller_identity()
+    except Exception as exc:
+        return {"configured": True, "connected": False, "error": f"AWS refused the read-only sign-in ({type(exc).__name__})", "source": _ro_cached.get("source", "")}
+    arn = str(who.get("Arn") or "")
+    probes = {}
+    for service, op, params in (("ec2", "describe_regions", {}), ("iam", "list_account_aliases", {}), ("cloudwatch", "list_metrics", {"RecentlyActive": "PT3H"}), ("logs", "describe_log_groups", {"limit": 1}), ("s3", "list_buckets", {})):
+        try:
+            getattr(sess.client(service, region_name=region_for(service)), op)(**params)
+            probes[f"{service}.{op}"] = "ok"
+        except Exception as exc:
+            probes[f"{service}.{op}"] = type(exc).__name__
+    return {
+        "configured": True,
+        "connected": True,
+        "identity": "root account" if arn.endswith(":root") else arn.split("/")[-1],
+        "root": arn.endswith(":root"),
+        "source": _ro_cached.get("source", ""),
+        "probes": probes,
+        "beyond_s3": any(v == "ok" for k, v in probes.items() if not k.startswith("s3.")),
+    }
+
+
+READONLY_SETUP = (
+    "Create a separate IAM user (for example sprouts-ops-readonly) with the AWS managed policy ViewOnlyAccess "
+    "(arn:aws:iam::aws:policy/job-function/ViewOnlyAccess), plus the read additions in AWS-READONLY-POLICY.json, "
+    "create an access key for it, and give it to the backend as AWS_READONLY_PROFILE, as the Key Vault secrets "
+    "aws-readonly-access-key-id / aws-readonly-secret-access-key, or as AWS_READONLY_ACCESS_KEY_ID / "
+    "AWS_READONLY_SECRET_ACCESS_KEY. Do not reuse the keys that run Claude (Bedrock)."
+)
+
+
 def status(scan: bool = False) -> dict[str, Any]:
     """Connected or not, and as whom (account id masked). Never returns a key. scan=True adds the read-only
     permission matrix and resource counts across every enabled region."""
     sess = session(force=True)
     if sess is None:
-        return {"connected": False, "error": _cached.get("error") or "no AWS credentials are set up", "source": ""}
+        ro = readonly_session(force=True)
+        if ro is not None:
+            # Only the read-only identity: every read works, every change is refused until ops keys exist.
+            return {"connected": True, "reads_only": True, "source": _ro_cached.get("source", ""), "read_only": readonly_status(), "region": "all enabled regions", "note": "Only read-only credentials are set up, so AWS changes cannot run."}
+        return {"connected": False, "error": _cached.get("error") or "no AWS credentials are set up", "source": "", "read_only": {"configured": False, "needed": READONLY_SETUP}}
     try:
         who = sess.client("sts").get_caller_identity()
     except Exception as exc:
@@ -169,10 +271,11 @@ def status(scan: bool = False) -> dict[str, Any]:
         "region": "all enabled regions",
         "source": _cached.get("source", ""),
     }
+    out["read_only"] = readonly_status()
     if scan:
         from app.connectors.aws_scan import cached_scan
 
-        body = cached_scan(sess, max_age=0, with_cost=True) or {}
+        body = cached_scan(read_session() or sess, max_age=0, with_cost=True) or {}
         out["regions"] = body.get("regions") or []
         out["region_error"] = body.get("region_error") or ""
         out["matrix"] = body.get("matrix") or []
@@ -191,14 +294,21 @@ def _jsonable(value: Any, limit: int = 12000) -> Any:
     return {"truncated": True, "text": text[:limit]}
 
 
-def call(service: str, operation: str, params: Optional[dict[str, Any]] = None, region: str = "", client_factory=None) -> dict[str, Any]:
-    """Run one AWS API call. The caller has already checked the tier and the approval."""
+def call(service: str, operation: str, params: Optional[dict[str, Any]] = None, region: str = "", client_factory=None, read_only: bool = False) -> dict[str, Any]:
+    """Run one AWS API call. The caller has already checked the tier and the approval.
+
+    Reads use the read-only identity when one is set up; a change always uses the ops identity. read_only=True
+    (the agent loop) refuses anything that is not a read."""
     level, why = tier(service, operation, params)
     if level == "T3":
         return {"ok": False, "summary": f"Not run: {why}."}
+    if read_only and level != "T0":
+        return {"ok": False, "summary": f"Not run: {service}.{_snake(operation)} is not a read ({why})."}
     if client_factory is None:
-        sess = session()
+        sess = read_session() if level == "T0" else session()
         if sess is None:
+            if level != "T0" and readonly_session() is not None:
+                return {"ok": False, "summary": "Only read-only AWS credentials are set up, so this change cannot run. Add the ops credentials (AWS_OPS_PROFILE) for approved changes."}
             return {"ok": False, "summary": "AWS is not connected. Set an AWS profile or the Key Vault secret names in Settings, Sources, AWS."}
         if (region or "").strip().lower() in {"all", "*"}:
             return _call_all_regions(sess, service, operation, params, level)
@@ -308,7 +418,7 @@ def inventory(max_age: float = 900.0) -> Optional[dict[str, Any]]:
     """What the account holds, from every enabled region, for the snapshot. None when AWS is not connected."""
     if _inventory["body"] is not None and time.time() - _inventory["at"] < max_age:
         return _inventory["body"]
-    sess = session()
+    sess = read_session()
     if sess is None:
         return None
     from app.connectors.aws_scan import cached_scan, items

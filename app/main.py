@@ -96,6 +96,13 @@ async def lifespan(_app: FastAPI):
             from app.decide.knowledge import start_refresher
 
             start_refresher()
+        # The agent loop tells the console when an investigation or a deploy watch ends; pollers open investigations
+        # for failed builds and firing alerts when no webhook is configured.
+        from app.agentic.triggers import start_poller
+        from app.agentic.service import install_finish_hook
+
+        install_finish_hook()
+        start_poller()
     yield
 
 
@@ -837,17 +844,29 @@ def _require_webhook_token(request: Request) -> None:
 
 @app.post("/webhooks/alertmanager")
 async def alertmanager_webhook(request: Request):
+    """Firing alerts open an investigation on their own (deduplicated, reads only until an admin approves a change)."""
     _require_webhook_token(request)
     payload = await request.json()
     store.insert("alerts", {"payload": mask_text(json.dumps(payload))[:2000]})
-    return {"ok": True}
+    from starlette.concurrency import run_in_threadpool
+
+    from app.agentic.triggers import from_alertmanager, handle
+
+    outcomes = await run_in_threadpool(handle, from_alertmanager(payload if isinstance(payload, dict) else {}))
+    return {"ok": True, "investigations": outcomes}
 
 
 @app.post("/webhooks/jenkins")
 async def jenkins_webhook(request: Request):
+    """A failed build opens an investigation on its own."""
     _require_webhook_token(request)
     payload = await request.json()
-    return {"ok": True, "received": True}
+    from starlette.concurrency import run_in_threadpool
+
+    from app.agentic.triggers import from_jenkins, handle
+
+    outcomes = await run_in_threadpool(handle, from_jenkins(payload if isinstance(payload, dict) else {}))
+    return {"ok": True, "received": True, "investigations": outcomes}
 
 
 @app.get("/metrics")

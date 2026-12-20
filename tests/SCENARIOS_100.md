@@ -90,8 +90,8 @@ Data: `tests/scenarios_100.json`. Runner: `tests/test_scenarios_100.py`. All sce
 | S078 | followup | Follow-up rounds stop after three |
 | S079 | followup | A closed run takes no follow-up |
 | S080 | followup | A follow-up read is a read even for a member |
-| S081 | fix | Admin fix runs without approval and is verified |
-| S082 | fix | Member fix waits for an admin, then runs |
+| S081 | fix | Admin fix still waits for an admin's approval, then runs and is verified |
+| S082 | fix | Member fix below 90% is reviewed first, then waits for an admin, then runs |
 | S083 | fix | Fix stops when the same error repeats twice |
 | S084 | fix | Fix refuses blocked commands |
 | S085 | fix | Member fix rejected by an admin never runs the write |

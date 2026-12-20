@@ -134,6 +134,41 @@ class FixAnswerIn(BaseModel):
     approved: bool
 
 
+class LoopReviewIn(BaseModel):
+    action: str = "confirm"
+    note: str = Field(default="", max_length=2000)
+
+
+class WatchIn(BaseModel):
+    run_id: str = ""
+    service: str
+    digest: str = ""
+    chat_id: str = ""
+    decision_id: str = ""
+    baseline: Optional[int] = None
+    rollback: list[dict[str, Any]] = Field(default_factory=list)
+    rollback_preapproved: bool = False
+
+
+class GrantIn(BaseModel):
+    grant: str = ""
+    step: dict[str, Any]
+
+
+class LearnIn(BaseModel):
+    run: dict[str, Any]
+
+
+class RecallIn(BaseModel):
+    incident: dict[str, Any]
+
+
+class RunFailedIn(BaseModel):
+    run_id: str = ""
+    service: str = ""
+    failure: dict[str, Any] = Field(default_factory=dict)
+
+
 def _who(principal: Principal) -> dict[str, Any]:
     return {"user_id": principal.user_id, "role": principal.role, "email": principal.email, "name": principal.name}
 
@@ -469,6 +504,9 @@ def build_router(prefix: str, current_principal: Callable[..., Principal]) -> AP
             raise HTTPException(403)
         return set_system_state(body.model_dump(), principal.user_id)
 
+    # Agent loop ------------------------------------------------------------------------
+    _agent_routes(router, current_principal)
+
     # Remediations --------------------------------------------------------------------
 
     @router.get("/remediations/{rid}")
@@ -486,6 +524,91 @@ def build_router(prefix: str, current_principal: Callable[..., Principal]) -> AP
             raise _fail(exc)
 
     return router
+
+
+def _agent_routes(router: APIRouter, current_principal: Callable[..., Principal]) -> None:
+    """The agent loop: loops (fix, investigation, deploy watch), review and abort, grants, lessons and triggers."""
+
+    @router.get("/agent/status")
+    def agent_status(principal: Principal = Depends(current_principal)):
+        from app.agentic.service import status
+
+        return status()
+
+    @router.get("/agent/loops")
+    def agent_loops(mode: str = "", limit: int = 50, principal: Principal = Depends(current_principal)):
+        return {"loops": get_remediations().list(mode=mode, limit=max(1, min(limit, 200)))}
+
+    @router.get("/agent/loops/{rid}")
+    def agent_loop(rid: str, principal: Principal = Depends(current_principal)):
+        found = get_remediations().get(rid)
+        if not found:
+            raise HTTPException(404, "unknown loop")
+        return found
+
+    @router.post("/agent/loops/{rid}/review")
+    def agent_review(rid: str, body: LoopReviewIn, principal: Principal = Depends(current_principal)):
+        try:
+            return get_remediations().review(rid, body.action, _who(principal), body.note)
+        except RemediationError as exc:
+            raise _fail(exc)
+
+    @router.post("/agent/loops/{rid}/abort")
+    def agent_abort(rid: str, principal: Principal = Depends(current_principal)):
+        try:
+            return get_remediations().abort(rid, _who(principal))
+        except RemediationError as exc:
+            raise _fail(exc)
+
+    @router.post("/agent/watch")
+    def agent_watch(body: WatchIn, principal: Principal = Depends(current_principal)):
+        """Watch a deploy the console just finished. A rollback runs on its own only if an admin pre-approved it."""
+        if body.rollback_preapproved and principal.role != "admin":
+            raise HTTPException(403, "Only an admin can pre-approve a rollback.")
+        return get_remediations().start_watch(body.model_dump(), _who(principal))
+
+    @router.post("/agent/grants/consume")
+    def agent_consume_grant(body: GrantIn, principal: Principal = Depends(current_principal)):
+        """The console asks before it runs any change from the loop: the grant must match the step exactly, once."""
+        from app.agentic.grants import consume
+
+        if (body.step or {}).get("tier", "T0") == "T0":
+            return {"ok": True, "reason": "a read needs no grant"}
+        ok, reason = consume(None, body.grant, body.step)
+        return {"ok": ok, "reason": reason}
+
+    @router.post("/agent/learn")
+    def agent_learn(body: LearnIn, principal: Principal = Depends(current_principal)):
+        from app.agentic.learning import learn_from_console_run
+
+        saved = learn_from_console_run(None, body.run)
+        return {"ok": saved is not None, "key": (saved or {}).get("id", "")}
+
+    @router.get("/agent/lessons")
+    def agent_lessons(limit: int = 100, principal: Principal = Depends(current_principal)):
+        from app.agentic.learning import list_lessons
+
+        return {"lessons": list_lessons(None, limit=max(1, min(limit, 500)))}
+
+    @router.post("/agent/lessons/recall")
+    def agent_recall(body: RecallIn, principal: Principal = Depends(current_principal)):
+        from app.agentic.learning import prompt_block, recall
+
+        found = recall(None, body.incident)
+        return {**found, "text": prompt_block(found)}
+
+    @router.get("/agent/triggers")
+    def agent_triggers(limit: int = 50, principal: Principal = Depends(current_principal)):
+        from app.decide.store import default_store
+
+        return {"triggers": default_store().find("agent_triggers", {}, sort_key="last_seen_at", descending=True, limit=max(1, min(limit, 200)))}
+
+    @router.post("/agent/triggers/run-failed")
+    def agent_run_failed(body: RunFailedIn, principal: Principal = Depends(current_principal)):
+        """A console run failed: open an investigation on its own (deduplicated)."""
+        from app.agentic.triggers import from_failed_run, handle
+
+        return {"investigations": handle(from_failed_run(body.model_dump()))}
 
 
 def _with_remediation(decision: dict[str, Any], principal: Principal) -> dict[str, Any]:

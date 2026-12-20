@@ -1810,7 +1810,7 @@
   {
    "id": "S081",
    "area": "fix",
-   "title": "Admin fix runs without approval and is verified",
+   "title": "Admin fix still waits for an admin's approval, then runs and is verified",
    "type": "fix",
    "role": "admin",
    "failure": {
@@ -1828,7 +1828,7 @@
    "diagnoses": [
     {
      "cause": "exited",
-     "confidence": 80,
+     "confidence": 95,
      "steps": [
       {
        "tool": "vm.containers",
@@ -1843,14 +1843,17 @@
     }
    ],
    "expect": {
+    "status_before": "awaiting_approval",
+    "not_called_before": "vm.containers",
     "status": "fixed",
     "executor_called": "vm.containers"
-   }
+   },
+   "approve_as": "admin"
   },
   {
    "id": "S082",
    "area": "fix",
-   "title": "Member fix waits for an admin, then runs",
+   "title": "Member fix below 90% is reviewed first, then waits for an admin, then runs",
    "type": "fix",
    "role": "member",
    "failure": {
@@ -1884,10 +1887,12 @@
    ],
    "approve_as": "admin",
    "expect": {
-    "status_before": "awaiting_approval",
+    "status_before": "needs_review",
     "not_called_before": "vm.containers",
+    "status_after_review": "awaiting_approval",
     "status": "fixed"
-   }
+   },
+   "review_as": "member"
   },
   {
    "id": "S083",
@@ -1911,7 +1916,7 @@
    "diagnoses": [
     {
      "cause": "a",
-     "confidence": 50,
+     "confidence": 95,
      "steps": [
       {
        "tool": "vm.ssh",
@@ -1924,7 +1929,7 @@
     },
     {
      "cause": "a",
-     "confidence": 50,
+     "confidence": 95,
      "steps": [
       {
        "tool": "vm.ssh",
@@ -1937,7 +1942,7 @@
     },
     {
      "cause": "a",
-     "confidence": 50,
+     "confidence": 95,
      "steps": [
       {
        "tool": "vm.ssh",
@@ -1952,6 +1957,9 @@
    "expect": {
     "status": "stopped",
     "stop_reason_contains": "same error"
+   },
+   "env": {
+    "DECIDE_ADMIN_WRITES_NEED_APPROVAL": "off"
    }
   },
   {
@@ -2013,7 +2021,7 @@
    "diagnoses": [
     {
      "cause": "exited",
-     "confidence": 80,
+     "confidence": 95,
      "steps": [
       {
        "tool": "vm.containers",

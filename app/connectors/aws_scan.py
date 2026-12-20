@@ -241,7 +241,7 @@ def cached_scan(session: Any = None, max_age: float = 900.0, with_cost: bool = F
         if _cache["body"] is not None and time.time() - _cache["at"] < max_age:
             return _cache["body"]
         if session is None:
-            from app.connectors.aws import session as get_session
+            from app.connectors.aws import read_session as get_session
 
             session = get_session()
         if session is None:

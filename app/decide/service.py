@@ -204,15 +204,18 @@ class DecisionService:
                     outcome, note = copy.deepcopy(cached[1]), "answered from the 10-minute answer cache"
                 else:
                     fast = self.fast_model() if _simple_read(slots.question, explain) else None
+                    from app.agentic.learning import lessons_for_question
+
+                    past = lessons_for_question(self.store, slots.question, str(getattr(slots, "service", "") or ""))
                     outcome, note = plan_with_claude(
                         fast or model, slots.question, snap, history_messages(turns[-6:]), pinned, explain=explain,
-                        excerpts=excerpt_prompt(excerpts) if excerpts else "",
+                        excerpts=excerpt_prompt(excerpts) if excerpts else "", lessons=past,
                     )
                     if outcome is None and fast is not None:
                         # The quick model could not plan it: the full model tries before the rules answer.
                         outcome, note = plan_with_claude(
                             model, slots.question, snap, history_messages(turns[-6:]), pinned, explain=explain,
-                            excerpts=excerpt_prompt(excerpts) if excerpts else "",
+                            excerpts=excerpt_prompt(excerpts) if excerpts else "", lessons=past,
                         )
                     if cache_key and outcome is not None and outcome.kind == "reply":
                         answers[cache_key] = (time.time(), copy.deepcopy(outcome))

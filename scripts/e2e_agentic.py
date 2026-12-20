@@ -1,0 +1,104 @@
+"""End-to-end check of the agentic layer: the real console runtime against this backend, whose agent loop reads from
+a simulated console (error counts, health, image digests). Nothing reaches a server, Jenkins, Azure or AWS.
+Starts a backend on 127.0.0.1:8849 (memory store, no .env read), runs Devops-Agent-Ui/tests/agentic.mjs against it,
+and stops it. Run: .venv/bin/python scripts/e2e_agentic.py"""
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+os.environ["OPS_ENV_FILE"] = ""
+os.environ["MOCK_CONNECTORS"] = "true"
+os.environ["SHADOW_MODE"] = "true"
+os.environ["AGENT_WATCH_INTERVAL_SECONDS"] = "0"
+os.environ.pop("OPS_INTERNAL_TOKEN", None)
+for key in [k for k in os.environ if k.startswith(("MONGO", "AZURE_", "COSMOS"))]:
+    os.environ.pop(key)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import app.secrets.vault as _vault  # noqa: E402
+
+_vault._credentials_loaded = True
+
+import uvicorn  # noqa: E402
+from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
+
+from app.agentic import grants  # noqa: E402
+from app.decide.remediation import Remediations, set_remediations  # noqa: E402
+from app.decide.store import MemoryDocStore, set_default_store  # noqa: E402
+
+PORT = 8849
+
+
+class SimConsole:
+    """Error lines spike after a deploy, health holds, and changes run only with a matching grant."""
+
+    def __init__(self, store):
+        self.store = store
+        self.digest = "sha256:" + "a" * 64
+        self.reads = 0
+
+    def __call__(self, step, context):
+        tool = step.get("tool")
+        if step.get("tier", "T0") != "T0":
+            ok, reason = grants.consume(self.store, context.get("grant", ""), step)
+            if not ok:
+                return {"ok": False, "summary": "", "error": {"class": "refused", "message": reason}}
+            if tool == "jenkins.build" and step["args"].get("digest"):
+                self.digest = step["args"]["digest"]
+            if tool == "jenkins.set_tag":
+                self.tag = step["args"].get("TAG")
+            return {"ok": True, "summary": f"Shadow: would run {tool}"}
+        if tool == "obs.error_rate":
+            self.reads += 1
+            return {"ok": True, "summary": f"error_lines={90 if self.digest.endswith('a') else 2} window=1m"}
+        if tool == "obs.service_health":
+            return {"ok": True, "summary": "Health endpoint: api matches api and is healthy."}
+        if tool == "obs.running_digest":
+            return {"ok": True, "summary": f"api: running_digest={self.digest}"}
+        if tool == "jenkins.read_config":
+            return {"ok": True, "summary": f"TAG = '{getattr(self, 'tag', '')}'"}
+        if tool == "vm.status":
+            return {"ok": False, "summary": "", "error": {"class": "unhealthy", "message": "api Exited (1)"}}
+        return {"ok": True, "summary": f"read {tool}"}
+
+    def reset(self):
+        self.digest = "sha256:" + "a" * 64
+
+
+def main():
+    store = MemoryDocStore()
+    set_default_store(store)
+    console = SimConsole(store)
+
+    class Resetting(Remediations):
+        def start_watch(self, req, principal):
+            console.reset()
+            return super().start_watch(req, principal)
+
+    set_remediations(Resetting(store=store, executor=console, model=None, saver=InMemorySaver(), background=True, sleep=lambda s: None))
+    from app.main import app
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=1)
+            break
+        except Exception:
+            time.sleep(0.2)
+    ui = os.path.join(os.path.dirname(ROOT), "Devops-Agent-Ui")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MONGO", "AZURE_", "AWS_", "JENKINS", "OPS_INTERNAL"))}
+    env["OPS_AGENT_API_URL"] = f"http://127.0.0.1:{PORT}"
+    code = subprocess.call(["node", "--no-warnings", "--import", "./tests/support/resolve-ts.mjs", "tests/agentic.mjs"], cwd=ui, env=env, timeout=600)
+    server.should_exit = True
+    thread.join(timeout=10)
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

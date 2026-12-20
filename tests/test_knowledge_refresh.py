@@ -126,7 +126,9 @@ def test_ensure_indexes_is_idempotent_and_best_effort():
                 raise RuntimeError("IndexOptionsConflict")
             created.append((self.name, opts["name"]))
 
-    db = {n: Coll(n) for n in ("knowledge_docs", "source_snapshots", "decisions", "run_gates")}
+    from app.decide.store import INDEX_SPECS
+
+    db = {n: Coll(n) for n in {spec[0] for spec in INDEX_SPECS}}
     first = ensure_indexes(db)
     assert all(v == "ok" for v in first.values())
     assert ("knowledge_docs", "stale_at_ttl") in created and ("run_gates", "decision_id_1") in created
