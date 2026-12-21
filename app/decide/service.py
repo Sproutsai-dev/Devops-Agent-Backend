@@ -207,6 +207,10 @@ class DecisionService:
                     from app.agentic.learning import lessons_for_question
 
                     past = lessons_for_question(self.store, slots.question, str(getattr(slots, "service", "") or ""))
+                    from app.agentic.chat_learning import recall_for_question
+
+                    chats = recall_for_question(self.store, slots.question, state.get("chat_id", ""))
+                    past = "\n\n".join(part for part in (past, chats) if part)
                     outcome, note = plan_with_claude(
                         fast or model, slots.question, snap, history_messages(turns[-6:]), pinned, explain=explain,
                         excerpts=excerpt_prompt(excerpts) if excerpts else "", lessons=past,
@@ -311,6 +315,12 @@ class DecisionService:
             )
             base = question
 
+        # The new message says something about the previous answer ("no, I meant ...", the same question again,
+        # "thanks"): that is recorded on it, so the next similar question is planned with it.
+        from app.agentic.chat_learning import observe_followup
+
+        observe_followup(self.store, chat_id, question, by=principal.get("user_id", ""))
+
         def opened(ctx: dict[str, Any]) -> None:
             ChatContextStore.add_turn(ctx, "user", question)
             ctx["open_choice"] = None
@@ -344,6 +354,9 @@ class DecisionService:
             memory.record(self.store, str(choice.get("kind") or ""), decision.get("question", ""), option["name"], principal.get("user_id", ""))
         except Exception as exc:  # memory only ranks future choices; it never blocks this one
             logger.info("choice memory not saved error=%s", type(exc).__name__)
+        from app.agentic import chat_learning
+
+        chat_learning.add_signal(self.store, decision["id"], "choice_picked", by=principal.get("user_id", ""), note=f"{choice.get('kind')}: {option['name']}", source="choice")
         self.graph.invoke(Command(resume=answer), config_for(decision["id"]))
         answered = list(decision.get("answers") or []) + [{"choice_id": choice_id, "kind": choice.get("kind"), "option": option["name"], "by": principal.get("user_id", ""), "at": now_iso()}]
         return self._finish(decision["id"], chat_id, decision.get("question", ""), principal, decision.get("client_turn_id", ""), created=False, answers=answered, requested_by=decision.get("requested_by"))
@@ -355,6 +368,17 @@ class DecisionService:
         decision = found[0]
         if not self.store.claim(DECISIONS, decision["id"], {"status": "awaiting_choice"}, {"status": "cancelled", "cancelled_at": now_iso()}):
             raise DecisionError(409, "That choice was already answered or cancelled.")
+        try:
+            from app.decide import memory
+
+            choice = decision.get("choice") or {}
+            memory.reject(self.store, str(choice.get("kind") or ""), decision.get("question", ""), [str(o.get("name") or "") for o in choice.get("options") or []], principal.get("user_id", ""))
+        except Exception as exc:  # memory only ranks future choices
+            logger.info("choice rejection not saved error=%s", type(exc).__name__)
+        from app.agentic import chat_learning
+
+        chat_learning.add_signal(self.store, decision["id"], "choice_rejected", by=principal.get("user_id", ""), source="choice")
+
         def none_of_these(ctx: dict[str, Any]) -> None:
             # "None of these": the person's next message tells us more about the same question.
             ctx["open_choice"] = None
@@ -365,6 +389,25 @@ class DecisionService:
 
     def get(self, decision_id: str) -> Optional[dict[str, Any]]:
         return self.store.get(DECISIONS, decision_id)
+
+    def feedback(self, decision_id: str, principal: dict[str, Any], rating: str, note: str = "") -> dict[str, Any]:
+        """A person rated an answer. Only the person who asked, or an admin, can rate it; one vote each, the last wins.
+        A thumbs down also drops cached answers, so the same question is planned again instead of repeated."""
+        decision = self.get(decision_id)
+        if not decision:
+            raise DecisionError(404, "Unknown decision.")
+        if principal.get("role") != "admin" and principal.get("user_id") != decision.get("requested_by"):
+            raise DecisionError(403, "Only the person who asked, or an admin, can rate this answer.")
+        from app.agentic import chat_learning
+
+        try:
+            saved = chat_learning.feedback(self.store, decision_id, rating, principal.get("user_id", ""), note)
+        except ValueError as exc:
+            raise DecisionError(400, str(exc))
+        if (rating or "").lower() == "down":
+            self.__dict__.get("_answers", {}).clear()
+        row = saved or {}
+        return {"ok": bool(saved), "decision_id": decision_id, "score": row.get("score", 0), "verdict": row.get("verdict", "unknown")}
 
     def submit_steps(self, decision_id: str, steps: list[dict[str, Any]]) -> dict[str, Any]:
         """A delegated decision's steps, written by the console's planner, checked before anything runs."""
@@ -407,10 +450,18 @@ class DecisionService:
                 if current == "planned" and (self.get(decision_id) or {}).get("reviewed_by"):
                     return self.get(decision_id) or {}
                 raise DecisionError(409, f"The plan is {current}; it is not waiting for a review.")
+            from app.agentic import chat_learning
+
+            chat_learning.add_signal(self.store, decision_id, "review_confirmed", by=principal.get("user_id", ""), note=note, source="review")
             return self.get(decision_id) or {}
         if action == "change":
             if not self.store.claim(DECISIONS, decision_id, {"status": "needs_review"}, {"status": "cancelled", "cancelled_at": now_iso(), "review_note": note[:500]}):
                 raise DecisionError(409, "The plan is not waiting for a review.")
+            if note.strip() and note.strip() != "aborted":
+                # "Change it: ..." says what was wrong with the plan; an abort from the run card says nothing about it.
+                from app.agentic import chat_learning
+
+                chat_learning.add_signal(self.store, decision_id, "review_changed", by=principal.get("user_id", ""), note=note, source="review")
             return self.get(decision_id) or {}
         raise DecisionError(400, "action must be confirm or change")
 
@@ -487,6 +538,9 @@ class DecisionService:
             "review_threshold": review_threshold(),
         }
         saved = self.store.put(DECISIONS, decision_id, doc)
+        from app.agentic.chat_learning import observe_decision
+
+        observe_decision(self.store, saved)
 
         summary = {"decision_id": decision_id, "intent": doc["intent"], "kind": kind, "confidence": doc["confidence"], "at": now_iso()}
 
@@ -585,9 +639,13 @@ def _strip(doc: dict[str, Any]) -> dict[str, Any]:
 
 
 def _needs_approval(steps: list[dict[str, Any]], role: str) -> bool:
-    """The approval rule: an admin's writes run without approval; a member's writes wait for an admin."""
+    """The approval rule, the same one the run gate enforces: every write waits for an admin's approval, also an
+    admin's own, unless DECIDE_ADMIN_WRITES_NEED_APPROVAL=off (then an admin's writes run at once). The decision used
+    to say "no approval needed" for an admin while the gate still held the run for approval."""
+    from app.decide.gates import admin_writes_need_approval
+
     writes = any(step.get("tier", "T0") != "T0" for step in steps)
-    return writes and role != "admin"
+    return writes and (role != "admin" or admin_writes_need_approval())
 
 
 _service: Optional[DecisionService] = None

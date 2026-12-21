@@ -89,7 +89,15 @@ def test_staging_deploy_is_planned_at_100(env):
     assert d["kind"] == "plan" and d["confidence"] == 100
     assert [s["tool"] for s in d["steps"]] == ["jenkins.build", "obs.verify_release"]
     assert d["steps"][0]["job"] == "software-stack-pipelines/SproutsBackend-Dev-Deploy"
+    assert d["needs_approval"] is True  # the same rule as the run gate: an admin's own writes wait for approval too
+
+
+def test_admin_self_run_setting_matches_the_gate(env, monkeypatch):
+    monkeypatch.setenv("DECIDE_ADMIN_WRITES_NEED_APPROVAL", "off")
+    d = env["service"].decide("c1", "deploy sprouts backend to staging", ADMIN)
     assert d["needs_approval"] is False
+    gate = register("R-self", d, ADMIN, env["store"])
+    assert gate["state"] == "approved"
 
 
 def test_prod_deploy_asks_for_tag_then_plans(env):
@@ -109,7 +117,7 @@ def test_named_tag_in_acr_is_exact(env):
     d = env["service"].decide("c1", "deploy sprouts backend prod 0.01.28.06", ADMIN)
     assert d["kind"] == "plan"
     assert d["steps"][0]["args"]["tag"] == "0.01.28.06"
-    assert d["needs_approval"] is False  # an admin's writes run without approval
+    assert d["needs_approval"] is True  # an admin's writes wait for approval unless DECIDE_ADMIN_WRITES_NEED_APPROVAL=off
 
 
 def test_follow_up_uses_chat_bindings(env):

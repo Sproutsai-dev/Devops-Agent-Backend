@@ -129,6 +129,12 @@ INDEX_SPECS: list[tuple[str, list[tuple[str, int]], dict[str, Any]]] = [
     ("run_gates", [("id", 1)], {"name": "id_1"}),
     ("run_gates", [("decision_id", 1)], {"name": "decision_id_1"}),
     # Agent loop: lessons per incident type, single-use write grants, proactive triggers, deploy watches.
+    # Learning from past chats: one record per answered question, and the picks people made on choice cards.
+    ("turn_outcomes", [("id", 1)], {"name": "id_1"}),
+    ("turn_outcomes", [("chat_id", 1), ("asked_at", -1)], {"name": "chat_id_asked_at"}),
+    ("turn_outcomes", [("asked_at", -1)], {"name": "asked_at_-1"}),
+    ("turn_outcomes", [("last_signal_at", -1)], {"name": "last_signal_at_-1"}),
+    ("choice_memory", [("id", 1)], {"name": "id_1"}),
     ("incident_lessons", [("id", 1)], {"name": "id_1"}),
     ("incident_lessons", [("kind", 1), ("service", 1)], {"name": "kind_service_1"}),
     ("agent_grants", [("id", 1)], {"name": "id_1"}),

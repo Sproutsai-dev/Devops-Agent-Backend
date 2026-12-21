@@ -159,6 +159,15 @@ class LearnIn(BaseModel):
     run: dict[str, Any]
 
 
+class FeedbackIn(BaseModel):
+    rating: str = Field(pattern="^(up|down)$")
+    note: str = Field(default="", max_length=2000)
+
+
+class LearnRecallIn(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+
+
 class RecallIn(BaseModel):
     incident: dict[str, Any]
 
@@ -330,6 +339,14 @@ def build_router(prefix: str, current_principal: Callable[..., Principal]) -> AP
                 record_output(run_id, step_id, {"before": before, **(result.get("data") or {})})
             return result
         raise HTTPException(400, f"{step.get('tool')} is not run by the backend")
+
+    @router.post("/decisions/{decision_id}/feedback")
+    def decision_feedback(decision_id: str, body: FeedbackIn, principal: Principal = Depends(current_principal)):
+        """Thumbs up or down on an answer, with an optional note. The next similar question is planned with it."""
+        try:
+            return get_service().feedback(decision_id, _who(principal), body.rating, body.note)
+        except DecisionError as exc:
+            raise HTTPException(exc.status, exc.detail)
 
     @router.post("/decisions/{decision_id}/review")
     def review_decision(decision_id: str, body: ReviewIn, principal: Principal = Depends(current_principal)):
@@ -596,6 +613,32 @@ def _agent_routes(router: APIRouter, current_principal: Callable[..., Principal]
 
         found = recall(None, body.incident)
         return {**found, "text": prompt_block(found)}
+
+    @router.get("/learning/stats")
+    def learning_stats(days: int = 14, principal: Principal = Depends(current_principal)):
+        """Day-by-day accuracy of answers, judged by ratings, corrections and how runs ended."""
+        from app.agentic.chat_learning import stats
+
+        return stats(None, days=days)
+
+    @router.get("/learning/attention")
+    def learning_attention(limit: int = 50, principal: Principal = Depends(current_principal)):
+        """Answers people judged wrong, newest first. Admins only: it shows other people's questions."""
+        if principal.role != "admin":
+            raise HTTPException(403, "Only an admin can see other people's corrected answers.")
+        from app.agentic.chat_learning import needs_attention
+
+        return {"turns": needs_attention(None, limit=max(1, min(limit, 200)))}
+
+    @router.post("/learning/recall")
+    def learning_recall(body: LearnRecallIn, principal: Principal = Depends(current_principal)):
+        """What the planner would be told from past chats for this question (admins, for checking the learning)."""
+        if principal.role != "admin":
+            raise HTTPException(403, "Only an admin can read what was learned from other people's chats.")
+        from app.agentic.chat_learning import recall_for_question, similar
+
+        found = similar(None, body.question)
+        return {"text": recall_for_question(None, body.question), "good": [r.get("id") for r in found["good"]], "bad": [r.get("id") for r in found["bad"]]}
 
     @router.get("/agent/triggers")
     def agent_triggers(limit: int = 50, principal: Principal = Depends(current_principal)):

@@ -157,6 +157,9 @@
         "elastic-node-1",
         "sprouts-elastic-01"
       ],
+      "tailnet_aliases": [
+        "es-node-1"
+      ],
       "keyless": true
     },
     {
@@ -176,6 +179,9 @@
         "elastic node 2",
         "elastic-node-2",
         "sprouts-elastic-02"
+      ],
+      "tailnet_aliases": [
+        "es-node-2"
       ],
       "keyless": true
     }

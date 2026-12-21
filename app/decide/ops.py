@@ -207,6 +207,12 @@ def derive_undo(tool: str, args: dict[str, str], job: str = "") -> tuple[str, di
         return ASYNC, {"tool": "jenkins.stop_build", "args": {"job": job}}, f"Jenkins to stop the build of {job}"
     if tool == "jenkins.set_tag":
         return IRREVERSIBLE, {}, ""
+    if tool == "acr.promote_gold":
+        # GOLD goes back to the digest it pointed to before this release. With no earlier GOLD there is nothing to restore.
+        previous = str(args.get("previous_gold") or "")
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", previous):
+            return IRREVERSIBLE, {}, ""
+        return REVERSIBLE, {"tool": "acr.promote_gold", "args": {"service": args.get("service", ""), "repo": args.get("repo", ""), "digest": previous, "source_tag": "previous GOLD"}}, ""
     if tool == "az.call":
         return _az_undo(args)
     if tool == "aws.call":

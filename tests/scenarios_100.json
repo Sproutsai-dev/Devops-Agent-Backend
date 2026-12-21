@@ -225,7 +225,7 @@
   {
    "id": "S021",
    "area": "decision",
-   "title": "Admin staging deploy is planned at 100 without approval",
+   "title": "Admin staging deploy is planned at 100 and waits for approval like the gate",
    "type": "decide",
    "question": "deploy sprouts backend to staging",
    "role": "admin",
@@ -237,7 +237,7 @@
      "obs.verify_release"
     ],
     "job": "software-stack-pipelines/SproutsBackend-Dev-Deploy",
-    "needs_approval": false
+    "needs_approval": true
    }
   },
   {
@@ -280,7 +280,7 @@
     "step0_args": {
      "tag": "0.01.28.06"
     },
-    "needs_approval": false
+    "needs_approval": true
    }
   },
   {
@@ -978,7 +978,7 @@
   {
    "id": "S055",
    "area": "plans",
-   "title": "Admin operation needs no approval",
+   "title": "Admin operation waits for approval like the gate",
    "type": "flow",
    "steps": [
     {
@@ -1008,7 +1008,7 @@
      "op": "get",
      "from": "d",
      "expect": {
-      "needs_approval": false
+      "needs_approval": true
      }
     }
    ]

@@ -480,7 +480,7 @@ def plan_with_claude(
             + "\nSnapshot:\n"
             + to_prompt(snap)
             + ("\n\nCode, config and pipeline excerpts that match the question (read from disk and Jenkins, never run):\n" + excerpts if excerpts else "")
-            + ("\n\nLearned from earlier runs on this system (what worked and what failed; use it, do not invent from it):\n" + lessons if lessons else "")
+            + ("\n\nLearned from earlier runs and chats on this system (what worked, what failed and what people corrected; use it, do not invent from it):\n" + lessons if lessons else "")
         ),
         *history,
         HumanMessage(content=question + picked),

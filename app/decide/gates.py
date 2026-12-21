@@ -221,6 +221,10 @@ def decide_gate(run_id: str, action: str, by: dict[str, Any], store: Optional[Do
     if not st.claim(GATES, run_id, {"state": "awaiting_approval"}, {"state": new_state, "approved_by" if action == "approve" else "rejected_by": by.get("user_id", ""), "decided_at": now_iso()}):
         current = (st.get(GATES, run_id) or {}).get("state")
         raise GateError(409, f"The run is already {current}.")
+    if action == "reject" and gate.get("decision_id"):
+        from app.agentic import chat_learning
+
+        chat_learning.add_signal(st, str(gate["decision_id"]), "approval_rejected", by=by.get("user_id", ""), source="approval")
     return st.get(GATES, run_id) or {}
 
 
@@ -285,6 +289,12 @@ def close_gate(run_id: str, state: str, store: Optional[DocStore] = None) -> Non
     if gate:
         st.claim(GATES, run_id, {"run_id": run_id}, {"state": state, "closed_at": now_iso()})
         st.claim("decisions", gate["decision_id"], {"status": "running"}, {"status": state})
+        # How the run ended is a signal on the question that planned it (learning from past chats).
+        signal = {"succeeded": "run_succeeded", "failed": "run_failed", "aborted": "run_aborted", "abort_failed": "run_aborted"}.get(state)
+        if signal and gate.get("decision_id"):
+            from app.agentic import chat_learning
+
+            chat_learning.add_signal(st, str(gate["decision_id"]), signal, by=str(gate.get("requested_by") or ""), source="run")
 
 
 # Approval tokens (v2) ---------------------------------------------------------------------------------

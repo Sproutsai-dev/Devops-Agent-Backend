@@ -26,7 +26,8 @@ from app.registry.schema import LokiLabels, Service, ServiceRegistry
 # Tools each intent may use. A delegated plan is checked against this list before it runs.
 TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
     "deploy": frozenset({"jenkins.set_tag", "jenkins.build", "obs.verify_release"}),
-    "release": frozenset({"jenkins.set_tag", "jenkins.build", "obs.verify_release", "release.branch", "plan.hold"}),
+    # acr.promote_gold: a single-service full release tags the chosen image digest GOLD and pushes it before the prod deploy.
+    "release": frozenset({"acr.promote_gold", "jenkins.set_tag", "jenkins.build", "obs.verify_release", "release.branch", "plan.hold"}),
     "logs": frozenset({"logs.search"}),
     "metrics": frozenset({"prom.query", "grafana.query", "obs.service_health"}),
     "health": frozenset({"obs.service_health", "prom.query"}),
@@ -49,7 +50,7 @@ TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
 }
 
 WRITE_TOOLS = frozenset(
-    {"jenkins.set_tag", "jenkins.build", "vm.containers", "vm.clone", "vm.replay", "obs.verify_release",
+    {"acr.promote_gold", "jenkins.set_tag", "jenkins.build", "vm.containers", "vm.clone", "vm.replay", "obs.verify_release",
      "vm.write_file", "vm.cron", "nginx.site", "vm.certbot", "aws.route53_record", "jenkins.create_job", "jenkins.delete_job"}
 )
 # Tools whose tier depends on the call: aws.call is a read for list/describe/get and a change otherwise.

@@ -30,6 +30,7 @@ MAX_ACTIONS = 60
 MAX_CAUSES = 12
 # An action that failed this many times for an incident type, and never worked, is capped below the review threshold.
 AVOID_AFTER = 2
+_GENERIC_KEY_PARTS = {"-", "alert", "jenkins", "deploy", "step", "error", "build_failed", "workflow", "run", "vm", "obs", "logs", "azure", "aws"}
 _SAFE_ARG_KEYS = {"machine", "service", "command", "action", "targets", "tag", "TAG", "group", "operation", "query", "name", "type", "region", "job"}
 
 
@@ -251,7 +252,10 @@ def lessons_for_question(store: Optional[DocStore], question: str, service: str 
     for row in rows:
         key = str(row.get("id") or "").lower()
         parts = set(re.split(r"[:/]", key))
-        if (service and row.get("service") == _slug(service)) or (words & parts and not parts <= {"-", "alert", "jenkins", "deploy", "step", "error"}):
+        # A generic word ("jenkins", "deploy", "alert") alone never pulls in a lesson: "what is jenkins" must not
+        # bring every failed job's lessons. The shared word must name the job, alert, service or error class.
+        specific = (words & parts) - _GENERIC_KEY_PARTS
+        if (service and row.get("service") == _slug(service)) or specific:
             picked.append(row)
         if len(picked) >= limit:
             break

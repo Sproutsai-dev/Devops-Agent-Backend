@@ -30,7 +30,7 @@ Data: `tests/scenarios_100.json`. Runner: `tests/test_scenarios_100.py`. All sce
 | S018 | intent | A bare change verb asks before acting |
 | S019 | intent | A question about a failed delete is not a change |
 | S020 | intent | Container workflow beats the general operation |
-| S021 | decision | Admin staging deploy is planned at 100 without approval |
+| S021 | decision | Admin staging deploy is planned at 100 and waits for approval like the gate |
 | S022 | decision | Member staging deploy waits for an admin |
 | S023 | decision | Prod deploy without a tag asks for the tag |
 | S024 | decision | Prod deploy with a tag in ACR is exact |
@@ -64,7 +64,7 @@ Data: `tests/scenarios_100.json`. Runner: `tests/test_scenarios_100.py`. All sce
 | S052 | plans | Operation accepts a tiered write and marks it for approval |
 | S053 | plans | Operation refuses chained commands |
 | S054 | plans | SSH plan cannot switch to another server |
-| S055 | plans | Admin operation needs no approval |
+| S055 | plans | Admin operation waits for approval like the gate |
 | S056 | plans | Two reads joined by && stay a read |
 | S057 | plans | xargs into docker inspect is a read |
 | S058 | plans | xargs into a removal is refused |
