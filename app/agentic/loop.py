@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 from app.agentic import grants as grant_store
 from app.agentic import learning, selfcheck, watch
 from app.decide.jenkins import never_touch
+from app.decide.logtime import log_minutes, with_log_period
 from app.decide.planner import WRITE_TOOLS, ssh_tier
 
 logger = logging.getLogger(__name__)
@@ -47,7 +48,7 @@ MAX_COMMANDS = 20
 MAX_SECONDS = 30 * 60
 
 READ_TOOLS = frozenset(
-    {"vm.status", "logs.search", "jenkins.query", "jenkins.read_config", "azure.health", "prom.query", "obs.service_health",
+    {"vm.status", "logs.search", "jenkins.query", "jenkins.read_config", "jenkins.repos", "azure.health", "prom.query", "obs.service_health",
      "obs.error_rate", "obs.running_digest", "dns.check", "https.check", "aws.call", "az.call", "vm.ssh"}
 )
 # Changes the loop may propose. Anything else (AWS or Azure changes, DNS, nginx, cron) is planned through the chat,
@@ -55,7 +56,7 @@ READ_TOOLS = frozenset(
 LOOP_WRITE_TOOLS = frozenset({"jenkins.build", "jenkins.set_tag", "vm.containers", "vm.ssh"})
 LOOP_TOOLS = READ_TOOLS | LOOP_WRITE_TOOLS
 ToolName = Literal[
-    "jenkins.build", "jenkins.set_tag", "vm.containers", "vm.ssh", "vm.status", "logs.search", "jenkins.query", "jenkins.read_config",
+    "jenkins.build", "jenkins.set_tag", "vm.containers", "vm.ssh", "vm.status", "logs.search", "jenkins.query", "jenkins.read_config", "jenkins.repos",
     "azure.health", "prom.query", "obs.service_health", "obs.error_rate", "obs.running_digest", "dns.check", "https.check", "aws.call", "az.call",
 ]
 
@@ -178,15 +179,17 @@ def _evidence_plan(state: AgentState) -> list[tuple[str, dict[str, Any]]]:
     service = state.get("service") or args.get("service") or failure.get("service") or incident.get("service") or ""
     machine = args.get("machine") or failure.get("machine") or incident.get("machine") or ""
     job = failure.get("job") or incident.get("job") or ""
+    # The person's words carry the time to read. Without one the console reads the last 30 minutes.
+    asked = str(state.get("question") or "")
     plan: list[tuple[str, dict[str, Any]]] = []
     if system == "jenkins" or job:
         plan.append(("jenkins.query", {"job": job, "args": {"build": str(failure.get("build") or incident.get("build") or ""), "service": service}}))
     if machine and service:
         plan.append(("vm.status", {"args": {"machine": machine, "service": service}}))
     if service:
-        plan.append(("logs.search", {"args": {"service": service, "query": "error"}}))
+        plan.append(("logs.search", {"args": {"service": service, "query": "error", "question": asked}}))
         plan.append(("obs.service_health", {"args": {"service": service}}))
-        plan.append(("obs.error_rate", {"args": {"service": service, "minutes": "30"}}))
+        plan.append(("obs.error_rate", {"args": {"service": service, "minutes": str(log_minutes(asked))}}))
     if system == "azure":
         plan.append(("azure.health", {"args": {"group": args.get("group", "")}}))
     return plan[:5]
@@ -216,7 +219,7 @@ def _prompt(state: AgentState) -> list[Any]:
                 "so set confidence honestly and say in unsure what to confirm. Shell commands are single commands without ; && or redirection. "
                 "Never delete data, never touch secrets or keys, never run a job on the never-touch list. "
                 "Reads you may use: vm.status, vm.ssh (a read command), logs.search, obs.service_health, obs.error_rate, obs.running_digest, prom.query, "
-                "jenkins.query, jenkins.read_config, azure.health, dns.check, https.check, aws.call (list_/describe_/get_ calls; region 'all' when unknown), "
+                "jenkins.query, jenkins.read_config, jenkins.repos, azure.health, dns.check, https.check, aws.call (list_/describe_/get_ calls; region 'all' when unknown), "
                 "az.call (az ... list/show). If nothing safe remains, leave steps empty and set stop_reason."
             )
         ),
@@ -282,6 +285,11 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
             tool = str(raw.get("tool", ""))
             args = {k: str(v) for k, v in (raw.get("args") or {}).items()}
             job = str(raw.get("job") or "")
+            asked = str(state.get("question") or "")
+            if tool == "logs.search":
+                args["question"] = "\n".join(x for x in (asked, args.get("question", "")) if x)
+            elif tool == "vm.ssh" and args.get("command"):
+                args["command"] = with_log_period(args["command"], asked)
             tier, reason = step_tier(tool, args, job)
             if reason:
                 rejected.append({"step": str(index), "tool": tool, "reason": reason})

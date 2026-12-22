@@ -113,7 +113,7 @@ def build_snapshot(
         row["key"] = m.get("key") or ""
         if m.get("azure"):
             az = m["azure"]
-            row["azure"] = {k: az.get(k) for k in ("name", "group", "size", "power", "ip") if az.get(k)}
+            row["azure"] = {k: az.get(k) for k in ("name", "group", "size", "power", "ip", "public_ip") if az.get(k)}
         if m.get("tailnet"):
             tn = m["tailnet"]
             row["tailnet"] = {"name": tn.get("name"), "ip": tn.get("ip"), "online": tn.get("online")}

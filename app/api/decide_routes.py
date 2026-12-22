@@ -17,6 +17,7 @@ from app.decide.context import ChatContextStore
 from app.decide.gates import (
     GateError,
     abort_gate,
+    authorize_rollback,
     authorize_undo,
     extend,
     record_output,
@@ -88,6 +89,16 @@ class AuthorizeIn(BaseModel):
     step_id: int
     plan_hash: str
     step: dict[str, Any]
+
+
+class RollbackIn(BaseModel):
+    job: str
+    tag: str
+    digest: str
+    gold_digest: str = ""
+    failing_digest: str = ""
+    reason: str = Field(default="", max_length=2000)
+    adds_tag: bool = False
 
 
 class GateActionIn(BaseModel):
@@ -236,6 +247,13 @@ def build_router(prefix: str, current_principal: Callable[..., Principal]) -> AP
 
         return {"chunks": [{k: v for k, v in c.items() if k != "text"} | {"preview": c["text"][:300]} for c in retrieve(q)]}
 
+    @router.get("/chats/{chat_id}/progress")
+    def planning_progress(chat_id: str, after: int = 0, principal: Principal = Depends(current_principal)):
+        """What the planner is doing for this chat's message, asked by the console while it waits."""
+        from app.decide.progress import read
+
+        return read(chat_id, after)
+
     # Decisions and choices --------------------------------------------------------
 
     @router.post("/decide")
@@ -297,6 +315,11 @@ def build_router(prefix: str, current_principal: Callable[..., Principal]) -> AP
     @router.post("/runs/{run_id}/authorize")
     def authorize_step(run_id: str, body: AuthorizeIn, principal: Principal = Depends(current_principal)):
         return authorize(run_id, body.step_id, body.step, body.plan_hash)
+
+    @router.post("/runs/{run_id}/rollback/authorize")
+    def authorize_release_rollback(run_id: str, body: RollbackIn, principal: Principal = Depends(current_principal)):
+        """The release monitor asks before it rolls one crashing service back. The release's own approval covers it."""
+        return authorize_rollback(run_id, body.model_dump(), _who(principal))
 
     @router.post("/runs/{run_id}/steps/{step_id}/execute")
     def execute_step(run_id: str, step_id: int, body: ExecuteIn, principal: Principal = Depends(current_principal)):

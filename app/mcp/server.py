@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 from app.connectors.live import azure_resource_health, live_health
+from app.decide.logtime import DEFAULT_LOG_MINUTES, MAX_LOG_MINUTES, minutes_named
 
 # A service, container, unit, or repo name. Rejects shell metacharacters.
 _NAME = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
@@ -36,8 +37,8 @@ def catalogue() -> list[dict[str, Any]]:
         },
         {
             "name": "logs.search",
-            "description": "Read recent Loki lines for one container label.",
-            "inputSchema": _schema({"container": name}, ["container"]),
+            "description": "Read Loki lines for one container label, for the last minutes given (30 when none).",
+            "inputSchema": _schema({"container": name, "minutes": {"type": "string", "description": "How far back to read, in minutes."}}, ["container"]),
             "tier": "T0",
         },
         {
@@ -129,16 +130,17 @@ def call_tool(name: str, arguments: dict[str, Any] | None, world: Any, *, role: 
 
         if name == "logs.search":
             container = _clean(arguments.get("container"), "container")
-            command = f'grafana logs query {{container matching {container}}}'
+            minutes = max(1, min(MAX_LOG_MINUTES, int(str(arguments.get("minutes") or DEFAULT_LOG_MINUTES))))
+            command = f'grafana logs query {{container matching {container}}} over the last {minutes} minutes'
             try:
-                logs = world.obs.logs("sprouts", container, "30m")
+                logs = world.obs.logs("sprouts", container, f"{minutes}m")
             except Exception as exc:
                 return _miss(command, f"Loki is not connected ({exc}).")
             samples = logs.get("samples") or []
             patterns = logs.get("patterns") or []
             return {
                 "ok": True,
-                "summary": f"Grafana logs returned {len(samples)} lines for {container}.",
+                "summary": f"Grafana logs returned {len(samples)} lines for {container} in the last {minutes} minutes.",
                 "command": command,
                 "connected": True,
                 "samples": samples[:5],
@@ -227,7 +229,8 @@ def investigation_steps(prompt: str, service: str, container: str, role: str) ->
     if service and "obs.service_health" in names:
         chosen.append(("obs.service_health", {"service": service}))
     if (container or service) and "logs.search" in names:
-        chosen.append(("logs.search", {"container": container or service}))
+        asked = minutes_named(prompt)
+        chosen.append(("logs.search", {"container": container or service, **({"minutes": str(asked)} if asked else {})}))
     if service and "prom.query" in names:
         chosen.append(("prom.query", {"service": service}))
 

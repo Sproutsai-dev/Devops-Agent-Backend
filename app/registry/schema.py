@@ -72,6 +72,25 @@ def _parse_service(name: str, raw: dict[str, Any]) -> Service:
     )
 
 
+_current: tuple[tuple[int, int], ServiceRegistry] | None = None
+
+
+def current_registry() -> ServiceRegistry:
+    """services.yaml as it is now. It is read again only when it changed; a half-saved or broken file keeps the last good one."""
+    global _current
+    try:
+        stat = Path(get_settings().registry_path).stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if _current is None or _current[0] != stamp:
+            fresh = load_registry()
+            if fresh.services or _current is None:
+                _current = (stamp, fresh)
+    except Exception:
+        if _current is None:
+            return load_registry()
+    return _current[1]
+
+
 def load_registry(path: str | Path | None = None) -> ServiceRegistry:
     settings = get_settings()
     file = Path(path or settings.registry_path)

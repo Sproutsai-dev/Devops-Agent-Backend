@@ -246,3 +246,78 @@ def test_a_busy_model_never_ends_in_a_which_kind_card(make, monkeypatch):
     assert not (d["kind"] == "choice" and (d.get("choice") or {}).get("kind") == "intent")
     if d["kind"] == "reply":
         assert d["status"] == "awaiting_input" and d["ask"]["suggestions"]
+
+
+# Editing an existing file --------------------------------------------------------------------------------------
+
+EDIT_Q = "On sprouts-prod-app update ~/release/azure-release.sh so that the GOLD release tag comes from the first argument"
+
+
+def _edit(path="~/release/azure-release.sh", **args):
+    return step("vm.edit_file", machine="sprouts-prod-app", path=path, instruction="read the tag from $1", **args)
+
+
+def test_a_file_edit_is_handed_to_the_console_which_reads_the_file_first():
+    from app.decide.claude_planner import to_outcome
+
+    out = PlanOut(intent="operation", kind="plan", steps=[_edit()], reasoning="edit")
+    assert check_plan(out, SNAP, EDIT_Q) == []
+    outcome = to_outcome(out, EDIT_Q)
+    assert (outcome.kind, outcome.workflow) == ("delegate", "file_edit")
+    assert outcome.constraints["steps"][0]["args"]["path"] == "~/release/azure-release.sh"
+    assert tier_of("vm.edit_file", {}) == "T1"
+
+
+def test_a_file_edit_needs_a_named_unprotected_file_and_an_order():
+    def errors(steps, question=EDIT_Q, **kw):
+        return " ".join(check_plan(PlanOut(intent="operation", kind="plan", steps=steps, reasoning="x"), SNAP, question, **kw))
+
+    assert "did not name that file" in errors([_edit("/opt/other.sh")])
+    assert "protected" in errors([_edit("~/.ssh/config")], "change ~/.ssh/config on sprouts-prod-app")
+    assert "one vm.edit_file step per file" in errors([_edit(), _edit()])
+    assert "changes something" in errors([_edit()], "what is in azure-release.sh?")
+
+
+def test_changing_a_release_script_never_starts_a_release():
+    from app.decide.explain import edits_a_file
+
+    assert edits_a_file(EDIT_Q)
+    assert "not a release" in " ".join(check_plan(PlanOut(intent="release", kind="plan", reasoning="x"), SNAP, EDIT_Q))
+    for order in ("perform a full production release", "do a full release for assessment service with gold", "why did release_branch.sh fail?"):
+        assert not edits_a_file(order)
+
+
+def test_a_file_edit_never_also_runs_the_file():
+    run = step("vm.ssh", machine="sprouts-prod-app", command="~/release/azure-release.sh release/0.01.29")
+    tag = step("az.call", command="acr import -n x --source x.azurecr.io/a:latest --image a:GOLD")
+    look = step("vm.ssh", machine="sprouts-prod-app", command="ls -l /opt")
+    for extra in (run, tag):
+        for steps in ([extra], [_edit(), extra]):
+            out = PlanOut(intent="operation", kind="plan", steps=steps, reasoning="x")
+            assert "asks only to change the file" in " ".join(check_plan(out, SNAP, EDIT_Q))
+    fine = PlanOut(intent="operation", kind="plan", steps=[look, _edit()], reasoning="x")
+    assert check_plan(fine, SNAP, EDIT_Q) == []
+    # A person who also asks to run something still gets it.
+    both = PlanOut(intent="operation", kind="plan", steps=[_edit(), run], reasoning="x")
+    assert "asks only" not in " ".join(check_plan(both, SNAP, EDIT_Q + ", then run it"))
+
+
+def test_update_the_file_but_do_not_run_it_is_still_a_change():
+    from app.decide.explain import explain_only, only_edits_files
+
+    for tail in (" Do not run the scripts.", ", don't execute it", " without running it"):
+        assert not explain_only(EDIT_Q + tail) and only_edits_files(EDIT_Q + tail)
+    for ask in ("How do I update azure-release.sh? Do not run anything", "update azure-release.sh but do not change anything yet", "explain only: update azure-release.sh", "do not run the full release", "explain how release_branch.sh works, do not run it"):
+        assert explain_only(ask), ask
+
+
+def test_which_services_share_a_repository_is_read_from_the_pipelines():
+    out = PlanOut(intent="jenkins_read", kind="plan", steps=[step("jenkins.repos")], reasoning="shared repositories")
+    assert check_plan(out, SNAP, "which services use the Job_parser repo?") == []
+    assert tier_of("jenkins.repos", {}) == "T0"
+
+
+def test_adding_a_site_to_an_nginx_file_is_not_blocked_as_a_file_edit():
+    question = "add ops.example.com to nginx on sprouts-prod-app at /etc/nginx/conf.d/ops.conf for port 9090"
+    site = step("nginx.site", machine="sprouts-prod-app", domain="ops.example.com", conf_path="/etc/nginx/conf.d/ops.conf", upstream="http://127.0.0.1:9090", action="add")
+    assert check_plan(PlanOut(intent="operation", kind="plan", steps=[site], reasoning="x"), SNAP, question) == []

@@ -27,7 +27,8 @@ from app.registry.schema import LokiLabels, Service, ServiceRegistry
 TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
     "deploy": frozenset({"jenkins.set_tag", "jenkins.build", "obs.verify_release"}),
     # acr.promote_gold: a single-service full release tags the chosen image digest GOLD and pushes it before the prod deploy.
-    "release": frozenset({"acr.promote_gold", "jenkins.set_tag", "jenkins.build", "obs.verify_release", "release.branch", "plan.hold"}),
+    # vm.run_script: a full production release runs release_branch.sh and azure-release.sh on the release server.
+    "release": frozenset({"acr.promote_gold", "vm.run_script", "jenkins.set_tag", "jenkins.build", "obs.verify_release", "release.branch", "plan.hold"}),
     "logs": frozenset({"logs.search"}),
     "metrics": frozenset({"prom.query", "grafana.query", "obs.service_health"}),
     "health": frozenset({"obs.service_health", "prom.query"}),
@@ -50,8 +51,8 @@ TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
 }
 
 WRITE_TOOLS = frozenset(
-    {"acr.promote_gold", "jenkins.set_tag", "jenkins.build", "vm.containers", "vm.clone", "vm.replay", "obs.verify_release",
-     "vm.write_file", "vm.cron", "nginx.site", "vm.certbot", "aws.route53_record", "jenkins.create_job", "jenkins.delete_job"}
+    {"acr.promote_gold", "vm.run_script", "jenkins.set_tag", "jenkins.build", "vm.containers", "vm.clone", "vm.replay", "obs.verify_release",
+     "vm.write_file", "vm.edit_file", "vm.cron", "nginx.site", "vm.certbot", "aws.route53_record", "jenkins.create_job", "jenkins.delete_job"}
 )
 # Tools whose tier depends on the call: aws.call is a read for list/describe/get and a change otherwise.
 CALL_TIER_TOOLS = frozenset({"aws.call", "az.call"})
@@ -679,6 +680,14 @@ def ssh_tier(command: str) -> tuple[str, str]:
     return worst
 
 
+def _is_release_script(args: dict[str, Any]) -> bool:
+    return (
+        args.get("machine") == "sprouts-test-db"
+        and args.get("name") in {"release_branch.sh", "azure-release.sh"}
+        and bool(re.fullmatch(r"release/\d+\.\d+\.\d+", str(args.get("tag") or "")))
+    )
+
+
 def validate_steps(intent: str, constraints: dict[str, Any], steps: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Check a delegated plan. Every rejected step is listed with its reason; an empty list means it may run."""
     allowed = set(constraints.get("allowed_tools") or TOOLS_BY_INTENT.get(intent, frozenset()))
@@ -696,6 +705,9 @@ def validate_steps(intent: str, constraints: dict[str, Any], steps: list[dict[st
             continue
         if tool in WRITE_TOOLS and writes is False:
             rejected.append({"step": str(index), "tool": tool, "reason": "this question does not allow writes"})
+            continue
+        if tool == "vm.run_script" and (constraints.get("service") or not _is_release_script(args)):
+            rejected.append({"step": str(index), "tool": tool, "reason": "only a full production release runs the two release scripts, with a tag like release/0.01.29"})
             continue
         job = str(step.get("job") or "")
         if job and jobs and job not in jobs:

@@ -20,9 +20,12 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 from app.decide.catalog import CATALOG, PLANNER_TOOLS_BY_INTENT, catalog_prompt
+from app.decide.explain import edits_a_file, only_edits_files
 from app.decide.intents import WRITE_INTENTS, score_intents
 from app.decide.jenkins import never_touch
+from app.decide.logtime import with_log_period
 from app.decide.planner import WRITE_TOOLS, Outcome, tier_of, validate_steps
+from app.decide.progress import doing
 from app.decide.rules import Candidate, Resolution
 from app.decide.snapshot import snapshot_ids, to_prompt
 
@@ -116,7 +119,7 @@ short question that asks the person for the missing context, with suggestions ta
 from their answer, so never close such a reply.
 Machine args are machine ids without the "machine:" prefix; service args are names without "service:"; job is the path without "job:".
 Operations (any change the person orders on servers, nginx, DNS, AWS, cron or Jenkins jobs): plan the whole operation as ordered steps with
-the dedicated tools (nginx.site, aws.route53_record, dns.check, vm.certbot, https.check, vm.cron, vm.write_file, jenkins.read_config,
+the dedicated tools (nginx.site, aws.route53_record, dns.check, vm.certbot, https.check, vm.cron, vm.write_file, vm.edit_file, jenkins.read_config,
 jenkins.create_job, aws.call, vm.ssh), reads and checks before changes and a verification step at the end. An admin approves the whole
 plan once before any change runs. Never guess a value a change depends on. When the server, the nginx file path, the hosted zone, the
 upstream port, the cron name, schedule or user, the Jenkins folder, the GitHub URL or the image name is not in the question, the chat or
@@ -125,6 +128,9 @@ the snapshot (server ids, zones, paths such as /etc/nginx/sites-available/defaul
 servers fit, return kind=choice with choice_kind=machine and the server ids. Once the person has answered, plan with their values.
 - New DNS name on nginx: nginx.site(add, the person's conf_path) on the server -> aws.route53_record(upsert, A to the server's public IP
   from the snapshot, or the IP the person gave) -> dns.check(name, expect the IP, wait_seconds 180) -> vm.certbot(domain) -> https.check.
+- Change an existing file on a server (a script, a config, a unit file): vm.edit_file, one step per file, also when its content is not
+  known. It reads the file and backs it up itself. Editing a release or deploy script is intent=operation, never intent=release:
+  the script is changed, not run. Steps that must follow (a reload, a restart, a check) come after it when the person ordered them.
 - Cron job from a pasted script: vm.cron(install) with the script as given, the name, schedule (five fields) and user.
 - New Jenkins pipeline from a GitHub URL and an image name: copy the shape of the existing jobs in the excerpts (build and push to the
   registry, then deploy per environment). One jenkins.create_job per job, each with template = the most similar existing job, the new
@@ -142,6 +148,8 @@ Accuracy of changes: every value in a change step (server, path, name, IP, zone,
 person's words, the chat or the snapshot. For each step set confidence honestly; when a value is inferred (a size, a region, a port,
 which of two files) set confidence below 90 and say in unsure what the person should confirm. For a change also set expect (how
 success is checked) and, for vm.ssh and az.call changes, undo (the command that reverses it, or empty if nothing can).
+- Logs cover the time the person named (last 2 hours, since 3 pm), or the last 30 minutes when they named none. docker logs and
+  journalctl over vm.ssh take --since with that time.
 - Any other server task (debug, install, edit, restart a unit): vm.ssh, one command per step; reads first. A vm.ssh command is
   one command or a pipe into grep/head/tail/sort/wc/awk (no ";", no "$( )", no "> file"; "2>&1" is fine). sudo is fine.
 When the question says "Progress so far", those steps already ran: plan only what is left.
@@ -217,6 +225,10 @@ def close_names(question: str, names: set[str], cutoff: float = 0.75) -> dict[st
     return found
 
 
+# Tools that write a file themselves: "add x to nginx at /etc/nginx/conf.d/x.conf" is a file change too.
+_FILE_TOOLS = frozenset({"vm.edit_file", "vm.write_file", "nginx.site", "vm.cron", "vm.certbot", "aws.route53_record"})
+
+
 def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool = False) -> list[str]:
     """Every reason the plan cannot run. Empty means it may run (subject to the approval gate)."""
     errors: list[str] = []
@@ -238,6 +250,8 @@ def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool 
         # Approval still gates every Jenkins write, so Claude's reading of an order is enough; an explanation never is.
         if explain:
             return ["the person asked only for an explanation; answer it with kind=reply"]
+        if edits_a_file(question):
+            return ["the person orders a change to a file, not a release: use intent=operation with vm.edit_file, and say that a release or deploy is a separate request"]
         return []
     if not out.steps:
         return ["kind=plan needs at least one step"]
@@ -282,6 +296,13 @@ def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool 
                 if explain
                 else f"step {n}: {step.tool} changes something, and the question does not ask for a change"
             )
+        if only_edits_files(question) and step.tool not in _FILE_TOOLS:
+            from app.decide.planner import ssh_tier
+
+            level = ssh_tier(args.get("command") or "")[0] if step.tool == "vm.ssh" else tier_of(step.tool, args, step.job)
+            if level != "T0" or step.tool in WRITE_TOOLS:
+                # A changed script is never also run: that is a separate order.
+                errors.append(f"step {n}: the person asks only to change the file; do not run it or change anything else, use vm.edit_file")
         if step.tool == "vm.ssh":
             from app.decide.planner import ssh_tier
 
@@ -297,6 +318,9 @@ def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool 
         if picked & set(hits) and not any(h.lower() in lowered_q for h in picked if h):
             errors.append(f"'{word}' could mean {', '.join(hits)}; return kind=choice with those options instead of picking one")
             break
+    edited = [(_args(s).get("machine"), _args(s).get("path")) for s in out.steps if s.tool == "vm.edit_file"]
+    if len(set(edited)) != len(edited):
+        errors.append("use one vm.edit_file step per file, with everything that must change in its instruction")
     steps = [{"tool": s.tool, "args": _args(s), "job": s.job} for s in out.steps]
     for row in validate_steps(out.intent, {"allowed_tools": sorted(allowed), "writes": write_ok}, steps):
         errors.append(f"step {row['step']}: {row['reason']}")
@@ -316,6 +340,8 @@ def _check_operation(tool: str, args: dict[str, str], jobs: set[str], machines: 
     """Shape checks for the operation tools. The values themselves come from the person or the snapshot."""
     errors: list[str] = []
     path = args.get("path") or args.get("conf_path") or args.get("script_path") or ""
+    if tool == "vm.edit_file" and path.startswith("~/"):
+        path = f"/home/user{path[1:]}"  # the console resolves the real home folder and checks the real path again
     if path and (not _ABS_PATH.match(path) or ".." in path):
         errors.append(f"{path} is not an absolute file path")
     if path and _PROTECTED.search(path):
@@ -401,9 +427,25 @@ def _given_by_person(tool: str, args: dict[str, str], question: str) -> list[str
         )
     if tool == "vm.cron" and (args.get("action") or "install") == "install" and args.get("user") and not re.search(rf"\b{re.escape(args['user'])}\b", text):
         errors.append(f"the person did not say which user runs the cron job ({args['user']} is a guess); ask them")
+    if tool == "vm.edit_file" and args.get("path") and args["path"].rsplit("/", 1)[-1].lower() not in text.lower():
+        errors.append(f"the person did not name that file ({args['path']} is a guess); ask them which file")
     if tool == "vm.write_file" and args.get("path") and args["path"] not in text:
         errors.append(f"the person did not give the file path ({args['path']} is a guess); ask them")
     return errors
+
+
+_WHY_UNWELL = re.compile(r"\b(degraded|unhealthy|unwell|down|failing|crashing|restarting)\b", re.I)
+
+
+def _with_health(steps: list[Step], question: str) -> list[Step]:
+    """"Why is X degraded" also reads the health board: it holds the rule and the numbers that marked X degraded."""
+    if not _WHY_UNWELL.search(question or "") or any(s.tool == "obs.service_health" for s in steps) or len(steps) >= 6:
+        return steps
+    read = next((s for s in steps if s.tool in {"logs.search", "prom.query"} and _args(s).get("service")), None)
+    if read is None or any(tier_of(s.tool, _args(s), s.job) != "T0" for s in steps):
+        return steps
+    health = Step(tool="obs.service_health", args=[Arg(name="service", value=_args(read)["service"])], targets=[c for c in read.targets if c.kind == "service"])
+    return [health, *steps]
 
 
 def to_outcome(out: PlanOut, question: str) -> Outcome:
@@ -421,10 +463,14 @@ def to_outcome(out: PlanOut, question: str) -> Outcome:
     bindings: dict[str, dict[str, Any]] = {}
     steps: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for n, s in enumerate(out.steps, start=1):
+    for n, s in enumerate(_with_health(out.steps, question), start=1):
         args = _args(s)
-        if s.tool in {"logs.search", "prom.query"}:
-            args.setdefault("question", question)
+        if s.tool in {"logs.search", "prom.query", "obs.service_health"}:
+            # The person's own words: the console reads the time window and the environment from them.
+            said = args.get("question") or ""
+            args["question"] = question if not said or said in question else f"{question}\n{said}"
+        if s.tool == "vm.ssh" and args.get("command"):
+            args["command"] = with_log_period(args["command"], question)
         cited = [int(c.confidence) for c in s.targets if c.kind != "figure"]
         sure = max(0, min(100, min([int(s.confidence or 100)] + cited)))
         if s.unsure.strip() and sure < 100:
@@ -450,6 +496,10 @@ def to_outcome(out: PlanOut, question: str) -> Outcome:
             key = {"machine": "machine", "service": "service", "job": "job", "group": "resource_group", "datasource": "datasource"}.get(c.kind)
             if key and key not in bindings:
                 bindings[key] = {"value": name, "source": "claude_cited"}
+    if any(s["tool"] == "vm.edit_file" for s in steps):
+        # The console reads each file and works out its exact change first, then hands the steps back to be checked.
+        constraints = {"allowed_tools": sorted(CATALOG), "steps": steps, "writes": True}
+        return Outcome("delegate", intent, workflow="file_edit", resolutions=resolutions, bindings=bindings, constraints=constraints)
     return Outcome("plan", intent, steps=steps, resolutions=resolutions, bindings=bindings)
 
 
@@ -488,6 +538,7 @@ def plan_with_claude(
     messages = list(base)
     failures = 0
     for attempt in (1, 2, 3):
+        doing("Claude is planning the steps" if attempt == 1 else f"Claude is planning again (try {attempt} of 3)", 25 + 8 * attempt)
         try:
             out: PlanOut = _pool.submit(structured.invoke, messages).result(timeout=timeout)
         except Exception as exc:
@@ -500,6 +551,7 @@ def plan_with_claude(
                 # Bedrock is busy: wait, then ask the same thing again.
                 import time as _time
 
+                doing("The planning model is busy, waiting a moment", 34, "fail")
                 _time.sleep(float(os.environ.get("DECIDE_THROTTLE_WAIT", "6")))
                 continue
             messages = base + [HumanMessage(content="Your last answer could not be read. Return one valid plan object that matches the schema exactly.")]
@@ -516,8 +568,10 @@ def plan_with_claude(
             errors = check_plan(out, snap, question, explain)
         if not errors:
             outcome = to_outcome(out, question)
+            doing("The plan passed the checks", 58, "ok")
             return outcome, "planned by Claude" + (" after a correction" if attempt > 1 else "")
         logger.warning("claude plan rejected attempt=%s errors=%s plan=%s", attempt, errors[:4], out.model_dump_json()[:700])
+        doing(f"The draft did not pass {len(errors)} check{'' if len(errors) == 1 else 's'}, so it is corrected", 38, "fail")
         messages = base + [HumanMessage(content="Your plan did not pass the checks:\n- " + "\n- ".join(errors[:12]) + "\nReturn a corrected plan.")]
     return None, "the drafted plan did not pass the checks"
 

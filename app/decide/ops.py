@@ -190,7 +190,7 @@ def derive_undo(tool: str, args: dict[str, str], job: str = "") -> tuple[str, di
         if action in {"", "install"}:
             return REVERSIBLE, {"tool": "vm.cron", "args": {"machine": args.get("machine", ""), "name": args.get("name", ""), "user": args.get("user", ""), "action": "remove"}}, ""
         return IRREVERSIBLE, {}, ""
-    if tool == "vm.write_file":
+    if tool in {"vm.write_file", "vm.edit_file"}:
         return REVERSIBLE, {"tool": "vm.write_file", "args": {"machine": args.get("machine", ""), "path": args.get("path", ""), "action": "restore"}}, ""
     if tool == "vm.certbot":
         if action in {"", "issue"}:

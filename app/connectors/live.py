@@ -726,7 +726,8 @@ class LiveObservability:
         if user and password:
             headers.update(_basic(user, password))
         end = int(time.time() * 1_000_000_000)
-        start = end - 3 * 60 * 60 * 1_000_000_000
+        minutes = int(since[:-1]) if re.fullmatch(r"\d+m", since or "") else 30
+        start = end - minutes * 60 * 1_000_000_000
         with httpx.Client(timeout=TIMEOUT) as client:
             listed = client.get(f"{url}/api/datasources", headers=headers)
             listed.raise_for_status()

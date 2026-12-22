@@ -97,6 +97,24 @@ def match_live(text: str, live: list[dict[str, Any]]) -> Optional[dict[str, Any]
     return best
 
 
+def names_longer_live(text: str, service: Service, row: Optional[dict[str, Any]]) -> bool:
+    """True when the registry label is only a part of a running container's full name in the sentence.
+
+    "enrichment" (sprouts-enrichment) inside profile-enrichment-agent-consumer-1 names the container, not the registry service.
+    """
+    name = str((row or {}).get("name") or "")
+    if not name or name in {service.name, service.logs.container, *service.containers}:
+        return False
+    full = _norm(name)
+    norm = _norm(text)
+    whole = [_norm(label) for label in service_labels(service)]
+    # Outside the container's name the sentence must not name the service as well.
+    rest = f" {re.sub(rf'(?<![a-z0-9]){re.escape(full)}(?![a-z0-9])', ' ', norm)} "
+    inside = any(re.search(rf"(?<![a-z0-9]){re.escape(label)}(?![a-z0-9])", full) and label != full for label in whole)
+    outside = any(re.search(rf"(?<![a-z0-9]){re.escape(label)}(?![a-z0-9])", rest) for label in whole)
+    return inside and not outside
+
+
 def named_in(question: str, service: Service) -> bool:
     """True when the sentence carries one of the service's own words: the model may not invent a service."""
     words = set(re.findall(r"[a-z0-9]+", (question or "").lower()))

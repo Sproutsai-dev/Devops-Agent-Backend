@@ -43,13 +43,44 @@ def explain_only(question: str) -> bool:
     """True when the person wants an answer and nothing run. A "don't run" phrase always wins."""
     text = (question or "").strip()
     if _DONT_RUN.search(text):
-        return True
+        return not _edit_but_do_not_run(text)
     return bool(_EXPLAIN.search(text)) and not _RUN.search(text)
 
 
 def asks_to_run(question: str) -> bool:
     text = (question or "").strip()
     return bool(_RUN.search(text)) and not _DONT_RUN.search(text)
+
+
+_EDIT_FILE = re.compile(
+    r"\b(update|edit|change|modify|fix|correct|rewrite|adjust|replace|add|remove|set)\b[^?]{0,200}?"
+    r"(?<![\w:/])(~?/)?(?:[\w.-]+/)*[\w.-]+\.(sh|bash|py|js|ts|conf|cfg|ini|ya?ml|json|toml|service|timer|env|txt|properties|sql|xml)\b",
+    re.I | re.S,
+)
+
+
+def edits_a_file(question: str) -> bool:
+    """The person orders a change to a named file (update release_branch.sh), whatever that file is for."""
+    return bool(_EDIT_FILE.search(question or ""))
+
+
+_ALSO_RUN = re.compile(
+    r"\b(run|execute|start|stop|restart|reload|deploy|redeploy|trigger|launch|perform|build|enable|disable|install|kill|chmod|chown|copy|move|rename|delete)\b", re.I
+)
+
+
+_NOT_RUN_IT = re.compile(r"\b(do not|don't|dont|do n't|without|never|no need to|not to)\s+(also\s+|ever\s+)?(run|runn?ing|execut(e|ing)|trigger(ing)?|start(ing)?|deploy(ing)?|releas(e|ing))\b", re.I)
+
+
+def _edit_but_do_not_run(text: str) -> bool:
+    """ "Update azure-release.sh ... do not run it": the change is ordered, only the run is not."""
+    rest = _NOT_RUN_IT.sub(" ", text)
+    return rest != text and edits_a_file(rest) and not _DONT_RUN.search(rest) and not _EXPLAIN.search(rest)
+
+
+def only_edits_files(question: str) -> bool:
+    """The person orders a change to a file and nothing else: no word asks to run, restart or deploy anything."""
+    return edits_a_file(question) and not _ALSO_RUN.search(_NOT_RUN_IT.sub(" ", question or ""))
 
 
 _SPLIT = re.compile(r"(?:,?\s+(?:and\s+then|and\s+after\s+that|then|after\s+that|and\s+also|and)\s+|[.;]\s+(?:then\s+|now\s+|also\s+)?)", re.I)
@@ -73,4 +104,4 @@ def split_order(question: str) -> str:
     return ""
 
 
-__all__ = ["explain_only", "asks_to_run", "split_order"]
+__all__ = ["edits_a_file", "only_edits_files", "explain_only", "asks_to_run", "split_order"]

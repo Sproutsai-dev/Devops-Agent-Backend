@@ -35,13 +35,13 @@ CATALOG: dict[str, dict[str, Any]] = {
     "obs.service_health": {
         "args": {"service": "service name, or all"},
         "required": ["service"],
-        "returns": "Up/down per service from the Service health board.",
-        "use": "Is it up, health, status.",
+        "returns": "Up, degraded or down per service from the Service health board, and the reason it is degraded.",
+        "use": "Is it up, health, status, why is it degraded.",
     },
     "logs.search": {
         "args": {"service": "service name", "container": "Loki container label", "query": "optional text filter such as error", "question": "the person's words"},
         "required": ["service", "container"],
-        "returns": "Log lines from Loki for the time the person named (default 3 hours) and what they show.",
+        "returns": "Log lines from Loki for the time the person named, however long (30 minutes when they named none) and what they show.",
         "use": "Errors, exceptions, logs. Only for a service whose Loki container exists (loki_logs true or a registry loki label).",
     },
     "jenkins.query": {
@@ -86,6 +86,12 @@ CATALOG: dict[str, dict[str, Any]] = {
         "required": ["machine", "path", "content"],
         "returns": "The file written; an existing file is first copied to <path>.bak-<time>.",
         "use": "Put a script, config or unit file on a server. A change: an admin approves it.",
+    },
+    "vm.edit_file": {
+        "args": {"machine": "machine id", "path": "the file: absolute, or ~/... in the sign-in user's home", "instruction": "everything that must change in this file, complete and exact, from the person's words"},
+        "required": ["machine", "path", "instruction"],
+        "returns": "The file is read, the change is worked out on its real content, the syntax is checked and the difference is shown. The write first copies the old file to <path>.bak-<time>.",
+        "use": "Change an existing script, config or unit file. You do not need to know its content, and no read step or backup step is needed. One step per file.",
     },
     "vm.cron": {
         "args": {
@@ -167,6 +173,12 @@ CATALOG: dict[str, dict[str, Any]] = {
         "returns": "The job's parameters, repository, Jenkinsfile path and pipeline script (credentials removed).",
         "use": "Read an existing job to copy its pattern, before creating a similar one.",
     },
+    "jenkins.repos": {
+        "args": {"service": "optional service name", "repo": "optional repository name"},
+        "required": [],
+        "returns": "The GitHub repository of each service, and which services share one, read from the scripts of all staging, patch and production pipelines.",
+        "use": "Which repository a service is built from, or which services use the same repository. Never answer that from the registry alone.",
+    },
     "jenkins.create_job": {
         "args": {
             "name": "new job path, folder/Name, in an existing folder",
@@ -197,15 +209,15 @@ PLANNER_TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
     "metrics": frozenset({"prom.query", "obs.service_health"}),
     "health": frozenset({"obs.service_health", "prom.query"}),
     "logs": frozenset({"logs.search", "prom.query"}),
-    "jenkins_read": frozenset({"jenkins.query"}),
+    "jenkins_read": frozenset({"jenkins.query", "jenkins.repos"}),
     "ssh": frozenset({"vm.ssh", "vm.status", "vm.inspect"}),
     "containers": frozenset({"vm.containers", "vm.status"}),
     "operate": frozenset({"vm.ssh", "vm.status", "vm.inspect", "vm.containers"}),
     "edge": frozenset({"edge.instruct"}),
     "answer": frozenset({"report.answer"}),
     "operation": frozenset(
-        {"vm.ssh", "vm.status", "vm.inspect", "vm.containers", "vm.write_file", "vm.cron", "nginx.site", "vm.certbot", "dns.check", "https.check",
-         "aws.call", "aws.route53_record", "jenkins.read_config", "jenkins.create_job", "jenkins.query", "az.call", "jenkins.delete_job"}
+        {"vm.ssh", "vm.status", "vm.inspect", "vm.containers", "vm.write_file", "vm.edit_file", "vm.cron", "nginx.site", "vm.certbot", "dns.check", "https.check",
+         "aws.call", "aws.route53_record", "jenkins.read_config", "jenkins.repos", "jenkins.create_job", "jenkins.query", "az.call", "jenkins.delete_job"}
     ),
     "aws": frozenset({"aws.call", "aws.route53_record", "dns.check"}),
 }

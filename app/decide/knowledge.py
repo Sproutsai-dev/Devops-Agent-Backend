@@ -84,14 +84,15 @@ CODE_ROLES = {
     "Devops-Agent-Ui/lib/connectors/live.ts": "LIVE connectors: how the console calls Jenkins, ACR, Grafana and VMs",
     "Devops-Agent-Backend/app/agents/release/graphs.py": "Backend reference release engine (FastAPI Runtime); console chats do not run these plans",
     "Devops-Agent-Backend/scripts/gold_single.sh": "Script used only by the backend reference engine's single_service_release",
-    "Devops-Agent-Backend/scripts/azure-release.sh": "Script used only by the backend reference engine's full_production_release",
-    "Devops-Agent-Backend/scripts/release_branch.sh": "Script used only by the backend reference engine's full_production_release",
+    "Devops-Agent-Backend/scripts/azure-release.sh": "Template of the script the full production release runs on sprouts-test-db in ~/release; the server has the real one",
+    "Devops-Agent-Backend/scripts/release_branch.sh": "Template of the script the full production release runs on sprouts-test-db in ~/release; the server has the real one",
     "Devops-Agent-Backend/config/services.yaml": "Service registry: ACR repos, prod/staging/patch jobs, full_release flags",
     "Devops-Agent-Backend/app/policy/allowlist.py": "Policy: never-touch jobs, GTM exclusions, allowed Jenkins views",
 }
 # Functions worth their own chunk, so retrieval finds the exact code that builds a flow.
 CODE_FOCUS = [
     ("Devops-Agent-Ui/lib/engine/runtime.ts", "function releaseParameterSteps", "LIVE release steps: what the console runs for patch, single-service and full production releases"),
+    ("Devops-Agent-Ui/lib/engine/runtime.ts", "async function fullReleaseSteps", "LIVE full production release: next release number, the two release scripts, then every production pipeline with GOLD"),
     ("Devops-Agent-Ui/lib/engine/runtime.ts", "const RELEASE_WORKFLOWS", "LIVE release dispatch: which workflows use the console's fixed release steps"),
     ("Devops-Agent-Ui/lib/connectors/live.ts", "async function writeReleaseParameters", "LIVE jenkins.set_tag: how the console writes TAG and BRANCH on a Jenkins job"),
     ("Devops-Agent-Backend/app/agents/release/graphs.py", "def _single", "Backend reference engine single_service_release: pins the :latest digest and retags it GOLD"),

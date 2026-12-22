@@ -10,9 +10,10 @@ If this service cannot be reached, the console must not run the write (fail clos
 
 from __future__ import annotations
 
-import json
-
 import hashlib
+import json
+import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -29,14 +30,12 @@ TOKEN_TTL = timedelta(hours=24)
 # Arguments that identify the target. Other arguments (question text, progress) may differ.
 TARGET_ARGS = (
     "service", "machine", "targets", "action", "tag", "TAG", "group", "container", "datasource_uid", "command", "host",
-    "path", "domain", "conf_path", "upstream", "name", "zone", "type", "value", "operation", "schedule", "user", "template", "repo_url", "digest",
+    "path", "domain", "conf_path", "upstream", "name", "zone", "type", "value", "operation", "schedule", "user", "template", "repo_url", "digest", "before", "after",
 )
 
 
 def admin_writes_need_approval() -> bool:
     """Every write waits for an admin's approval, also when an admin asked for it (DECIDE_ADMIN_WRITES_NEED_APPROVAL=off restores self-run)."""
-    import os
-
     return os.environ.get("DECIDE_ADMIN_WRITES_NEED_APPROVAL", "on").lower() not in {"off", "false", "0", "no"}
 
 
@@ -202,9 +201,71 @@ def authorize(run_id: str, step_id: int, step: dict[str, Any], plan: str, store:
             return {"ok": False, "reason": "Writes are paused by the kill switch."}
         if gate.get("state") != "approved":
             return {"ok": False, "reason": "An admin has not approved this run yet." if gate.get("state") == "awaiting_approval" else f"The run is {gate.get('state')}."}
+    # A full production release has two steps per pipeline; a rollback and an undo look every one of them up here.
     log = list(gate.get("authorized") or []) + [{"step": int(step_id), "at": now_iso()}]
-    st.claim(GATES, run_id, {"plan_hash": gate.get("plan_hash")}, {"authorized": log[-50:]})
+    st.claim(GATES, run_id, {"plan_hash": gate.get("plan_hash")}, {"authorized": log[-400:]})
     return {"ok": True, "reason": "", "write": bool(registered.get("write")), "live_writes": system_state(st)["live_writes"]}
+
+
+_MOVING_TAGS = {"gold", "latest", "stable", "prod", "production", "current", "main", "master", "dev", "develop", "staging", "test"}
+_DIGEST = re.compile(r"^sha256:[a-f0-9]{64}$")
+MAX_ROLLBACKS_PER_JOB = 2
+
+
+def release_rollback_on() -> bool:
+    return os.environ.get("RELEASE_AUTO_ROLLBACK", "on").lower() not in {"off", "false", "0", "no"}
+
+
+def authorize_rollback(run_id: str, request: dict[str, Any], by: dict[str, Any], store: Optional[DocStore] = None) -> dict[str, Any]:
+    """May the release monitor put one service back on an earlier version, without asking again?
+
+    The approval of a release covers this, and nothing more: the run must be an approved release that is still open, the
+    job must be one this run deployed, and the version must be a fixed tag whose digest is neither the present GOLD
+    nor the failing image. The kill switch and RELEASE_AUTO_ROLLBACK=off stop it. Every yes is recorded on the gate."""
+    from app.decide.jenkins import never_touch
+
+    def no(reason: str) -> dict[str, Any]:
+        return {"ok": False, "reason": reason}
+
+    st = _store(store)
+    gate = st.get(GATES, run_id)
+    if not gate:
+        return no("This run was not registered from a decision.")
+    if by.get("role") != "admin" and by.get("user_id") not in {gate.get("requested_by"), gate.get("approved_by")}:
+        return no("Only the people behind this release can roll it back.")
+    if not release_rollback_on():
+        return no("Automatic rollback is turned off (RELEASE_AUTO_ROLLBACK).")
+    if system_state(st)["kill_switch"]:
+        return no("Writes are paused by the kill switch.")
+    if gate.get("state") != "approved" or not gate.get("approved_by"):
+        return no(f"The run is {gate.get('state')}, not an approved release.")
+    job = str(request.get("job") or "")
+    started = {int(a.get("step") or 0) for a in gate.get("authorized") or []}
+    deployed = [s for s in gate.get("steps") or [] if s.get("tool") == "jenkins.build" and s.get("write") and s.get("job") == job and int(s.get("id") or 0) in started]
+    if not job or not deployed:
+        return no(f"{job or 'That job'} was not deployed by this run.")
+    if "prod" not in job.lower() or never_touch(job):
+        return no(f"{job} is not a production deploy job this agent may change.")
+    if not any(s.get("tool") == "obs.verify_release" for s in gate.get("steps") or []):
+        return no("This run is not a release.")
+    tag, digest = str(request.get("tag") or ""), str(request.get("digest") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}", tag) or tag.lower() in _MOVING_TAGS:
+        return no(f"{tag or 'An empty tag'} is not a fixed version tag.")
+    if not _DIGEST.match(digest):
+        return no("The version to go back to has no digest.")
+    if request.get("adds_tag") and tag != f"rollback-{digest[7:19]}":
+        return no("A tag added for a rollback must be named after its image.")
+    if digest == str(request.get("gold_digest") or ""):
+        return no("That version is the present GOLD image.")
+    if digest == str(request.get("failing_digest") or ""):
+        return no("That version is the one that is failing.")
+    done = list(gate.get("rollbacks") or [])
+    if sum(1 for row in done if row.get("job") == job) >= MAX_ROLLBACKS_PER_JOB:
+        return no(f"{job} was already rolled back in this run.")
+    row = {"job": job, "tag": tag, "digest": digest, "reason": str(request.get("reason") or "")[:400], "adds_tag": bool(request.get("adds_tag")), "approved_by": gate.get("approved_by"), "at": now_iso()}
+    if not st.claim(GATES, run_id, {"state": "approved"}, {"rollbacks": done + [row]}):
+        return no("The run was closed or aborted.")
+    return {"ok": True, "reason": "", "live_writes": system_state(st)["live_writes"]}
 
 
 def decide_gate(run_id: str, action: str, by: dict[str, Any], store: Optional[DocStore] = None) -> dict[str, Any]:

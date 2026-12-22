@@ -84,3 +84,43 @@ def test_nothing_defaults_to_sptsbackend():
     blob = str(plan)
     assert "sptsbackend" not in blob and "sproutsbackend" not in blob
     assert investigation_steps("why is it slow", "", "", "admin") == [] or all(s["args"].get("service", "x") for s in investigation_steps("why is it slow", "", "", "admin"))
+
+
+CONSUMER = {"name": "profile-enrichment-agent-consumer-1", "hosts": ["sprouts-prod-vm"], "logs": True}
+
+
+def test_container_containing_a_registry_alias_is_read_itself(service):
+    # "enrichment" is an alias of sprouts-enrichment, a different service.
+    service.providers.live_services = lambda: [*LIVE, CONSUMER]
+    d = service.decide("c20", "show error logs for profile-enrichment-agent-consumer-1 on sprouts-prod in the last hour", ADMIN)
+    args = _step_args(d)
+    assert args["service"] == args["container"] == "profile-enrichment-agent-consumer-1"
+    assert d["slots"]["service"] == ""
+
+
+@pytest.mark.parametrize("question", ["show error logs for sprouts-enrichment", "show error logs for the enrichment service"])
+def test_the_registry_service_still_resolves_by_its_own_names(service, question):
+    service.providers.live_services = lambda: [*LIVE, CONSUMER]
+    assert service.decide("c21", question, ADMIN)["slots"]["service"] == "sprouts-enrichment"
+
+
+def test_a_deploy_order_still_goes_to_the_registry_service(service):
+    from app.decide.slots import extract_rules, names_longer_live
+
+    question = "deploy sprouts-enrichment and check profile-enrichment-agent-consumer-1"
+    assert not names_longer_live(question, service.registry.services["sprouts-enrichment"], CONSUMER)
+    assert extract_rules(question, service.registry).service == "sprouts-enrichment"
+
+
+def test_a_new_service_in_services_yaml_is_read_without_a_restart(tmp_path, monkeypatch):
+    from app.registry import schema
+
+    file = tmp_path / "services.yaml"
+    file.write_text("services:\n  one:\n    acr_repo: one\n")
+    monkeypatch.setattr(schema, "_current", None)
+    monkeypatch.setattr(schema, "get_settings", lambda: type("S", (), {"registry_path": str(file)}))
+    assert set(schema.current_registry().services) == {"one"}
+    file.write_text("services:\n  one:\n    acr_repo: one\n  two:\n    acr_repo: two\n")
+    assert set(schema.current_registry().services) == {"one", "two"}
+    file.write_text("services: [half")  # caught in the middle of a save
+    assert set(schema.current_registry().services) == {"one", "two"}

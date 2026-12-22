@@ -76,6 +76,7 @@ services:
     full_release: true
   sprouts-enrichment:
     aliases: [enrichment, enrichment service, enrichment-service]
+    github_repo: Sproutsai-dev/sproutsai-backend
     acr_repo: sprouts-enrichment
     patch_build_job: Patch Release/PatchRelease-Enrichment-Service-Build
     staging_deploy_job: software-stack-pipelines/Enrichment-Dev-Deploy
@@ -120,6 +121,7 @@ services:
     full_release: true
   mergeparser:
     aliases: [merge parser, parser]
+    github_repo: sproutsai-engg/Job_parser-Job_generation-Email_generation-Resume_Parser
     acr_repo: mergeparser
     patch_build_job: Patch Release/PatchRelease-MergeParser-Build
     prod_deploy_jobs: [NLP-prod/MergeParser-Prod-CloudRun-Deploy]

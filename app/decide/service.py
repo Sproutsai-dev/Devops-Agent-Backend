@@ -18,13 +18,15 @@ from typing import Any, Optional
 from langgraph.types import Command
 
 from app.decide.context import BINDING_KEYS, ChatContextStore
+from app.decide.intents import READ_INTENTS
 from app.decide.planner import WRITE_TOOLS, Planner, plan_hash, validate_steps
+from app.decide.progress import begin, doing
 from app.decide.providers import Providers, get_providers
-from app.decide.slots import MODEL_TIMEOUT, Slots, extract_rules, extract_with_model, history_messages, make_chat_model, match_live, needs_model
+from app.decide.slots import MODEL_TIMEOUT, Slots, extract_rules, extract_with_model, history_messages, make_chat_model, match_live, names_longer_live, needs_model
 from app.decide.store import DocStore, default_store, now_iso
 from app.graphs.checkpoint import checkpointer
 from app.graphs.decide import build_graph, config_for, pending_interrupt
-from app.registry.schema import ServiceRegistry, load_registry
+from app.registry.schema import ServiceRegistry, current_registry
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +34,10 @@ DECISIONS = "decisions"
 FAST_INTENTS = frozenset({"deploy", "release", "containers"})
 # Rules replies that name no target at all. Those go to Claude; a rules reply that explains why a job was left out stays.
 MAX_ASK_ROUNDS = int(os.environ.get("DECIDE_MAX_ASK_ROUNDS", "3"))
+MAX_PLAN_STEPS = 8
+# A full production release sets the tag and builds for every service, so its plan is longer than any other.
+MAX_RELEASE_STEPS = 200
+RELEASE_WORKFLOWS = frozenset({"full_production_release", "single_service_release", "patch_release", "rollback"})
 _DEAD_END = re.compile(r"could not find a service|could not settle|could not plan that question|I can't do that", re.I)
 
 
@@ -42,9 +48,9 @@ def needs_model_for_fast_path(slots: Slots) -> bool:
         return False
     if os.environ.get("DECIDE_CLAUDE_FIRST", "on").lower() == "off":
         return True
-    from app.decide.explain import asks_to_run, explain_only
+    from app.decide.explain import asks_to_run, edits_a_file, explain_only
 
-    return asks_to_run(slots.question) and not explain_only(slots.question)
+    return asks_to_run(slots.question) and not edits_a_file(slots.question) and not explain_only(slots.question)
 
 
 class DecisionError(Exception):
@@ -82,9 +88,8 @@ class DecisionService:
 
     @property
     def registry(self) -> ServiceRegistry:
-        if self._registry is None:
-            self._registry = load_registry()
-        return self._registry
+        # A registry given by a test stays. Otherwise a saved change to services.yaml is read at once.
+        return self._registry or current_registry()
 
     @property
     def contexts(self) -> ChatContextStore:
@@ -109,10 +114,19 @@ class DecisionService:
     def _extract(self, state: dict[str, Any]) -> dict[str, Any]:
         context = self.contexts.get(state["chat_id"])
         providers = self.providers
+        doing("Reading the live lists of services, servers and Jenkins jobs", 6)
         providers.prefetch()  # every list is read in parallel while the words are scored
         jobs = providers.jobs().items
         slots = extract_rules(state["question"], self.registry, jobs)
         live: list[dict[str, Any]] = []
+        if slots.service and slots.intent in READ_INTENTS | {"other"}:
+            # A read of a running container whose name only contains a registry alias is about that container.
+            try:
+                hit = match_live(slots.question, list(providers.services().items or []))
+            except Exception:
+                hit = None
+            if names_longer_live(slots.question, self.registry.services[slots.service], hit):
+                slots.service = ""
         if not (slots.service or slots.service_candidates):
             # A service that is running but not in services.yaml (qwen36-prod on spark-dd23) is still a service.
             try:
@@ -156,8 +170,10 @@ class DecisionService:
         fast = slots.intent in FAST_INTENTS and slots.intent_confidence == 100
         if os.environ.get("DECIDE_CLAUDE_FIRST", "on").lower() == "off":
             return not fast
-        from app.decide.explain import asks_to_run, explain_only
+        from app.decide.explain import asks_to_run, edits_a_file, explain_only
 
+        if edits_a_file(slots.question):
+            return True  # "change release_branch.sh ..." names a release, but it is not an order to run one
         return not (fast and asks_to_run(slots.question) and not explain_only(slots.question))
 
     def _resolve(self, state: dict[str, Any]) -> dict[str, Any]:
@@ -168,6 +184,7 @@ class DecisionService:
         outcome = None
         planner_kind, note = "rules", ""
         if not self._claude_plans(slots):
+            doing("Matching the pipelines, tags and servers for this order", 30)
             outcome = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store).plan()
             if outcome.kind == "reply" and _DEAD_END.search(outcome.reply or "") and self.model() is not None:
                 # The rules found no target or job ("could not find a service", "no job fits"). Claude answers
@@ -189,8 +206,10 @@ class DecisionService:
                 from app.decide.knowledge import excerpt_prompt, retrieve
                 from app.decide.snapshot import build_snapshot, console_inventory
 
+                doing("Taking a snapshot of what is running now", 14)
                 snap = build_snapshot(self.providers, self.registry, context, console_inventory())
                 turns = (context.get("turns") or [])[:-1]
+                doing("Looking up what is known about this from earlier runs and the code", 24)
                 try:
                     excerpts = retrieve(slots.question, store=self.store)
                 except Exception as exc:  # stored knowledge only adds context; a question never fails on it
@@ -246,6 +265,14 @@ class DecisionService:
                         reply=f"The planning model did not answer just now ({note.split('(')[-1].rstrip(')') if '(' in note else 'no answer'}). Nothing was run.",
                     )
                     outcome.ask = {"question": "Send it again in a minute, or add any detail (the server, service or exact change).", "suggestions": [slots.question.split("\n\n")[0][:300]]}
+                from app.decide.explain import edits_a_file
+
+                if edits_a_file(slots.question) and not explain:
+                    # The rules cannot change a file. They must not guess another kind of work from its words either.
+                    from app.decide.planner import Outcome
+
+                    outcome = Outcome("reply", "reply", reply=f"I could not plan this file change ({note}). Nothing was changed.")
+                    outcome.ask = {"question": "Send it again in a minute, or name the server, the file and the exact change.", "suggestions": [slots.question.split("\n\n")[0][:300]]}
                 if model is not None:
                     slots.model = "rules_fallback"
                 if explain and (_writes_or_runs(outcome) or (model is not None and outcome.kind == "reply")):
@@ -327,6 +354,7 @@ class DecisionService:
             ctx["_asking_base"] = base
 
         self.contexts.update(chat_id, opened, owner=principal.get("user_id", ""))
+        begin(chat_id, client_turn_id)
         state = {"decision_id": decision_id, "chat_id": chat_id, "question": planned, "pinned": {}, "asked": []}
         self.graph.invoke(state, config_for(decision_id))
         return self._finish(decision_id, chat_id, planned, principal, client_turn_id, created=True)
@@ -357,6 +385,7 @@ class DecisionService:
         from app.agentic import chat_learning
 
         chat_learning.add_signal(self.store, decision["id"], "choice_picked", by=principal.get("user_id", ""), note=f"{choice.get('kind')}: {option['name']}", source="choice")
+        begin(chat_id, f"choice:{choice_id}")
         self.graph.invoke(Command(resume=answer), config_for(decision["id"]))
         answered = list(decision.get("answers") or []) + [{"choice_id": choice_id, "kind": choice.get("kind"), "option": option["name"], "by": principal.get("user_id", ""), "at": now_iso()}]
         return self._finish(decision["id"], chat_id, decision.get("question", ""), principal, decision.get("client_turn_id", ""), created=False, answers=answered, requested_by=decision.get("requested_by"))
@@ -419,8 +448,14 @@ class DecisionService:
         from app.decide.ops import enrich_steps, needs_review, plan_confidence, review_items
         from app.decide.planner import tier_of
 
+        if decision.get("workflow") in RELEASE_WORKFLOWS:
+            # Never cut a release short: the services left out would look released.
+            if len(steps) > MAX_RELEASE_STEPS:
+                raise DecisionError(422, f"A release plan has at most {MAX_RELEASE_STEPS} steps; this one has {len(steps)}.")
+        else:
+            steps = steps[:MAX_PLAN_STEPS]
         clean = []
-        for index, step in enumerate(steps[:8], start=1):
+        for index, step in enumerate(steps, start=1):
             tool = str(step.get("tool") or "")
             args = {k: str(v) for k, v in (step.get("args") or {}).items() if not str(k).startswith("_") or k in {"_unsure", "_expect"}}
             tier = tier_of(tool, args, str(step.get("job") or "")) if tool in {"aws.call", "az.call", "jenkins.delete_job"} else ("T1" if tool in WRITE_TOOLS else "T0")

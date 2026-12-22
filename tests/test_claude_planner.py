@@ -119,3 +119,34 @@ def test_follow_up_uses_report_answer(make):
     assert d["planner"] == "claude"
     assert [s["tool"] for s in d["steps"]] == ["report.answer"]
     assert d["steps"][0]["tier"] == "T0"
+
+
+def test_why_degraded_also_reads_the_health_board_for_the_same_container():
+    from app.decide.claude_planner import to_outcome
+
+    name = "profile-enrichment-agent-consumer-1"
+    question = f"Why is {name} degraded on sprouts-prod in the last hour?"
+    cite = [Cite(kind="service", id=f"service:{name}", confidence=100, reason="named")]
+    plan = PlanOut(
+        intent="health",
+        kind="plan",
+        steps=[
+            Step(tool="prom.query", args=[Arg(name="service", value=name)], targets=cite),
+            Step(tool="logs.search", args=[Arg(name="service", value=name), Arg(name="container", value=name), Arg(name="question", value="what fails")], targets=cite),
+        ],
+    )
+    steps = to_outcome(plan, question).steps
+    assert [s["tool"] for s in steps] == ["obs.service_health", "prom.query", "logs.search"]
+    assert {s["args"]["service"] for s in steps} == {name}
+    # The console reads the time window and the environment from the person's own words.
+    assert all(s["args"]["question"].startswith(question) for s in steps)
+    assert [s["tool"] for s in to_outcome(plan, f"show logs for {name}").steps] == ["prom.query", "logs.search"]
+
+
+def test_a_file_change_the_model_cannot_plan_is_never_guessed_by_the_rules(make):
+    question = "On dgx-1 update ~/release/azure-release.sh: read the release tag from the first argument and tag latest as GOLD"
+    release = PlanOut(intent="release", kind="plan", steps=[], reasoning="release")
+    for n, model in enumerate((FakeModel([TimeoutError("slow")] * 4), FakeModel([release] * 4), None)):
+        d = make(model).decide(f"edit-{n}", question, ADMIN)
+        assert d["kind"] == "reply" and not d.get("steps")
+        assert "Nothing was changed" in d["reply"]
