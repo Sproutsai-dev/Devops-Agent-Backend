@@ -406,10 +406,12 @@
    "expect": {
     "kind": "plan",
     "tools": [
-     "cost.query"
+     "azure.cost_review"
     ],
     "step0_args": {
-     "month": "2026-11"
+     "days": "30",
+     "from": "2026-11-01",
+     "to": "2026-11-30"
     }
    }
   },

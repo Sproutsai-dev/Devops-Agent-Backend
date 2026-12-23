@@ -11,6 +11,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from app.decide.orders import container_order, deploy_order
+from app.decide.period import is_month_to_date, read_period
+
 WRITE_INTENTS = frozenset({"deploy", "release", "containers", "remediate", "operate"})
 READ_INTENTS = frozenset({"logs", "metrics", "azure", "health", "jenkins_read", "cost", "cost_review", "ssh", "edge"})
 
@@ -40,6 +43,16 @@ _OPERATE_OBJECT = r"\b(database|db|table|collection|index|cache|redis|mongo|post
 _SAVE = r"\b(reduc\w*|cut|cutting|lower|lowering|optimi[sz]\w*|sav(e|es|ing|ings)|estimat\w*|recommend\w*|report)\b"
 _MONEY = r"\b(cost|costs|spend|spending|bill|billing|cloud cost|pricing|price)\b"
 
+_USED = r"\b(usage|utili[sz]ation|consumption|usages)\b"
+# A stretch of weeks or more. Shorter and named periods ("the last 2 days", "October") are read by _names_a_period.
+_LONG = r"\b(\d{2,3}[\s-]*days?|(\d{1,2}|two|three|six)[\s-]*(weeks?|months?|quarters?)|(last|past|previous) (month|quarter|year))\b"
+
+# A cost or usage report for any named period, also a short one ("azure usage for the last 7 days", "storage usage in October").
+_REPORT = r"\b(usage|usages|utili[sz]ation|consumption|report|estimat\w*)\b"
+_ESTATE = r"\b(azure|storage accounts?|key ?vaults?|vms|virtual machines|(vm|our|my) usage|(all|every|our|my) (resources?|vms?))\b"
+# Words that ask for another read: one host's metrics, logs, builds, health.
+_OTHER_READ = r"\b(cpu|memory|ram|disk|latency|logs?|errors?|exceptions?|deploy\w*|builds?|jenkins|containers?|health\w*|status|incidents?|security|down|slow|fail\w*|restart\w*|backups?)\b"
+
 _SIGNALS: dict[str, list[tuple[str, int]]] = {
     "deploy": [(r"\b(deploy|deploying|redeploy|re-deploy|rollout|roll out)\b", 60), (r"\b(run|build|trigger) (it|that|this|the job|the pipeline) again\b|\bagain with\b", 50)],
     "release": [(r"\b(patch release|full release|gold|full production release|production release)\b", 70), (r"\b(rollback|roll back|cherry[- ]pick)\b", 70)],
@@ -55,6 +68,11 @@ _SIGNALS: dict[str, list[tuple[str, int]]] = {
     "cost_review": [
         (_SAVE + r"[\s\S]{0,120}" + _MONEY, 90),
         (_MONEY + r"[\s\S]{0,120}" + _SAVE, 90),
+        # "usage of my VMs, storage accounts and key vaults for the last 90 days", "what did Azure cost last quarter", "forecast".
+        (_USED + r"[\s\S]{0,160}" + _MONEY + r"|" + _MONEY + r"[\s\S]{0,160}" + _USED, 90),
+        (r"(?=[\s\S]*" + _USED + r")(?=[\s\S]*" + _LONG + r")(?=[\s\S]*\b(azure|storage accounts?|key ?vaults?|vms?|virtual machines?|(all|every|our|my) resources?)\b)", 85),
+        (r"(?=[\s\S]*" + _MONEY + r")(?=[\s\S]*" + _LONG + r")", 85),
+        (_MONEY + r"[\s\S]{0,80}\b(forecast\w*|predict\w*|projection)\b|\b(forecast\w*|predict\w*|projection)\b[\s\S]{0,80}" + _MONEY, 90),
         (r"\b(right-?siz\w*|underutili[sz]ed|over-?provisioned|idle (vms?|resources|machines)|unused resources|finops)\b", 85),
     ],
     "ssh": [(r"\b(ssh|sign in to|log ?in to|connect to)\b", 70), (r"\b(docker ps|df -h|disk|free -m|uptime|inode|listening ports)\b", 45)],
@@ -65,6 +83,20 @@ _SIGNALS: dict[str, list[tuple[str, int]]] = {
 
 _NEGATED_WRITE = re.compile(r"\b(do not|don't|dont|without|never)\b[\s\S]{0,40}\b(deploy|build|start|stop|restart|release|fix)\b")
 _QUESTION = re.compile(r"^\s*(what|which|where|why|how|who|when|show|list|tell|can you tell|do you know)\b")
+
+
+def _names_a_period(low: str) -> bool:
+    """A cost or usage question about a named period. This month's plain cost stays the short cost read."""
+    if re.search(_OTHER_READ, low):
+        return False
+    cost = re.search(_MONEY, low)
+    usage = re.search(_REPORT, low) and re.search(_ESTATE, low)
+    if not cost and not usage:
+        return False
+    period, unclear = read_period(low)
+    if not period:
+        return bool(unclear)  # a date with two readings is asked about by the same planner step
+    return bool(usage) or not is_month_to_date(period)
 
 
 @dataclass
@@ -83,9 +115,22 @@ def score_intents(text: str, names_target: bool = False) -> list[IntentScore]:
                 total += points
         if total:
             scores[intent] = min(total, 100)
+    if scores.get("cost_review", 0) < 85 and _names_a_period(low):
+        scores["cost_review"] = 85
+    # Naming a deploy is not ordering one ("abort the deploy", "check why the deploy failed"): only an order counts.
+    order = deploy_order(text or "", names_target)
+    if order:
+        scores["deploy"] = max(60, scores.get("deploy", 0))
+        for other in ("containers", "jenkins_read", "operate", "remediate"):
+            if other in scores:
+                scores[other] = max(0, scores[other] - 40)
+    else:
+        scores.pop("deploy", None)
     # "restart sproutsbackend" names its target without the word container.
     if names_target and re.search(r"\b(restart|stop|start)\b", low) and not {"containers", "deploy", "release"} & set(scores):
         scores["containers"] = 50
+    if "containers" in scores and not container_order(text or ""):
+        scores["containers"] = max(0, scores["containers"] - 60)
     # A sentence that says not to deploy, or asks how deploys work, is not a write.
     asked = bool(_NEGATED_WRITE.search(low) or _QUESTION.search(low))
     if asked:
@@ -100,6 +145,10 @@ def score_intents(text: str, names_target: bool = False) -> list[IntentScore]:
         for intent in ("logs", "metrics", "health", "ssh", "azure"):
             if intent in scores:
                 scores[intent] = max(0, scores[intent] - 40)
+    # These tools read Azure only. A question about the AWS bill alone must not be answered with Azure figures.
+    if re.search(r"\b(aws|amazon|ec2|s3)\b", low) and not re.search(r"\bazure\b", low):
+        scores.pop("cost_review", None)
+        scores.pop("cost", None)
     # A savings review reads Azure, cost and usage metrics together; those words are its inputs, not separate asks.
     if scores.get("cost_review", 0) >= 85:
         for intent in ("metrics", "azure", "cost", "health", "reply", "logs"):

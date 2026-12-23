@@ -9,10 +9,15 @@ from typing import Any
 
 CATALOG: dict[str, dict[str, Any]] = {
     "azure.cost_review": {
-        "args": {"days": "int, default 90", "group": "optional Azure resource group"},
+        "args": {
+            "days": "int, how many days the period has: the period the person names; 90 days only when they name none",
+            "from": "first day as YYYY-MM-DD, only for a period that does not end yesterday (a past month, a date range): the period the person names; 90 days only when they name none",
+            "to": "last day as YYYY-MM-DD, included; always together with from",
+            "group": "optional Azure resource group",
+        },
         "required": [],
-        "returns": "Inventory, Cost Management actual cost by resource, retail prices, host CPU and memory p95, savings with a PDF.",
-        "use": "Cost reduction, savings, right-sizing, an estimate built from cost plus usage.",
+        "returns": "One deep read of every Azure resource (VMs, disks, storage accounts, key vaults, registries, IPs, everything else): usage over the days (CPU, memory, storage, traffic, calls), cost per resource, service and week, the next 30 days estimated, savings, what was missing, and a PDF.",
+        "use": "Any question about Azure usage or cost over a period: a cost or usage report, an estimate or forecast, cost per VM or service, savings, right-sizing, unused resources. It already covers usage, so add no other step for it.",
     },
     "azure.health": {
         "args": {"group": "optional Azure resource group"},
@@ -24,7 +29,7 @@ CATALOG: dict[str, dict[str, Any]] = {
         "args": {},
         "required": [],
         "returns": "This month's Azure cost so far by service.",
-        "use": "How much is Azure costing this month. Not for savings (use azure.cost_review).",
+        "use": "Only how much Azure costs so far this month. It cannot read another month: any other period, usage, estimate or savings is azure.cost_review.",
     },
     "prom.query": {
         "args": {"service": "service name", "container": "container label", "instances": "optional comma list of Prometheus hosts"},

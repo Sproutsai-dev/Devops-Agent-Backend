@@ -19,6 +19,7 @@ from langgraph.types import Command
 
 from app.decide.context import BINDING_KEYS, ChatContextStore
 from app.decide.intents import READ_INTENTS
+from app.decide.orders import container_order, deploy_order, never_deploys, release_order, split_after_order
 from app.decide.planner import WRITE_TOOLS, Planner, plan_hash, validate_steps
 from app.decide.progress import begin, doing
 from app.decide.providers import Providers, get_providers
@@ -38,7 +39,7 @@ MAX_PLAN_STEPS = 8
 # A full production release sets the tag and builds for every service, so its plan is longer than any other.
 MAX_RELEASE_STEPS = 200
 RELEASE_WORKFLOWS = frozenset({"full_production_release", "single_service_release", "patch_release", "rollback"})
-_DEAD_END = re.compile(r"could not find a service|could not settle|could not plan that question|I can't do that", re.I)
+_DEAD_END = re.compile(r"could not find a service|could not settle|could not plan that question|I can't do that|^No [^\n]* pipeline in Jenkins is named [^\n]*$", re.I)
 
 
 def needs_model_for_fast_path(slots: Slots) -> bool:
@@ -117,7 +118,8 @@ class DecisionService:
         doing("Reading the live lists of services, servers and Jenkins jobs", 6)
         providers.prefetch()  # every list is read in parallel while the words are scored
         jobs = providers.jobs().items
-        slots = extract_rules(state["question"], self.registry, jobs)
+        # "deploy X to staging and restart nginx": the second order never lends its words to the first.
+        slots = extract_rules(self._first_order(state["question"])[0], self.registry, jobs)
         live: list[dict[str, Any]] = []
         if slots.service and slots.intent in READ_INTENTS | {"other"}:
             # A read of a running container whose name only contains a registry alias is about that container.
@@ -161,6 +163,15 @@ class DecisionService:
             slots.model = "rules"  # the words settled everything; the model call is skipped to save time
         return slots.to_dict()
 
+    @staticmethod
+    def _first_order(question: str) -> tuple[str, str]:
+        """A deploy order and what the person asked after it. The rest is offered as its own plan, never dropped."""
+        text = question or ""
+        if "\n" in text or deploy_order(text, names_target=True) != "start":
+            return text, ""
+        first, rest = split_after_order(text, names_target=True)
+        return (first, "" if _NOTHING_MORE.match(rest) else rest) if rest else (text, "")
+
     def _claude_plans(self, slots: Slots) -> bool:
         """Claude decides every question. The only exception is an explicit order to run a Jenkins deploy, release or
         container action ("deploy X to staging", "restart Y"), which keeps the rules fast path: job matching, tags and
@@ -168,10 +179,14 @@ class DecisionService:
         if os.environ.get("DECIDE_PLANNER", "claude").lower() == "rules":
             return False
         fast = slots.intent in FAST_INTENTS and slots.intent_confidence == 100
+        if slots.intent == "release" and not release_order(slots.question):
+            fast = False  # "check the last production release" names a release, but it does not order one
         if os.environ.get("DECIDE_CLAUDE_FIRST", "on").lower() == "off":
             return not fast
         from app.decide.explain import asks_to_run, edits_a_file, explain_only
 
+        if slots.intent_rule == "fix_order":
+            return False  # the repair loop reads, changes one thing, checks it and plans again; one plan cannot do that
         if edits_a_file(slots.question):
             return True  # "change release_branch.sh ..." names a release, but it is not an order to run one
         return not (fast and asks_to_run(slots.question) and not explain_only(slots.question))
@@ -190,6 +205,8 @@ class DecisionService:
                 # The rules found no target or job ("could not find a service", "no job fits"). Claude answers
                 # instead, with the registry and live inventory in context, so an order never ends in a dead end.
                 outcome = None
+            elif outcome.kind == "remediate" and slots.intent_rule == "fix_order":
+                planner_kind, note = "fast_path", "an order to repair something, so the repair loop works on it"
             elif outcome.kind == "plan" or slots.intent in {"deploy", "release"}:
                 # Deploys and releases keep the rules planner: tags, jobs and never-touch checks live there.
                 planner_kind, note = ("fast_path", "exact ask with every target bound") if outcome.kind == "plan" else ("rules", "deploy and release choices come from the rules")
@@ -280,6 +297,12 @@ class DecisionService:
                     from app.decide.planner import Outcome
 
                     outcome = Outcome("reply", "explain", reply=_offline_answer(slots.question, note, excerpts))
+            elif outcome.kind == "plan" and not outcome.steps and outcome.intent in {"deploy", "release"} and never_deploys(slots.question):
+                from app.decide.planner import Outcome
+
+                # The sentence checks, stops, creates or deletes something. Whatever the model read, nothing is built.
+                outcome = Outcome("reply", "reply", reply="That does not read as an order to deploy, so nothing was started.")
+                outcome.ask = {"question": "What should I do: read the last build, stop a running one, or deploy?", "suggestions": []}
             elif outcome.kind == "plan" and not outcome.steps and outcome.intent in {"deploy", "release"}:
                 # Claude read an order to deploy or release through Jenkins. Jobs, tags and the never-touch list come
                 # from the rules planner, exactly as for a sentence that took the fast path.
@@ -310,6 +333,9 @@ class DecisionService:
         from app.decide.explain import split_order
 
         body["next_order"] = split_order((slots.question or "").split("\n\n")[0]) if explain else ""
+        if not explain and outcome.intent == "deploy":
+            rest = self._first_order(state["question"])[1]
+            body["next_order"] = rest[:1].upper() + rest[1:]
         body["sources_used"] = [f"{c['source']} part {int(c.get('part') or 0) + 1}" for c in excerpts][:10]
         return body
 
@@ -326,7 +352,9 @@ class DecisionService:
         planned = question
         base = question
         open_ask = (self.contexts.get(chat_id) or {}).get("open_ask") or {}
-        if open_ask.get("question") and _is_more_context(question):
+        if open_ask.get("question") and _is_order(question):
+            pass  # a whole order ("deploy sprouts backend") stands on its own; the open question is dropped
+        elif open_ask.get("question") and _is_more_context(question):
             # The person answered our question for more context: plan the original question with what they added.
             base = open_ask["question"]
             rounds = int(open_ask.get("rounds") or 0)
@@ -359,7 +387,8 @@ class DecisionService:
         self.graph.invoke(state, config_for(decision_id))
         return self._finish(decision_id, chat_id, planned, principal, client_turn_id, created=True)
 
-    def choose(self, chat_id: str, choice_id: str, option_id: str, principal: dict[str, Any]) -> dict[str, Any]:
+    def choose(self, chat_id: str, choice_id: str, option_id: str | list[str], principal: dict[str, Any]) -> dict[str, Any]:
+        """`option_id` is one option, or several when the card allows it."""
         found = self.store.find(DECISIONS, {"chat_id": chat_id, "choice.choice_id": choice_id}, limit=1)
         if not found:
             raise DecisionError(404, "That choice is not open in this chat.")
@@ -369,25 +398,32 @@ class DecisionService:
         if principal.get("role") != "admin" and principal.get("user_id") != decision.get("requested_by"):
             raise DecisionError(403, "Only the person who asked, or an admin, can answer this choice.")
         choice = decision.get("choice") or {}
-        option = next((o for o in choice.get("options") or [] if o.get("id") == option_id), None)
-        if option is None:
-            raise DecisionError(400, f"{option_id} is not one of the offered options.")
+        wanted = [option_id] if isinstance(option_id, str) else list(dict.fromkeys(option_id))
+        offered = {str(o.get("id")): o for o in choice.get("options") or []}
+        unknown = [one for one in wanted if one not in offered]
+        if unknown or not wanted:
+            raise DecisionError(400, f"{', '.join(unknown)} is not one of the offered options." if unknown else "Pick at least one option.")
+        if len(wanted) > 1 and not choice.get("multi"):
+            raise DecisionError(400, "This question takes one option.")
+        picked = [option for one, option in offered.items() if one in wanted]
+        name = ", ".join(option["name"] for option in picked)
         # Only the version that won the claim resumes the graph, so two clicks never run two plans.
         if not self.store.claim(DECISIONS, decision["id"], {"status": "awaiting_choice", "choice.choice_id": choice_id}, {"status": "resuming"}):
             raise DecisionError(409, "That choice was already answered.")
-        answer = {"kind": choice.get("kind"), "name": option["name"], "extra": option.get("extra") or {}}
+        answer = {"kind": choice.get("pin") or choice.get("kind"), "name": name, "extra": _picked_extra(picked)}
         try:
             from app.decide import memory
 
-            memory.record(self.store, str(choice.get("kind") or ""), decision.get("question", ""), option["name"], principal.get("user_id", ""))
+            for option in picked:
+                memory.record(self.store, str(choice.get("kind") or ""), decision.get("question", ""), option["name"], principal.get("user_id", ""))
         except Exception as exc:  # memory only ranks future choices; it never blocks this one
             logger.info("choice memory not saved error=%s", type(exc).__name__)
         from app.agentic import chat_learning
 
-        chat_learning.add_signal(self.store, decision["id"], "choice_picked", by=principal.get("user_id", ""), note=f"{choice.get('kind')}: {option['name']}", source="choice")
+        chat_learning.add_signal(self.store, decision["id"], "choice_picked", by=principal.get("user_id", ""), note=f"{choice.get('kind')}: {name}", source="choice")
         begin(chat_id, f"choice:{choice_id}")
         self.graph.invoke(Command(resume=answer), config_for(decision["id"]))
-        answered = list(decision.get("answers") or []) + [{"choice_id": choice_id, "kind": choice.get("kind"), "option": option["name"], "by": principal.get("user_id", ""), "at": now_iso()}]
+        answered = list(decision.get("answers") or []) + [{"choice_id": choice_id, "kind": choice.get("kind"), "option": name, "by": principal.get("user_id", ""), "at": now_iso()}]
         return self._finish(decision["id"], chat_id, decision.get("question", ""), principal, decision.get("client_turn_id", ""), created=False, answers=answered, requested_by=decision.get("requested_by"))
 
     def cancel_choice(self, chat_id: str, choice_id: str, principal: dict[str, Any]) -> dict[str, Any]:
@@ -603,6 +639,10 @@ class DecisionService:
         return saved
 
 
+# What the run does by itself after a deploy, so it is not a second order.
+_NOTHING_MORE = re.compile(
+    r"^(?:let me know|tell me|notify me|report|confirm|wait|monitor|watch|make sure|ensure|check|verify|test)\b(?!.*\b(?:logs?|metrics?|errors?|cost|disk|cpu|memory)\b)[^,;]{0,60}$", re.I
+)
 ANSWER_CACHE_SECONDS = float(os.environ.get("DECIDE_ANSWER_CACHE_SECONDS", "600"))
 _CREATE_PIPELINE = re.compile(r"\b(create|new|add|set ?up|make)\b[\s\S]{0,40}\b(jenkins|pipeline|job)s?\b", re.I)
 
@@ -669,6 +709,19 @@ def _offline_answer(question: str, why: str, excerpts: list[dict[str, Any]]) -> 
     return "\n".join(lines)
 
 
+def _picked_extra(picked: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the planner needs from the picked options. Several picks are joined: every job, container and owner."""
+    if len(picked) == 1:
+        return dict(picked[0].get("extra") or {})
+    extra: dict[str, Any] = {"picked": [option["name"] for option in picked], "services": {}}
+    for option in picked:
+        own = option.get("extra") or {}
+        for key in ("jobs", "targets"):
+            extra[key] = list(dict.fromkeys([*extra.get(key, []), *(own.get(key) or [option["name"]])]))
+        extra["services"].update(own.get("services") or {})
+    return extra
+
+
 def _strip(doc: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in (doc or {}).items() if k not in {"_id", "version", "created_at", "updated_at"}}
 
@@ -713,11 +766,22 @@ def _context_ask(slots, providers, registry) -> dict:
     close: list[str] = []
     for w in words:
         close += difflib.get_close_matches(w, names, n=3, cutoff=0.6)
-    close = list(dict.fromkeys(close))[:4] or names[:4]
+    close = list(dict.fromkeys(close))[:4]  # only names that look like what was typed; none is better than unrelated ones
+    if slots.intent == "deploy":
+        return {"question": "Which pipeline do you mean? Name the service as Jenkins spells it, and the environment.", "suggestions": []}
     return {
         "question": "Which service, container or server do you mean? Add the name as it is deployed, or any detail you have (environment, time, error).",
         "suggestions": close,
     }
+
+
+def _is_order(text: str) -> bool:
+    """A complete order with its own target. Joined to the open question, its words would be read together with the old ones."""
+    from app.decide.names import name_words
+
+    if deploy_order(text, names_target=True) or release_order(text):
+        return bool(name_words(text)) or deploy_order(text, names_target=True) == "stop"
+    return container_order(text) and len((text or "").split()) >= 2
 
 
 def _is_more_context(text: str) -> bool:

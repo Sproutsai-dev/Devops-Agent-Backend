@@ -69,7 +69,7 @@ def checks_for(step: dict[str, Any]) -> list[dict[str, Any]]:
         if step.get("job") and tag:
             checks.append(_check(f"{step.get('job')} holds TAG={tag}", "jenkins.read_config", {"job": str(step.get("job"))}, "contains", job=str(step.get("job")), expect=tag))
     elif tool == "vm.containers":
-        action = args.get("action", "stop")
+        action = args.get("action") or "restart"
         for target in [t.strip() for t in (args.get("targets") or service).split("||") if t.strip()][:3]:
             checks.append(_check(f"{target} is {'stopped' if action == 'stop' else 'running'}", "vm.status", {"service": target, "machine": machine}, "stopped" if action == "stop" else "running"))
         if action != "stop" and service:
@@ -172,6 +172,12 @@ def evaluate(check: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     if expected and expected not in text:
         return {"ok": False, "detail": f"expected {expected!r}; got: {first}"}
     return {"ok": True, "detail": first}
+
+
+def shows_working(tool: str, result: dict[str, Any]) -> bool:
+    """False when a read that answered says that the thing it read is down."""
+    kind = {"vm.status": "running", "obs.service_health": "health"}.get(tool)
+    return kind is None or evaluate({"kind": kind}, result)["ok"] is not False
 
 
 def error_count(text: str) -> Optional[int]:

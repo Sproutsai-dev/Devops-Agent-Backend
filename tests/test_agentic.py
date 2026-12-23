@@ -137,7 +137,7 @@ def test_one_change_per_round_then_replan_with_the_result(store):
 
 def test_a_change_without_a_grant_never_runs(store):
     console = Console(store)
-    step = {"tool": "vm.containers", "args": {"machine": "m", "action": "restart", "targets": "svc"}, "tier": "T1"}
+    step = {"tool": "vm.containers", "args": {"machine": "sprouts-prod-app", "action": "restart", "targets": "svc"}, "tier": "T1"}
     assert console(step, {"grant": ""})["ok"] is False
     gid = grants.issue(store, "FX-1", step, "admin-1")
     changed = {**step, "args": {**step["args"], "targets": "other"}}
@@ -148,7 +148,7 @@ def test_a_change_without_a_grant_never_runs(store):
 
 def test_abort_withdraws_unused_grants(store):
     console = Console(store)
-    restart = {"tool": "vm.containers", "args": {"machine": "m", "action": "restart", "targets": "svc"}}
+    restart = {"tool": "vm.containers", "args": {"machine": "sprouts-prod-app", "action": "restart", "targets": "svc"}}
     model = FakeModel([{"cause": "x", "confidence": 95, "steps": [restart]}])
     fixes = loops(store, console, model)
     doc = fixes.start("c1", {"id": "D2", "constraints": {"failure": failure()}}, ADMIN)
@@ -163,7 +163,7 @@ def test_refused_tools_and_cloud_changes_stop_the_loop(store):
     console = Console(store)
     model = FakeModel([{"cause": "x", "confidence": 99, "steps": [
         {"tool": "aws.call", "args": {"service": "ec2", "operation": "terminate_instances", "params": "{}"}},
-        {"tool": "vm.ssh", "args": {"machine": "m", "command": "rm -rf / ; echo"}},
+        {"tool": "vm.ssh", "args": {"machine": "sprouts-prod-app", "command": "rm -rf / ; echo"}},
     ]}])
     fixes = loops(store, console, model)
     doc = fixes.start("c1", {"id": "D3", "constraints": {"failure": failure()}}, ADMIN)
@@ -188,10 +188,10 @@ def test_deploy_self_checks_include_health_and_digest():
 @pytest.mark.parametrize(
     "step,kind",
     [
-        ({"tool": "nginx.site", "tier": "T1", "args": {"machine": "m", "server_name": "a.example.com"}}, "nginx"),
+        ({"tool": "nginx.site", "tier": "T1", "args": {"machine": "sprouts-prod-app", "server_name": "a.example.com"}}, "nginx"),
         ({"tool": "aws.route53_record", "tier": "T1", "args": {"name": "a.example.com", "value": "1.2.3.4"}}, "ok"),
         ({"tool": "vm.certbot", "tier": "T1", "args": {"domain": "a.example.com"}}, "ok"),
-        ({"tool": "vm.cron", "tier": "T1", "args": {"machine": "m", "name": "backup", "user": "root"}}, "contains"),
+        ({"tool": "vm.cron", "tier": "T1", "args": {"machine": "sprouts-prod-app", "name": "backup", "user": "root"}}, "contains"),
         ({"tool": "jenkins.set_tag", "tier": "T1", "job": "prod/api", "args": {"TAG": "1.2.3"}}, "contains"),
         ({"tool": "az.call", "tier": "T1", "args": {"command": "az vm create -g rg -n vm1 --image Ubuntu2204"}}, "ok"),
     ],
@@ -211,7 +211,7 @@ def test_verdict_failed_beats_unknown():
 def test_a_failed_self_check_means_not_fixed(store, monkeypatch):
     monkeypatch.setenv("DECIDE_ADMIN_WRITES_NEED_APPROVAL", "off")
     console = Console(store, healthy=False)
-    restart = {"tool": "vm.containers", "args": {"machine": "m", "action": "restart", "targets": "svc", "service": "svc"}}
+    restart = {"tool": "vm.containers", "args": {"machine": "sprouts-prod-app", "action": "restart", "targets": "svc", "service": "svc"}}
     model = FakeModel([{"cause": "x", "confidence": 95, "steps": [restart]}, {"cause": "x", "confidence": 95, "steps": [restart]}, {"cause": "x", "confidence": 95, "steps": []}])
     console_status = {"n": 0}
 
@@ -294,7 +294,7 @@ def test_judge_needs_consecutive_readings():
 def test_loop_deploy_is_watched_before_it_counts_as_fixed(store, monkeypatch):
     monkeypatch.setenv("DECIDE_ADMIN_WRITES_NEED_APPROVAL", "off")
     console = Console(store, errors=[2, 3, 2, 3], digest=D0)
-    deploy = {"tool": "jenkins.build", "job": "prod/api", "args": {"service": "api", "digest": D1, "repo": "api", "pinned_tag": "GOLD"}, "confidence": 95}
+    deploy = {"tool": "jenkins.build", "job": "production/SproutsBackend-Prod-Deploy", "args": {"service": "api", "digest": D1, "repo": "api", "pinned_tag": "GOLD"}, "confidence": 95}
     model = FakeModel([{"cause": "old image", "confidence": 95, "steps": [deploy]}])
     fixes = loops(store, console, model)
     doc = fixes.start("c1", {"id": "D5", "constraints": {"failure": {**failure(), "service": "api"}, "service": "api"}}, ADMIN)
@@ -308,8 +308,8 @@ def test_loop_deploy_is_watched_before_it_counts_as_fixed(store, monkeypatch):
 
 def test_lessons_are_recalled_and_shape_the_next_plan(store):
     incident = {"kind": "alert", "alertname": "HighErrorRate", "service": "api"}
-    restart = {"tool": "vm.containers", "args": {"machine": "m", "action": "restart", "targets": "api"}}
-    clear = {"tool": "vm.ssh", "args": {"machine": "m", "command": "docker restart redis"}}
+    restart = {"tool": "vm.containers", "args": {"machine": "sprouts-prod-app", "action": "restart", "targets": "api"}}
+    clear = {"tool": "vm.ssh", "args": {"machine": "sprouts-prod-app", "command": "docker restart redis"}}
     for _ in range(2):
         learning.record(store, incident, [{**restart, "ok": False, "error": "still failing"}, {**clear, "ok": True}], "fixed", cause="redis connection pool exhausted")
     found = learning.recall(store, incident)
@@ -325,7 +325,7 @@ def test_lessons_are_recalled_and_shape_the_next_plan(store):
 
 def test_an_action_that_kept_failing_is_reviewed_first(store):
     incident = {"kind": "alert", "alertname": "Down", "service": "svc"}
-    restart = {"tool": "vm.containers", "args": {"machine": "m", "action": "restart", "targets": "svc"}}
+    restart = {"tool": "vm.containers", "args": {"machine": "sprouts-prod-app", "action": "restart", "targets": "svc"}}
     learning.record(store, incident, [{**restart, "ok": False}], "stopped")
     learning.record(store, incident, [{**restart, "ok": False}], "stopped")
     console = Console(store)

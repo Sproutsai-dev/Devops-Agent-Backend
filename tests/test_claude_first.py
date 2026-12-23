@@ -156,10 +156,25 @@ def test_order_naming_no_known_service_goes_to_claude_not_a_dead_end(make):
 def test_claude_reads_a_jenkins_release_order_and_the_rules_build_it(make):
     order = PlanOut(intent="deploy", kind="plan", steps=[], reasoning="an order to deploy one service")
     model = FakeModel([order])
-    d = make(model).decide("k21", "push sprouts frontend out to staging please", ADMIN)
+    d = make(model).decide("k21", "get sprouts frontend out to staging please", ADMIN)
     assert d["planner"] == "claude+rules"
     assert d["kind"] in {"plan", "delegate", "choice", "reply"}
     assert not (d["kind"] == "reply" and "could not find a service" in d["reply"])
+
+
+def test_claude_cannot_turn_a_check_into_a_deploy(make):
+    order = PlanOut(intent="deploy", kind="plan", steps=[], reasoning="deploy")
+    for n, question in enumerate(["check why the sprouts backend dev deploy failed", "delete the sprouts backend dev deploy job", "disable the sprouts backend deploy pipeline"]):
+        d = make(FakeModel([order, order, order])).decide(f"k3{n}", question, ADMIN)
+        assert not d["steps"] and d["kind"] == "reply", (question, d["kind"])
+
+
+def test_a_repair_order_goes_to_the_repair_loop(make):
+    d = make(FakeModel([])).decide("k40", "debug the sprouts backend on sprouts-prod-app and fix it", ADMIN)
+    assert d["kind"] == "remediate" and d["constraints"]["machine"] == "sprouts-prod-app"
+    # A change to a file is planned as that change, by Claude.
+    d = make(FakeModel([_reply("ok")])).decide("k41", "fix the typo in /etc/nginx/nginx.conf on sprouts-prod-app", ADMIN)
+    assert d["kind"] == "reply"
 
 
 def test_an_explanation_never_becomes_a_jenkins_order(make):

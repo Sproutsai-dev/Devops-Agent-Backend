@@ -98,8 +98,11 @@ class Remediations:
     def start(self, chat_id: str, decision: dict[str, Any], principal: dict[str, Any]) -> dict[str, Any]:
         """A fix asked for in the chat ("fix it" after a failure)."""
         constraints = decision.get("constraints") or {}
+        failure = constraints.get("failure") or {}
+        machine, job = str(constraints.get("machine") or ""), str(constraints.get("job") or "")
         return self._begin(
             "FX",
+            incident={**failure, "service": constraints.get("service", ""), **({"machine": machine} if machine else {}), **({"job": job, "system": "jenkins"} if job else {})} if machine or job else None,
             mode="fix",
             chat_id=chat_id,
             decision_id=decision.get("id", ""),

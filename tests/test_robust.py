@@ -229,6 +229,13 @@ def test_ssh_tier_rules(command, tier):
         ("how can we reduce our azure bill", "90"),
         ("find underutilized vms over the last 30 days", "30"),
         ("cost saving recommendations for the last 3 months", "90"),
+        ("check my last 90 days usage of my vm and then provide a cost estimation report", "90"),
+        ("check usage of all my storage accounts, vms, key vaults and every other resource for the last 90 days", "90"),
+        ("give me a 90-day azure usage and cost report", "90"),
+        ("what did azure cost us over the past quarter", "90"),
+        ("how much did we spend on azure in the last six months", "180"),
+        ("forecast our azure bill", "90"),
+        ("vm usage and cost for the last 6 weeks", "42"),
     ],
 )
 def test_cost_review_is_one_read(question, days):
@@ -241,6 +248,13 @@ def test_cost_review_is_one_read(question, days):
     assert d["needs_approval"] is False
 
 
+def test_aws_cost_is_never_answered_with_azure_figures():
+    for question in ("reduce our aws bill", "aws cost for the last 90 days", "ec2 usage and cost last month"):
+        assert decide_intent(question).intent not in {"cost", "cost_review"}
+
+
 def test_plain_cost_and_metrics_questions_keep_their_intents():
+    assert decide_intent("cpu usage of sprouts-prod for the last 2 days").intent == "metrics"
+    assert decide_intent("memory usage of the test vm today").intent == "metrics"
     assert decide_intent("what is the azure cost this month").intent == "cost"
     assert decide_intent("show cpu and memory for sprouts backend").intent == "metrics"

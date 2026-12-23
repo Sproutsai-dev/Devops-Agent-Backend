@@ -69,7 +69,9 @@ class DecideIn(BaseModel):
 
 
 class ChooseIn(BaseModel):
-    option_id: str
+    option_id: str = ""
+    # Several options submitted together, on a card that allows it.
+    option_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
 class StepsIn(BaseModel):
@@ -281,7 +283,7 @@ def build_router(prefix: str, current_principal: Callable[..., Principal]) -> AP
     @router.post("/chats/{chat_id}/choices/{choice_id}")
     def choose(chat_id: str, choice_id: str, body: ChooseIn, principal: Principal = Depends(current_principal)):
         try:
-            decision = get_service().choose(chat_id, choice_id, body.option_id, _who(principal))
+            decision = get_service().choose(chat_id, choice_id, body.option_ids or body.option_id, _who(principal))
         except DecisionError as exc:
             raise _fail(exc)
         return _with_remediation(decision, principal)

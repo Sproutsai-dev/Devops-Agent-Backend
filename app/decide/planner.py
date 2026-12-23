@@ -10,13 +10,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from app.decide.context import binding_is_fresh
 from app.decide.intents import LABELS, READ_INTENTS, WRITE_INTENTS
-from app.decide.jenkins import env_of, never_touch, resolve_job
+from app.decide.jenkins import env_of, fits, in_software_stack, never_touch, resolve_job
+from app.decide.names import name_words, own_words, owner_of
+from app.decide.orders import deploy_order, names_everything, waits_for
+from app.decide.period import DEFAULT_DAYS, is_month_to_date, period_args, read_period
+from app.decide.pipelines import Target, named_targets
 from app.decide.providers import Providers
 from app.decide.rules import Candidate, Resolution, resolve
 from app.decide.slots import Slots
@@ -25,7 +29,7 @@ from app.registry.schema import LokiLabels, Service, ServiceRegistry
 
 # Tools each intent may use. A delegated plan is checked against this list before it runs.
 TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
-    "deploy": frozenset({"jenkins.set_tag", "jenkins.build", "obs.verify_release"}),
+    "deploy": frozenset({"jenkins.set_tag", "jenkins.build", "jenkins.stop_build", "obs.verify_release"}),
     # acr.promote_gold: a single-service full release tags the chosen image digest GOLD and pushes it before the prod deploy.
     # vm.run_script: a full production release runs release_branch.sh and azure-release.sh on the release server.
     "release": frozenset({"acr.promote_gold", "vm.run_script", "jenkins.set_tag", "jenkins.build", "obs.verify_release", "release.branch", "plan.hold"}),
@@ -52,7 +56,7 @@ TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
 
 WRITE_TOOLS = frozenset(
     {"acr.promote_gold", "vm.run_script", "jenkins.set_tag", "jenkins.build", "vm.containers", "vm.clone", "vm.replay", "obs.verify_release",
-     "vm.write_file", "vm.edit_file", "vm.cron", "nginx.site", "vm.certbot", "aws.route53_record", "jenkins.create_job", "jenkins.delete_job"}
+     "vm.write_file", "vm.edit_file", "vm.cron", "nginx.site", "vm.certbot", "aws.route53_record", "jenkins.create_job", "jenkins.delete_job", "jenkins.stop_build"}
 )
 # Tools whose tier depends on the call: aws.call is a read for list/describe/get and a change otherwise.
 CALL_TIER_TOOLS = frozenset({"aws.call", "az.call"})
@@ -134,6 +138,17 @@ class Outcome:
         }
 
 
+# Choices where the person may pick several options and submit them together. Every other target is one per plan.
+SEVERAL_BY_INTENT: dict[str, tuple[str, ...]] = {"deploy": ("jenkins_job", "service"), "containers": ("container",)}
+MAX_DEPLOY_OPTIONS = 8
+MAX_LISTED_PIPELINES = 60
+_OTHER_PLACE = re.compile(r"\b(?:to|on|in|into|for)\s+(?:the\s+)?(demo|uat|qa|sandbox|beta|canary|sit|perf|load ?test)\b(?:\s+(?:env\w*|server|cluster))?|\b(uat|qa|demo)$", re.I)
+_LOOSE_TAG = re.compile(r"\b(?:with |using |at )?(?:the )?(?:image )?(?:tag|version)\s*[:=]?\s*(v?\d[\w.-]*)", re.I)
+_BRANCH = re.compile(r"\bbranch\s*[:=]?\s+(?!(?:to|on|in|for|and|with|please|now|staging|dev|prod|is|of)\b)([\w][\w./-]*)|\b(?:from|on|of|using|with)\s+(?:the\s+)?([\w][\w./-]*)\s+branch\b", re.I)
+_NOT_ON_A_SERVER = re.compile(r"\b(?:azure|aws|route ?53|dns|jenkins|pipeline|resource group|storage account|s3|key ?vault)\b|\b(?:create|new|provision|launch)\b[^.]{0,30}\b(?:vm|server|machine|instance)\b", re.I)
+_EVERYTHING_WORDS = re.compile(r"\beverything\b", re.I)
+
+
 class _Stop(Exception):
     def __init__(self, outcome: Outcome) -> None:
         self.outcome = outcome
@@ -178,16 +193,20 @@ class Planner:
             return None
         return (self.context.get("bindings") or {}).get(key)
 
-    def _pinned(self, kind: str) -> Optional[Resolution]:
+    def _pinned(self, kind: str, several: bool = False) -> Optional[Resolution]:
         pin = self.pinned.get(kind)
         if not pin:
             return None
+        if len((pin.get("extra") or {}).get("picked") or []) > 1 and not several:
+            return None  # several were picked, and this question works on one target only: ask again
         chosen = Candidate(pin["name"], 100, "chosen by you", {"chosen": 100}, pin.get("extra") or {})
         return Resolution(kind, "pick", 100, "chosen_by_user", chosen, [chosen])
 
-    def _settle(self, res: Resolution, intent: str, label: str = "") -> Candidate:
-        """Record a resolution. Not certain -> choice card; nothing matched -> reply. Both stop the plan."""
-        pinned = self._pinned(res.kind)
+    def _settle(self, res: Resolution, intent: str, label: str = "", pin: str = "") -> Candidate:
+        """Record a resolution. Not certain -> choice card; nothing matched -> reply. Both stop the plan.
+        `pin` names the answer when one plan asks the same kind of question for several services."""
+        several = res.kind in SEVERAL_BY_INTENT.get(intent, ())
+        pinned = self._pinned(pin or res.kind, several)
         if pinned is not None:
             res = pinned
         else:
@@ -208,6 +227,8 @@ class Planner:
                         "question": label or QUESTIONS.get(res.kind, f"Which {res.kind}?"),
                         "reason": res.reason or _rule_text(res),
                         "options": res.options(4 if res.kind in {"jenkins_job", "tag", "intent"} else 3),
+                        **({"multi": True} if several else {}),
+                        **({"pin": pin} if pin else {}),
                     },
                 )
             )
@@ -314,46 +335,216 @@ class Planner:
         if listing.error and not jobs:
             return Outcome("reply", intent, reply=f"Jenkins jobs could not be listed, so nothing was planned. {listing.error}")
         pinned_job = self.pinned.get("jenkins_job")
+        order = deploy_order(slots.question, names_target=True)
+        if order != "stop" and not pinned_job:
+            self._check_order(intent, jobs)
+        if order == "stop" and not pinned_job and not name_words(slots.question):
+            slots.refers_job = True  # "stop the build" is about the pipeline this chat worked on
+            if not self._bound("job"):
+                ask = {"question": "Which pipeline's build should I stop? Name the service and the environment.", "suggestions": []}
+                return Outcome("reply", intent, reply="No build was started in this chat, so nothing was stopped.", ask=ask)
+        named = named_targets(slots, self.registry, jobs)
+        picked_services = ((self.pinned.get("service") or {}).get("extra") or {}).get("picked") or []
+        if len(picked_services) > 1:
+            named = [Target(name, replace(slots, service=name if name in self.registry.services else "", service_candidates=[])) for name in picked_services]
+        if len(named) == 1:
+            # "sprouts backend, not sprouts frontend": one target is left, read from its own part of the sentence.
+            slots = self.slots = named[0].slots
+        if len(named) > 1 and not pinned_job:
+            found = self._settle_targets(named, jobs, intent)
+            return self._stop_steps(found) if order == "stop" else self._deploy_steps(intent, found, named)
+        bound_job = self._bound("job")
+        if bound_job and not pinned_job and not slots.job_mention and (slots.refers_job or slots.refers_service) and not name_words(slots.question):
+            carried = self._same_service_elsewhere(bound_job)
+            if len(carried) > 1:
+                return self._deploy_steps(intent, self._settle_targets(carried, jobs, intent), carried)
+            if carried:
+                slots = self.slots = carried[0].slots
+        res = resolve_job(replace(slots), jobs, self.registry, bound_job, listing.error)
         service: Optional[Service] = None
-        if not (slots.job_mention or pinned_job or (slots.refers_job and self._bound("job"))):
+        # A pipeline the words name needs no service first: services.yaml does not list all of them.
+        if not (slots.job_mention or pinned_job or res.candidates or res.certain or (slots.refers_job and bound_job)) and not (
+            slots.service in self.registry.services or name_words(slots.question)
+        ):
             service = self._service(intent)
         elif slots.service:
             service = self.registry.services.get(slots.service)
-        bound_job = self._bound("job")
         res = resolve_job(slots, jobs, self.registry, bound_job, listing.error)
         chosen = self._settle(res, intent)
         targets = list(chosen.extra.get("jobs") or [chosen.name])
         if self.resolutions[-1].rule == "bound" and bound_job and bound_job.get("jobs"):
             targets = list(bound_job["jobs"])
-        for job in targets:
+        owners = {job: _owner(self.registry, job, service, chosen.extra) for job in targets}
+        if order == "stop":
+            return self._stop_steps([(job, owners.get(job, "")) for job in targets], jobs)
+        return self._deploy_steps(intent, [(job, owners.get(job, "")) for job in targets], named)
+
+    def _check_order(self, intent: str, jobs: list[str]) -> None:
+        """What an order says beside its target. A deploy starts as soon as it is planned, so a part that cannot be
+        followed is asked about first, never dropped."""
+        text = self.slots.question
+
+        def ask(reply: str, question: str, suggestions: list[str]) -> None:
+            raise _Stop(Outcome("reply", intent, resolutions=list(self.resolutions), reply=reply, ask={"question": question, "suggestions": suggestions}))
+
+        later, order = waits_for(text)
+        if later:
+            ask(
+                f"I can only start a deploy now. I cannot hold it for \"{later}\", so nothing was started.",
+                "Should it start now, or will you ask again when it is time?",
+                [order] if order else [],
+            )
+        known = {w for job in jobs for w in re.findall(r"[a-z0-9]+", job.lower())}
+        place = _OTHER_PLACE.search(text)
+        if place and self.slots.env == "none" and (place.group(1) or place.group(2)).lower() not in known:
+            word = place.group(1) or place.group(2)
+            start = _tidy_space(text[: place.start()] + text[place.end() :])
+            ask(f"Jenkins has no {word} pipelines, so nothing was started.", "Which environment do you mean?", [f"{start} to staging", f"{start} to prod"])
+        tag = _LOOSE_TAG.search(text)
+        if tag and not self.slots.tag:
+            start = _tidy_space(text[: tag.start()] + text[tag.end() :])
+            ask(
+                f"{tag.group(1)!r} is not an image tag like 0.01.29.01, so nothing was started.",
+                "Which tag should be deployed?",
+                [start],
+            )
+        if names_everything(text) and not name_words(_EVERYTHING_WORDS.sub(" ", text)):
+            if self.slots.env in {"prod", "cp_prod", "preprod"}:
+                ask(
+                    "Every service goes to production together only through the full production release. Nothing was started.",
+                    "Should I start the full production release, or deploy single services?",
+                    ["Perform a full production release"],
+                )
+            self._pick_pipelines(intent, jobs, "These are the staging pipelines of the software-stack view. Tick the ones to run.")
+        vague = re.search(r"\bthe\s+(?:new|old|other|second|first|right|correct|previous)\s+one\b", text, re.I)
+        if vague and not name_words(text) and not self.slots.job_mention:
+            ask("", f"Which pipeline do you mean by \"{vague.group(0)}\"? Name the service and the environment.", [])
+        if not name_words(text) and not (self.slots.service or self.slots.job_mention or self.slots.refers_job or self.slots.live_service or self._bound("service")):
+            if self.slots.env in {"prod", "cp_prod", "preprod"}:
+                rows = [Candidate(j, 50, "a production pipeline") for j in jobs if env_of(j) == self.slots.env and not never_touch(j)]
+                self._pick_pipelines(intent, jobs, "The order names no service.", rows)
+            self._pick_pipelines(intent, jobs, "The order names no service. These are the staging pipelines of the software-stack view.")
+
+    def _same_service_elsewhere(self, bound_job: dict[str, Any]) -> list[Target]:
+        """ "deploy it to prod" after a staging deploy: the same services, in the environment the order names."""
+        env = self.slots.env
+        earlier = [str(j) for j in bound_job.get("jobs") or [bound_job.get("value")] if j]
+        if env == "none" or not earlier or all(fits(job, env)[0] for job in earlier):
+            return []
+        found: list[Target] = []
+        for job in earlier:
+            words = " ".join(own_words(job))
+            owner = owner_of(job, self.registry)
+            question = f"{self.slots.question} ({words})"
+            found.append(Target(words, replace(self.slots, question=question, service=owner.name if owner else "", refers_job=False, refers_service=False)))
+        return found
+
+    def _pick_pipelines(self, intent: str, jobs: list[str], reason: str, rows: Optional[list[Candidate]] = None) -> None:
+        rows = rows if rows is not None else [Candidate(j, 50, "a staging pipeline") for j in jobs if in_software_stack(j) and env_of(j) in {"dev", "staging"} and not never_touch(j)]
+        if not rows:
+            return
+        for row in rows:
+            owner = owner_of(row.name, self.registry)
+            row.extra = {"services": {row.name: owner.name if owner else ""}}
+        asked = Resolution("jenkins_job", "ask", 60, "no_target_named", None, sorted(rows, key=lambda c: c.name), reason=reason)
+        choice = {"kind": "jenkins_job", "question": "Which Jenkins jobs should run?", "reason": reason, "options": asked.options(MAX_LISTED_PIPELINES), "multi": True}
+        raise _Stop(Outcome("choice", intent, resolutions=[*self.resolutions, asked], choice=choice))
+
+    def _stop_steps(self, targets: list[tuple[str, str]], jobs: Optional[list[str]] = None) -> list[dict[str, Any]] | Outcome:
+        """Stop the running build of each pipeline. Nothing is built and nothing on a server changes. When the order
+        names no environment, the console looks at the staging and production pipelines and stops the one that runs."""
+        for job, _ in targets:
+            if never_touch(job):
+                return Outcome("refused", "deploy", reply=f"{job} is on the never-touch list. The agent does not stop it.")
+        self._bind("job", targets[0][0], self.resolutions[-1].rule, env=env_of(targets[0][0]), jobs=[job for job, _ in targets])
+        also: dict[str, list[str]] = {}
+        if len(targets) == 1 and jobs and self.slots.env == "none" and not self.slots.job_mention:
+            live = resolve_job(replace(self.slots, env="prod"), jobs, self.registry)
+            also[targets[0][0]] = [c.name for c in live.candidates if c.score >= 50 and c.name in jobs and not never_touch(c.name)]
+        return [{"tool": "jenkins.stop_build", "tier": "T1", "job": job, "args": {"job": job, "service": owner, "running": "yes", **({"also": "||".join(also[job])} if also.get(job) else {})}} for job, owner in dict(targets).items()]
+
+    def _settle_targets(self, named: list[Target], jobs: list[str], intent: str) -> list[tuple[str, str]]:
+        """One pipeline for each target the order names. When any of them is unsure, one card lists them all, with
+        the sure ones already ticked."""
+        from app.decide.memory import apply as remember
+
+        found = [(t, remember(self.memory, resolve_job(t.slots, jobs, self.registry), t.slots.question)) for t in named]
+        if all(res.certain for _, res in found):
+            self.resolutions += [res for _, res in found]
+            return [(res.chosen.name, _owner(self.registry, res.chosen.name, self.registry.services.get(t.slots.service), res.chosen.extra)) for t, res in found]  # type: ignore[union-attr]
+        options: dict[str, Candidate] = {}
+        ticked: set[str] = set()
+        room = max(1, MAX_DEPLOY_OPTIONS // len(found))
+        for t, res in found:
+            for cand in [res.chosen] if res.certain else res.candidates[:room]:
+                if cand is None or cand.name in options:
+                    continue
+                service = self.registry.services.get(t.slots.service)
+                owners = {job: _owner(self.registry, job, service, cand.extra) for job in cand.extra.get("jobs") or [cand.name]}
+                options[cand.name] = replace(cand, why=f"{t.label}: {cand.why}", extra={**cand.extra, "services": owners})
+                if res.certain:
+                    ticked.add(cand.name)
+        missing = [t.label for t, res in found if res.outcome == "none"]
+        unsure = [t.label for t, res in found if res.outcome == "ask"]
+        reason = " ".join(
+            part
+            for part in (
+                f"No Jenkins pipeline fits {_and(missing)}." if missing else "",
+                f"More than one pipeline could be meant for {_and(unsure)}." if unsure else "",
+            )
+            if part
+        )
+        if not options:
+            left_out = "".join(f"\n- {row['name']}: {row['reason']}" for _, res in found for row in res.filtered_out[:3])
+            raise _Stop(Outcome("reply", intent, resolutions=[*self.resolutions, *[r for _, r in found]], reply=reason + (f"\nLeft out:{left_out}" if left_out else "")))
+        asked = Resolution("jenkins_job", "ask", 69, "several_targets", None, list(options.values()), reason=reason)
+        rows = [{**row, **({"checked": True} if row["name"] in ticked else {})} for row in asked.options(MAX_DEPLOY_OPTIONS)]
+        choice = {"kind": "jenkins_job", "question": "Which Jenkins jobs should run?", "reason": reason, "options": rows, "multi": True}
+        raise _Stop(Outcome("choice", intent, resolutions=[*self.resolutions, asked], choice=choice))
+
+    def _deploy_steps(self, intent: str, targets: list[tuple[str, str]], named: list[Target]) -> list[dict[str, Any]] | Outcome:
+        """Builds for every pipeline, then one check for each service. Each service gets its own tag."""
+        slots = self.slots
+        targets = list(dict(targets).items())
+        for job, _ in targets:
             if never_touch(job):
                 return Outcome("refused", intent, reply=f"{job} is on the never-touch list. The agent does not run it.")
-        env = env_of(targets[0])
-        if service is None:
-            service = _service_for_job(self.registry, targets[0])
-        self._bind("job", targets[0], self.resolutions[-1].rule, env=env, jobs=targets)
-        if service is not None:
-            self.slots.service = service.name
-            self._bind("service", service.name, "job_owner")
-
-        tag = ""
-        keep = False
-        if env in PROD_ENVS or slots.tag or slots.refers_tag:
-            tag_res = resolve_tag(slots, service, lambda repo: _raise_on_error(self.providers.tags(repo)), self._bound("tag"))
-            picked = self._settle(tag_res, intent)
-            keep = bool(picked.extra.get("keep_job_tag"))
-            tag = "" if keep else picked.name
-            if tag:
-                self._bind("tag", tag, self.resolutions[-1].rule)
-        name = service.name if service else ""
+        jobs = [job for job, _ in targets]
+        self._bind("job", jobs[0], self.resolutions[-1].rule, env=env_of(jobs[0]), jobs=jobs)
+        rows = [(job, self.registry.services.get(owner) or _service_for_job(self.registry, job)) for job, owner in targets]
+        services = {svc.name: svc for _, svc in rows if svc is not None}
+        if services:
+            first = next(iter(services))
+            self.slots.service = first
+            self._bind("service", first, "job_owner")
+        asked_tags = {t.slots.service: t.slots.tag for t in named if t.slots.service}
+        tags: dict[tuple[str, bool], str] = {}
+        asked_branch = _BRANCH.search(slots.question)
+        branch = (asked_branch.group(1) or asked_branch.group(2)) if asked_branch else ""
         steps: list[dict[str, Any]] = []
-        for job in targets:
-            args = {"service": name, **({"TAG": tag, "tag": tag} if tag else {})}
+        for job, service in rows:
+            name = service.name if service else ""
+            own = replace(slots, tag=asked_tags.get(name, slots.tag))
+            live = env_of(job) in PROD_ENVS
+            tag = ""
+            if live or own.tag or (own.refers_tag and self._bound("tag")):
+                key = (name or job, live)
+                if key not in tags:
+                    many = len({svc.name if svc else job for job, svc in rows}) > 1
+                    tag_res = resolve_tag(own, service, lambda repo: _raise_on_error(self.providers.tags(repo)), self._bound("tag"))
+                    picked = self._settle(tag_res, intent, f"Which image tag should be deployed for {name or job}?" if many else "", pin=f"tag:{name or job}" if many else "")
+                    tags[key] = "" if picked.extra.get("keep_job_tag") else picked.name
+                    if tags[key]:
+                        self._bind("tag", tags[key], self.resolutions[-1].rule)
+                tag = tags[key]
+            args = {"service": name, **({"TAG": tag, "tag": tag} if tag else {}), **({"BRANCH": branch, "branch_asked": "yes"} if branch else {})}
             if tag:
                 steps.append({"tool": "jenkins.set_tag", "tier": "T1", "job": job, "args": dict(args)})
             steps.append({"tool": "jenkins.build", "tier": "T1", "job": job, "args": dict(args)})
-        if name:
-            steps.append({"tool": "obs.verify_release", "tier": "T1", "args": {"service": name}})
+        # Production containers are monitored together, so one check covers all of them.
+        live = [svc.name for job, svc in rows if svc is not None and env_of(job) in PROD_ENVS]
+        checks = [name for name in services if name not in live] + (["production"] if len(set(live)) > 1 else live[:1])
+        steps += [{"tool": "obs.verify_release", "tier": "T1", "args": {"service": name}} for name in checks]
         return steps
 
     def _release(self, intent: str) -> Outcome:
@@ -364,6 +555,15 @@ class Planner:
         else:
             workflow = "patch_release" if "patch" in low else ("rollback" if re.search(r"roll ?back", low) else "single_service_release")
             service = self._service(intent)
+        if workflow == "rollback" and self.slots.env in {"dev", "staging"}:
+            # The rollback workflow changes production. Staging goes back by deploying the older image.
+            raise _Stop(
+                Outcome(
+                    "reply", intent, resolutions=list(self.resolutions),
+                    reply=f"The rollback workflow works on production only, and you named {self.slots.env}. Nothing was started.",
+                    ask={"question": f"Which image tag should {service.name if service else 'the service'} go back to in {self.slots.env}?", "suggestions": []},
+                )
+            )
         allowed: list[str] = []
         for svc in [service] if service else self.registry.services.values():
             allowed.extend(svc.prod_deploy_jobs)
@@ -462,31 +662,29 @@ class Planner:
         return [{"tool": "azure.health", "tier": "T0", "args": {"group": chosen.name}}]
 
     def _cost_review(self, intent: str) -> list[dict[str, Any]]:
-        """One read that joins the Azure inventory, VM sizes and prices, actual cost, and host CPU and memory
-        over the window asked for (90 days when none is named). It changes nothing; the console writes the report."""
+        """One read of every Azure resource, its usage and its cost over the period the question names (90 days when it
+        names none). It changes nothing; the console writes the report."""
         q = self.slots.question.lower()
-        days = 90
-        span = re.search(r"\b(\d{1,3})\s*(days?|d)\b", q)
-        months = re.search(r"\b(\d{1,2})\s*months?\b", q)
-        if span:
-            days = int(span.group(1))
-        elif months:
-            days = int(months.group(1)) * 30
-        days = max(1, min(days, 365))
-        args: dict[str, str] = {"days": str(days), "pdf": "yes"}
+        named, unclear = read_period(self.slots.question)
+        if unclear:
+            # A period that is named is never replaced by the default one.
+            raise _Stop(Outcome("reply", intent, resolutions=list(self.resolutions), reply=unclear["reply"], ask={"question": unclear["question"], "suggestions": unclear["suggestions"]}))
+        args: dict[str, str] = {**period_args(named), "pdf": "yes"}
         group = self._bound("resource_group")
         if group and re.search(r"\b(that|this|same) (group|resource group)\b", q):
             args["group"] = group.get("name", "")
         self.resolutions.append(
-            Resolution("window", "pick", 100, "named" if (span or months) else "default_90_days",
-                       Candidate(f"{days} days", 100, "the window the question named" if (span or months) else "no window named, so the last 90 days"), [])
+            Resolution("window", "pick", 100, "named" if named else "default_90_days",
+                       Candidate(named["label"], 100, named["note"] or "the period the question names") if named
+                       else Candidate(f"the last {DEFAULT_DAYS} days", 100, f"no period named, so the last {DEFAULT_DAYS} days"), [])
         )
         return [{"tool": "azure.cost_review", "tier": "T0", "args": args}]
 
     def _cost(self, intent: str) -> list[dict[str, Any]]:
-        month = re.search(r"\b(20\d\d-\d\d)\b", self.slots.question)
-        value = month.group(1) if month else datetime.now(timezone.utc).strftime("%Y-%m")
-        return [{"tool": "cost.query", "tier": "T0", "args": {"month": value}}]
+        named, unclear = read_period(self.slots.question)
+        if unclear or (named and not is_month_to_date(named)):
+            return self._cost_review(intent)  # cost.query reads the current month only
+        return [{"tool": "cost.query", "tier": "T0", "args": {"month": datetime.now(timezone.utc).strftime("%Y-%m")}}]
 
     def _jenkins_read(self, intent: str) -> list[dict[str, Any]]:
         build = resolve_build(self.slots.question) or ""
@@ -522,7 +720,10 @@ class Planner:
     def _operate(self, intent: str) -> Outcome:
         """Any change no dedicated workflow covers. Claude writes the commands; every write is tiered,
         blocked commands are refused, and a member's writes wait for an admin."""
-        machine = self._machine(intent, required=False)
+        # "create an azure vm", "delete the jenkins job", "add a dns record" change a cloud or Jenkins, not a server we run.
+        elsewhere = _NOT_ON_A_SERVER.search(self.slots.question)
+        named = resolve_machine(self.slots, list(self.providers.fleet().items or []), None, self.slots.question)
+        machine = self._machine(intent, required=False) if not elsewhere or named.rule == "exact" else None
         constraints: dict[str, Any] = {"allowed_tools": sorted(TOOLS_BY_INTENT["operate"]), "writes": True}
         if machine:
             constraints["machine"] = machine
@@ -551,11 +752,26 @@ class Planner:
             targets = available or loose
         if not targets:
             raise _Stop(Outcome("reply", intent, resolutions=list(self.resolutions), reply="Name the service or container to " + action + ". Nothing was planned."))
-        machine = self._machine(intent)
+        machine = self._container_server(intent, targets)
         return [
             {"tool": "vm.containers", "tier": "T1", "args": {"machine": machine or "", "action": action, "targets": "||".join(targets), "service": service.name if service else ""}},
             {"tool": "vm.status", "tier": "T0", "args": {"machine": machine or "", "service": targets[0]}},
         ]
+
+    def _container_server(self, intent: str, targets: list[str]) -> Optional[str]:
+        """The server that is named. When none is, only servers where the container runs now are offered."""
+        machines = list(self.providers.fleet().items or [])
+        hosts = {str(h).lower() for row in self._live()[0] if row.get("name") in targets for h in row.get("hosts") or []}
+        running = [
+            str(m.get("id"))
+            for m in machines
+            if m.get("id") and hosts & {str(m["id"]).lower(), *[str(h).lower() for h in m.get("host_hints") or []]}
+        ]
+        res = resolve_machine(self.slots, machines, self._bound("machine"), self.slots.question)
+        if running and not res.certain and "machine" not in self.pinned:
+            rows = [Candidate(one, 60, f"{targets[0]} runs here now") for one in dict.fromkeys(running)]
+            self._settle(Resolution("machine", "ask", 69, "where_it_runs", None, rows, reason=f"The order names no server. {_and(targets)} runs on {'this one' if len(rows) == 1 else 'these'} now."), intent)
+        return self._machine(intent)
 
     def _edge(self, intent: str) -> Outcome:
         machine = self._machine(intent, required=False)
@@ -563,16 +779,30 @@ class Planner:
 
     def _remediate(self, intent: str) -> Outcome:
         failure = self.context.get("last_failure")
-        if not failure and not (self.slots.service or self.slots.service_candidates or re.search(r"\b(vm|server|jenkins|azure|grafana|container)\b", self.slots.question.lower())):
+        named = self.slots.service or self.slots.live_service
+        # "fix nginx on sprouts-test-app": the loop starts by reading that server. A server that is not certain is
+        # left to the loop, which finds it from the evidence.
+        found = resolve_machine(self.slots, list(self.providers.fleet().items or []), None, self.slots.question)
+        machine = found.chosen.name if found.certain and found.chosen and found.rule == "exact" else ""
+        if failure and (named or machine):
+            about = {str(failure.get("service") or ""), str((failure.get("args") or {}).get("service") or ""), str((failure.get("args") or {}).get("machine") or ""), str(failure.get("machine") or "")}
+            if not {named, machine} & (about - {""}):
+                failure = None  # the last failure is about something else than what this order names
+        if not failure and not (machine or self.slots.live_service or self.slots.service or self.slots.service_candidates or re.search(r"\b(vm|server|jenkins|azure|grafana|container)\b", self.slots.question.lower())):
             return Outcome("reply", intent, reply="Nothing has failed in this chat yet. Tell me what to fix: the service, server, or job, and what is wrong.")
         service = None
-        if not failure:
+        if not failure and (named or self.slots.service_candidates or not machine):
             service = self._service(intent, required=False)
+        job = ""
+        if not failure and re.search(r"\b(?:deploy\w*|builds?|pipelines?|jobs?)\b", self.slots.question, re.I):
+            # "fix the sprouts backend dev deploy": the loop reads that pipeline's last build first.
+            found_job = resolve_job(replace(self.slots), list(self.providers.jobs().items or []), self.registry, self._bound("job"))
+            job = found_job.chosen.name if found_job.certain and found_job.chosen else ""
         return Outcome(
             "remediate",
             intent,
             workflow="fix",
-            constraints={"failure": failure or {}, "service": service.name if service else (failure or {}).get("service", ""), "question": self.slots.question},
+            constraints={**({"job": job} if job else {}), **({"machine": machine} if machine else {}), "failure": failure or {}, "service": service.name if service else (failure or {}).get("service", ""), "question": self.slots.question},
         )
 
     def _reply(self, intent: str) -> Outcome:
@@ -585,10 +815,26 @@ class Planner:
 # Module helpers -------------------------------------------------------------------------------------
 
 
+def _and(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
 def _raise_on_error(listing) -> list[str]:
     if listing.error and not listing.items:
         raise RuntimeError(listing.error)
     return listing.items
+
+
+def _owner(registry: ServiceRegistry, job: str, service: Optional[Service], extra: dict[str, Any]) -> str:
+    """The service a pipeline deploys, so its own health is checked. "enrichment new" is not the enrichment service."""
+    if service is not None and (job in service.prod_deploy_jobs or job == service.staging_deploy_job):
+        return service.name
+    said = (extra.get("services") or {}).get(job)
+    return said if said is not None else (service.name if service else "")
+
+
+def _tidy_space(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip(" ,.;")
 
 
 def _service_for_job(registry: ServiceRegistry, job: str) -> Optional[Service]:

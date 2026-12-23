@@ -80,6 +80,26 @@ _VM_T2 = {
     ("kubectl", "delete"),
 }
 
+_VM_T0_CMDS |= {"stat", "wc", "lsof", "pgrep", "pidof", "vmstat", "iostat", "mpstat", "last", "lastlog", "w", "who", "getent", "groups", "which", "file", "readlink", "sha256sum", "md5sum", "findmnt", "env", "printenv", "host", "ping"}
+_VM_T0_COMPOUND |= {
+    ("docker", "version"), ("docker", "info"), ("docker", "port"), ("docker", "top"), ("docker", "diff"), ("docker", "history"),
+    ("docker", "system", "df"), ("docker", "network", "ls"), ("docker", "network", "inspect"), ("docker", "volume", "ls"), ("docker", "volume", "inspect"),
+    ("docker", "image", "ls"), ("docker", "image", "inspect"), ("docker", "container", "ls"), ("docker", "container", "inspect"),
+    ("docker", "compose", "ls"), ("docker", "compose", "logs"), ("docker", "compose", "images"),
+    ("systemctl", "show"), ("systemctl", "cat"), ("systemctl", "is-failed"), ("systemctl", "list-unit-files"), ("systemctl", "--failed"),
+    ("nginx", "-v"), ("nginx", "-V"), ("ufw", "status"), ("tailscale", "status"), ("tailscale", "ip"),
+}
+# Reading the environment prints secrets.
+_VM_T0_CMDS -= {"env", "printenv"}
+_IP_CHANGES = {"add", "del", "delete", "set", "flush", "change", "replace", "append", "up", "down"}
+_FIND_CHANGES = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls", "-fprint0"}
+# Commands that keep running until someone stops them. Nobody is at that terminal, so the step would never finish.
+_ENDLESS = {"watch", "vi", "vim", "nano", "emacs", "less", "more", "htop", "iotop", "nethogs", "tcpdump", "screen", "tmux"}
+_WIPES = {"wipefs", "fdisk", "sfdisk", "sgdisk", "parted", "shred", "blkdiscard"}
+# Without these the agent and its admins lose the server.
+_ACCESS_UNITS = {"ssh", "sshd", "tailscaled", "networking", "networkmanager", "systemd-networkd", "systemd-resolved", "walinuxagent"}
+_ROOTS = {"/", "/etc", "/usr", "/var", "/home", "/boot", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/root", "/srv", "/mnt", "/data", "/dev", "/proc", "/sys", "/run", "/var/lib", "/var/lib/docker", "~", "$home", "/usr/local", "/usr/bin", "/usr/lib"}
+
 _LOG_CONFIG_PATH = re.compile(r"(?i)(/var/log/|/etc/|\.log$|\.conf$|\.yaml$|\.yml$|\.toml$|/proc/)")
 
 
@@ -189,6 +209,76 @@ def _classify_azure(tokens: tuple[str, ...]) -> Classification:
     return Classification(tier, f"azure verb={verb or 'unknown'}", tokens, "azure")
 
 
+def _short(args: Sequence[str], letter: str) -> bool:
+    return any(re.fullmatch(rf"-[A-Za-z0-9]*{letter}[A-Za-z0-9]*", a) for a in args)
+
+
+def _is_root(path: str) -> bool:
+    bare = path.lower().rstrip("*").rstrip("/") or "/"
+    return path.startswith(("/", "~", "$")) and bare in _ROOTS
+
+
+def _never_ends(cmd: list[str]) -> bool:
+    head, args = cmd[0], cmd[1:]
+    if head in _ENDLESS:
+        return not (head == "tcpdump" and "-c" in args)
+    if head == "top":
+        return not _short(args, "b")
+    if head == "ping":
+        return "-c" not in args
+    if head == "tail":
+        return _short(args, "[fF]") or any(a.startswith(("--follow", "--retry")) for a in args)
+    if head == "journalctl":
+        return "--follow" in args or _short([a for a in args], "f")
+    if head in {"vmstat", "iostat", "mpstat"}:
+        numbers = [a for a in args if a.isdigit()]
+        return len(numbers) == 1
+    if head == "docker":
+        rest = args[1:] if args[:1] == ["compose"] else args
+        if "logs" in rest[:1]:
+            return "--follow" in rest or _short(rest, "f")
+        if rest[:1] == ["events"]:
+            return "--until" not in " ".join(rest)
+        if rest[:1] == ["stats"]:
+            return "--no-stream" not in rest
+        if rest[:1] == ["exec"]:
+            return any(a in {"-it", "-ti", "-i", "-t"} for a in rest)
+    return False
+
+
+def _reads_local_url(args: list[str]) -> bool:
+    """curl that only GETs an address of the server itself. Any other flag, method or host is a change."""
+    urls = [a for a in args if not a.startswith("-") and not a.isdigit()]
+    flags = [a for a in args if a.startswith("-")]
+    plain = all(re.fullmatch(r"-[sSfIivkL]+|-m|--max-time|--silent|--show-error|--fail|--head|--include|--connect-timeout", f) for f in flags)
+    return len(urls) == 1 and plain and bool(re.match(r"(?i)^(?:https?://)?(?:localhost|127\.0\.0\.1)(?::\d+)?(?:/|$)", urls[0]))
+
+
+def _blocked(cmd: list[str]) -> str:
+    """Why a command never runs here, whoever approves it, or ""."""
+    head, args = cmd[0], cmd[1:]
+    words = [a for a in args if not a.startswith("-")]
+    if head in _WIPES and not (head in {"fdisk", "sfdisk", "parted"} and ("-l" in args or "--list" in args)) or head.startswith("mkfs"):
+        return "it erases a disk"
+    if head == "dd" and any(a.startswith("of=/dev/") for a in args):
+        return "it overwrites a disk"
+    if head in {"rm", "chmod", "chown", "chgrp"} and (_short(args, "[rR]") or "--recursive" in args) and any(_is_root(w) for w in words):
+        return f"{head} on a whole system folder"
+    if head == "find" and "-delete" in args and words and _is_root(words[0]) and not any(a in args for a in ("-name", "-iname", "-path", "-regex", "-mtime")):
+        return "it deletes a whole system folder"
+    if head == "systemctl" and args[:1] and args[0] in {"stop", "disable", "mask", "kill"} and any(w.lower().removesuffix(".service") in _ACCESS_UNITS for w in args[1:]):
+        return "it cuts the connection to the server"
+    if head == "service" and len(words) == 2 and words[0].lower() in _ACCESS_UNITS and words[1] == "stop":
+        return "it cuts the connection to the server"
+    if (head == "tailscale" and words[:1] and words[0] in {"down", "logout"}) or (head == "iptables" and {"-F", "--flush"} & set(args)):
+        return "it cuts the connection to the server"
+    if head == "ip" and "link" in args and "down" in args:
+        return "it cuts the connection to the server"
+    if head in {"poweroff", "halt"} or (head == "shutdown" and not {"-r", "-c"} & set(args)) or (head == "init" and args[:1] == ["0"]):
+        return "it turns the server off, and nobody can turn it on from here"
+    return ""
+
+
 def _classify_vm(tokens: tuple[str, ...]) -> Classification:
     cmd = list(tokens)
     sudo = False
@@ -197,6 +287,12 @@ def _classify_vm(tokens: tuple[str, ...]) -> Classification:
         cmd = cmd[1:]
     if not cmd:
         return Classification(RiskTier.T3, "empty after sudo", tokens, "vm")
+
+    why = _blocked(cmd)
+    if why:
+        return Classification(RiskTier.T3, why, tokens, "vm")
+    if _never_ends(cmd):
+        return Classification(RiskTier.T3, "it never ends on its own; read a fixed number of lines or one sample instead", tokens, "vm")
 
     # T2 delete family
     for prefix in _VM_T2:
@@ -216,6 +312,31 @@ def _classify_vm(tokens: tuple[str, ...]) -> Classification:
             return Classification(_raise_sudo(RiskTier.T1, sudo), "nvidia-smi setting change", tokens, "vm")
         return Classification(RiskTier.T0, "vm allow-listed read (GPU)", tokens, "vm")
 
+    words = [a for a in cmd[1:] if not a.startswith("-")]
+    if cmd[0] in {"reboot", "shutdown", "truncate", "userdel", "groupdel"} or (cmd[0] in {"apt", "apt-get", "yum", "dnf"} and words[:1] and words[0] in {"remove", "purge", "autoremove", "erase"}):
+        return Classification(RiskTier.T2, "it cannot be undone", tokens, "vm")
+    if cmd[0] == "journalctl" and any(a.startswith(("--vacuum", "--rotate", "--flush")) for a in cmd[1:]):
+        return Classification(RiskTier.T2, "journalctl deleting old logs", tokens, "vm")
+    if cmd[:3] == ["docker", "compose", "down"] and ({"-v", "--volumes"} & set(cmd)):
+        return Classification(RiskTier.T2, "it deletes the volumes", tokens, "vm")
+    if cmd[:2] == ["docker", "builder"] and "prune" in cmd:
+        return Classification(RiskTier.T2, "vm delete-family command", tokens, "vm")
+    if (cmd[0] == "hostname" and words) or (cmd[0] == "date" and (any(a.startswith(("-s", "--set")) for a in cmd[1:]) or any(w.isdigit() for w in words))):
+        return Classification(_raise_sudo(RiskTier.T1, sudo), f"{cmd[0]} changing a setting", tokens, "vm")
+    if cmd[0] in {"ip", "route", "ifconfig", "mount", "sysctl", "timedatectl", "hostnamectl"}:
+        change = (set(cmd[1:]) & _IP_CHANGES) if cmd[0] == "ip" else [w for w in words if not (cmd[0] == "sysctl" and "=" not in w and "-w" not in cmd and "-p" not in cmd) and w not in {"status", "show", "list"}]
+        if cmd[0] == "ifconfig" and len(words) <= 1:
+            change = []
+        if cmd[0] == "sysctl" and {"-w", "-p", "--system", "--load"} & set(cmd):
+            change = ["write"]
+        return Classification(_raise_sudo(RiskTier.T1, sudo) if change else RiskTier.T0, f"{cmd[0]} change" if change else "vm allow-listed read", tokens, "vm")
+    if cmd[0] == "curl" and _reads_local_url(cmd[1:]):
+        return Classification(RiskTier.T0, "vm allow-listed read (local health check)", tokens, "vm")
+    if cmd[0] in {"fdisk", "sfdisk", "parted"}:
+        return Classification(RiskTier.T0, "vm allow-listed read", tokens, "vm")
+    if cmd[0] == "find" and not _FIND_CHANGES & set(cmd):
+        return Classification(RiskTier.T0, "vm allow-listed read", tokens, "vm")
+
     # sudo in front of an allow-listed read is still a read (root is often needed to see logs and units).
     if cmd[0] in _VM_T0_CMDS:
         return Classification(RiskTier.T0, "vm allow-listed read", tokens, "vm")
@@ -226,7 +347,7 @@ def _classify_vm(tokens: tuple[str, ...]) -> Classification:
 
     if cmd[0] in _VM_T0_PREFIX:
         # cat/head/tail/grep limited to log and config paths
-        paths = [a for a in cmd[1:] if not a.startswith("-")]
+        paths = [a for a in cmd[1:] if not a.startswith(("-", "+")) and not a.isdigit()]
         if cmd[0] in {"cat", "head", "tail"} and paths:
             if not all(_LOG_CONFIG_PATH.search(p) for p in paths):
                 return Classification(

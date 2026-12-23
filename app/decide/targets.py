@@ -133,6 +133,10 @@ def resolve_tag(
     except Exception as exc:  # the registry did not answer
         tags, error = [], f"ACR did not answer ({type(exc).__name__})"
     four_part = sorted({t for t in tags if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", t)}, key=_tag_key, reverse=True)
+    if slots.release:
+        # "release 0.01.29" names a release: only its own builds are offered.
+        of_release = [t for t in four_part if t.startswith(f"{slots.release}.")]
+        four_part = of_release or four_part
     newest = [Candidate(t, 60 - i, "newest tags in ACR") for i, t in enumerate(four_part[:3])]
     keep = Candidate("Keep the tag already set on the job", 40, "deploys whatever the job is configured with", extra={"keep_job_tag": True})
     if slots.tag:
@@ -149,6 +153,8 @@ def resolve_tag(
     res = resolve("tag", newest + [keep])
     res.outcome, res.rule = "ask", "tag_not_named"
     res.confidence = min(res.confidence, 69)
+    if slots.release and not any(t.startswith(f"{slots.release}.") for t in tags):
+        error = f"No image of release {slots.release} is in ACR" + (f"; {error}" if error else "")
     res.reason = "A production deploy needs a tag. Pick one, or keep the job's current tag." + (f" {error}." if error else "")
     return res
 

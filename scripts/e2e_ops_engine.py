@@ -52,7 +52,7 @@ PLANS = {
     ]),
     "e2e azure vm": PlanOut(intent="operation", kind="plan", reasoning="vm", steps=[
         step("az.call", cite=False, command="az vm create -g sprouts-e2e -n e2e-vm --image Ubuntu2204 --size Standard_B1s"),
-        step("aws.call", cite=False, service="ses", operation="send_email", params='{"Source":"a@example.com","Destination":{"ToAddresses":["b@example.com"]},"Message":{"Subject":{"Data":"x"},"Body":{"Text":{"Data":"y"}}}}'),
+        step("aws.call", cite=False, service="ses", operation="send_email", region="us-east-1", params='{"Source":"a@example.com","Destination":{"ToAddresses":["b@example.com"]},"Message":{"Subject":{"Data":"x"},"Body":{"Text":{"Data":"y"}}}}'),
     ]),
     "e2e drift": PlanOut(intent="operation", kind="plan", reasoning="drift", steps=[
         step("nginx.site", machine=M, domain="ops-e2e-drift.example.com", upstream="http://127.0.0.1:9090", conf_path="/etc/nginx/conf.d/drift.conf", action="add"),

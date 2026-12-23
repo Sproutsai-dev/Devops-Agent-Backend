@@ -24,6 +24,7 @@ from app.decide.explain import edits_a_file, only_edits_files
 from app.decide.intents import WRITE_INTENTS, score_intents
 from app.decide.jenkins import never_touch
 from app.decide.logtime import with_log_period
+from app.decide.period import drafted_period, is_month_to_date, period_args, read_period, review_period
 from app.decide.planner import WRITE_TOOLS, Outcome, tier_of, validate_steps
 from app.decide.progress import doing
 from app.decide.rules import Candidate, Resolution
@@ -225,6 +226,15 @@ def close_names(question: str, names: set[str], cutoff: float = 0.75) -> dict[st
     return found
 
 
+def named_in_full(question: str, names: set[str]) -> list[str]:
+    """The names the question gives in full, with any separator ("metantz consumer" is metantz-consumer). A name that is
+    only part of a longer one given in the same words is left out."""
+    plain = lambda text: " ".join(re.findall(r"[a-z0-9]+", text.lower()))  # noqa: E731
+    asked = f" {plain(question or '')} "
+    hits = {n: plain(n) for n in names if len(n) >= 4 and plain(n) and f" {plain(n)} " in asked}
+    return sorted(n for n, words in hits.items() if not any(words != other and f" {words} " in f" {other} " for other in hits.values()))
+
+
 # Tools that write a file themselves: "add x to nginx at /etc/nginx/conf.d/x.conf" is a file change too.
 _FILE_TOOLS = frozenset({"vm.edit_file", "vm.write_file", "nginx.site", "vm.cron", "vm.certbot", "aws.route53_record"})
 
@@ -244,6 +254,10 @@ def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool 
         for o in out.options:
             if ":" in o.name and o.name not in ids:
                 errors.append(f"option {o.name} is not in the snapshot")
+        # A read of a service named in full needs no question: logs and metrics cover every server it runs on.
+        named = named_in_full(question, services)
+        if len(named) == 1 and out.choice_kind in {"service", "container", "machine", "host", ""} and out.intent in {"logs", "metrics"} and not asks_for_write(question):
+            errors.append(f"the question names {named[0]} in full and the read covers every server it runs on; return kind=plan for {named[0]} instead of asking")
         return errors
     if not out.steps and out.intent in {"deploy", "release"}:
         # A Jenkins order: the rules planner builds it. An explanation never becomes one.
@@ -312,10 +326,11 @@ def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool 
             elif tier != "T0" and not write_ok:
                 errors.append(f"step {n}: '{args.get('command')}' changes the server ({why}); the question only asks to read")
     # A misspelt or partial name that fits two or more services is never settled silently.
+    in_full = set(named_in_full(question, services | machines))
     lowered_q = (question or "").lower()
     for word, hits in close_names(question, services | machines).items():
         picked = {(_args(s).get("service") or _args(s).get("machine") or "") for s in out.steps}
-        if picked & set(hits) and not any(h.lower() in lowered_q for h in picked if h):
+        if picked & set(hits) and not picked & in_full and not any(h.lower() in lowered_q for h in picked if h):
             errors.append(f"'{word}' could mean {', '.join(hits)}; return kind=choice with those options instead of picking one")
             break
     edited = [(_args(s).get("machine"), _args(s).get("path")) for s in out.steps if s.tool == "vm.edit_file"]
@@ -448,6 +463,26 @@ def _with_health(steps: list[Step], question: str) -> list[Step]:
     return [health, *steps]
 
 
+def _cost_steps(steps: list[Step], question: str) -> list[Step]:
+    """cost.query reads the current month only: for any other period the person names, the review reads it instead."""
+    named = review_period(question)
+    if not named or is_month_to_date(named) or not any(s.tool == "cost.query" for s in steps):
+        return steps
+    out: list[Step] = []
+    reviewed = any(s.tool == "azure.cost_review" for s in steps)
+    for s in steps:
+        if s.tool == "cost.query":
+            if reviewed:
+                continue
+            s, reviewed = s.model_copy(update={"tool": "azure.cost_review", "args": []}), True
+        out.append(s)
+    return out
+
+
+# Targets a person may pick several of. What to do, a tag or a time stays one answer.
+_SEVERAL = frozenset({"machine", "service", "container", "host", "job"})
+
+
 def to_outcome(out: PlanOut, question: str) -> Outcome:
     intent = "reply" if out.intent == "reply" else out.intent
     intent_res = Resolution("intent", "pick", 100, "claude_planned", Candidate(intent, 100, out.reasoning[:200] or "planned from the snapshot"), [])
@@ -458,12 +493,19 @@ def to_outcome(out: PlanOut, question: str) -> Outcome:
         options = [{"id": f"o{i + 1}", "name": o.name.split(":", 1)[-1] if ":" in o.name else o.name, "score": 60, "why": o.why} for i, o in enumerate(out.options[:4])]
         kind = out.choice_kind or "target"
         res = Resolution(kind, "ask", 69, "claude_choice", None, [Candidate(o["name"], 60, o["why"]) for o in options], reason=out.reasoning)
-        return Outcome("choice", intent, resolutions=[intent_res, res], choice={"kind": kind, "question": out.choice_question or f"Which {kind}?", "reason": out.reasoning, "options": options})
+        choice = {"kind": kind, "question": out.choice_question or f"Which {kind}?", "reason": out.reasoning, "options": options}
+        if kind in _SEVERAL:
+            choice["multi"] = True
+        return Outcome("choice", intent, resolutions=[intent_res, res], choice=choice)
+    unclear = read_period(question)[1] if any(s.tool in {"cost.query", "azure.cost_review"} for s in out.steps) else None
+    if unclear:
+        # A period that is named but cannot be used is asked about, never replaced by the default one.
+        return Outcome("reply", intent, resolutions=[intent_res], reply=unclear["reply"], ask={"question": unclear["question"], "suggestions": unclear["suggestions"]})
     resolutions = [intent_res]
     bindings: dict[str, dict[str, Any]] = {}
     steps: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for n, s in enumerate(_with_health(out.steps, question), start=1):
+    for n, s in enumerate(_with_health(_cost_steps(out.steps, question), question), start=1):
         args = _args(s)
         if s.tool in {"logs.search", "prom.query", "obs.service_health"}:
             # The person's own words: the console reads the time window and the environment from them.
@@ -471,6 +513,17 @@ def to_outcome(out: PlanOut, question: str) -> Outcome:
             args["question"] = question if not said or said in question else f"{question}\n{said}"
         if s.tool == "vm.ssh" and args.get("command"):
             args["command"] = with_log_period(args["command"], question)
+        if s.tool == "azure.cost_review":
+            # The period the person names wins exactly. Without one, the draft may carry it over from the chat
+            # ("the same report for that month"); without that too, it is the default.
+            named = review_period(question)
+            period = named or drafted_period(args)
+            args = {k: v for k, v in args.items() if k not in {"days", "from", "to"}} | period_args(period)
+            resolutions.append(
+                Resolution("window", "pick", 100, "named" if named else "from_the_chat" if period else "default_90_days",
+                           Candidate(period["label"], 100, period["note"] or "the period asked for") if period
+                           else Candidate(f"the last {args['days']} days", 100, "no period named"), [])
+            )
         cited = [int(c.confidence) for c in s.targets if c.kind != "figure"]
         sure = max(0, min(100, min([int(s.confidence or 100)] + cited)))
         if s.unsure.strip() and sure < 100:
@@ -520,7 +573,10 @@ def plan_with_claude(
     from langchain_core.messages import HumanMessage, SystemMessage
 
     structured = model.with_structured_output(PlanOut)
-    picked = "".join(f"\nThe person already chose {k}: {v.get('name')}." for k, v in (pinned or {}).items())
+    picked = "".join(
+        f"\nThe person already chose {k}: {v.get('name')}." + (" Cover every one of them." if len((v.get("extra") or {}).get("picked") or []) > 1 else "")
+        for k, v in (pinned or {}).items()
+    )
     base = [
         SystemMessage(
             content=SYSTEM

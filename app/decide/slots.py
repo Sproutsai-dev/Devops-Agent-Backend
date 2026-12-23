@@ -157,11 +157,24 @@ class Slots:
         return asdict(self)
 
 
+# "candidate platform" and its common misspellings (candiadte platfrom), or the short form CP.
+CANDIDATE_PLATFORM_WORDS = re.compile(r"\bcp\b|\bcand[a-z]{3,8}[ _-]*plat[a-z]{2,6}\b", re.I)
+_SOFTWARE_STACK = re.compile(r"\bsoftware[ _-]*stack\b", re.I)
+
+
+def asks_candidate_platform(text: str) -> bool:
+    return bool(CANDIDATE_PLATFORM_WORDS.search(text or ""))
+
+
+def asks_software_stack(text: str) -> bool:
+    return bool(_SOFTWARE_STACK.search(text or ""))
+
+
 def detect_env(text: str) -> str:
     low = text.lower()
     if re.search(r"\bpre-?prod\b", low):
         return "preprod"
-    cp = bool(re.search(r"\b(cp|candidate platform|candidate-platform)\b", low)) or "cp-prod" in low
+    cp = asks_candidate_platform(low)
     prod = bool(re.search(r"\bprod(uction)?\b", low)) or "cp-prod" in low
     if cp and prod:
         return "cp_prod"
@@ -199,13 +212,13 @@ def extract_rules(question: str, registry: ServiceRegistry, jobs: Optional[list[
     elif len(hits) > 1:
         slots.service_candidates = sorted(item[0].name for item in hits)
 
-    for job in jobs or []:
-        leaf = job.split("/")[-1]
-        if job.lower() in low or (len(leaf) > 6 and leaf.lower() in low):
-            slots.job_mention = job
-            break
+    from app.decide.pipelines import typed_job
+
+    slots.job_mention = typed_job(sentence, jobs or [])
 
     from app.decide.intents import decide_intent
+    from app.decide.orders import deploy_order, fix_order
+    from app.decide.explain import edits_a_file, explain_only
 
     decided = decide_intent(sentence, names_target=bool(slots.service or slots.service_candidates))
     slots.intent = decided.intent
@@ -214,8 +227,10 @@ def extract_rules(question: str, registry: ServiceRegistry, jobs: Optional[list[
     slots.intent_rule = decided.rule
     slots.intent_candidates = [{"intent": item.intent, "score": item.score} for item in decided.candidates[:4]]
     # Naming a job and asking to run or build it is a deploy even without the word deploy.
-    if slots.intent == "other" and slots.job_mention and re.search(r"\b(run|build|trigger)\b", low):
+    if slots.intent == "other" and slots.job_mention and deploy_order(f"{sentence} job", True) == "start":
         slots.intent, slots.intents, slots.intent_confidence, slots.intent_rule = "deploy", ["deploy"], 100, "job_named"
+    elif fix_order(sentence) and not edits_a_file(sentence) and not explain_only(sentence):
+        slots.intent, slots.intents, slots.intent_confidence, slots.intent_rule = "remediate", ["remediate"], 100, "fix_order"
     return slots
 
 

@@ -48,7 +48,11 @@ def explain_only(question: str) -> bool:
 
 
 def asks_to_run(question: str) -> bool:
+    from app.decide.orders import deploy_order
+
     text = (question or "").strip()
+    if deploy_order(text, names_target=True) and not _DONT_RUN.search(text):
+        return True
     return bool(_RUN.search(text)) and not _DONT_RUN.search(text)
 
 

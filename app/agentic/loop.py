@@ -99,6 +99,7 @@ class AgentState(TypedDict, total=False):
     lessons: dict[str, Any]
     diagnosis: dict[str, Any]
     planned: list[dict[str, Any]]
+    refusals: int  # rounds in a row in which every step was refused
     deferred: list[dict[str, Any]]
     rejected: list[dict[str, str]]
     review: dict[str, Any]
@@ -162,13 +163,60 @@ def step_tier(tool: str, args: dict[str, str], job: str = "") -> tuple[str, str]
             return "T3", "Azure changes are planned through the chat, where the whole operation is approved as one plan"
         return "T0", ""
     if tool == "vm.containers":
-        action = args.get("action", "stop")
+        action = str(args.get("action") or "").lower()
+        if action not in {"start", "stop", "restart", "rm", "remove", "prune", "kill"}:
+            return "T3", f"vm.containers needs an action: start, stop or restart (got {action or 'none'})"
+        if not args.get("machine") or not (args.get("targets") or "").strip():
+            return "T3", "vm.containers needs the server (machine) and the exact container names (targets)"
         if action in {"rm", "remove", "prune", "kill"}:
             return "T3", f"docker {action} is never run by the loop"
         return "T1", ""
     if tool in WRITE_TOOLS:
         return "T1", ""
     return "T0", ""
+
+
+def _known() -> tuple[set[str], list[str]]:
+    """The servers and Jenkins jobs that exist. Empty when a list cannot be read: then nothing is refused for its name."""
+    from app.decide.providers import get_providers
+
+    try:
+        providers = get_providers()
+        return {str(m.get("id")) for m in providers.fleet().items or [] if m.get("id")}, [str(j) for j in providers.jobs().items or []]
+    except Exception as exc:
+        logger.info("the lists of servers and jobs could not be read error=%s", type(exc).__name__)
+        return set(), []
+
+
+def _unknown_name(tool: str, args: dict[str, str], job: str, machines: set[str], jobs: list[str]) -> str:
+    """Why a step names something that does not exist, or "". A made-up name never reaches a server or Jenkins."""
+    machine = args.get("machine") or ""
+    if machine and machines and machine not in machines:
+        return f"there is no server called {machine}; the servers are {', '.join(sorted(machines))}"
+    if tool == "vm.ssh" and not machine:
+        return "vm.ssh needs the server (machine)"
+    if job and jobs and job not in jobs:
+        import difflib
+
+        near = difflib.get_close_matches(job, jobs, n=3, cutoff=0.5)
+        return f"there is no Jenkins job called {job}" + (f"; the closest are {', '.join(near)}" if near else "")
+    return ""
+
+
+def _names_block(state: AgentState) -> str:
+    """The real servers, and the real Jenkins jobs of this service, so the model does not have to guess a name."""
+    from app.decide.names import match_names
+    from app.registry.schema import current_registry
+
+    machines, jobs = _known()
+    about = " ".join(str(x or "") for x in (state.get("service"), (state.get("failure") or {}).get("job"), state.get("question")))
+    named = match_names(about, jobs, current_registry(), jobs) if jobs else None
+    lines = []
+    if machines:
+        lines.append(f"Servers that exist (use these exact ids as machine): {', '.join(sorted(machines))}.")
+    if named and named.jobs:
+        lines.append(f"Jenkins jobs of this service (use these exact names as job): {', '.join(named.jobs[:15])}.")
+    return "\n".join(lines)
 
 
 def _evidence_plan(state: AgentState) -> list[tuple[str, dict[str, Any]]]:
@@ -186,13 +234,21 @@ def _evidence_plan(state: AgentState) -> list[tuple[str, dict[str, Any]]]:
         plan.append(("jenkins.query", {"job": job, "args": {"build": str(failure.get("build") or incident.get("build") or ""), "service": service}}))
     if machine and service:
         plan.append(("vm.status", {"args": {"machine": machine, "service": service}}))
+    if machine and not job:
+        # A problem on a named server: what runs, what stopped, and whether disk or memory is full.
+        plan += [("vm.ssh", {"args": {"machine": machine, "command": command}}) for command in ("docker ps -a", "df -h", "free -m", "systemctl --failed --no-pager")]
     if service:
         plan.append(("logs.search", {"args": {"service": service, "query": "error", "question": asked}}))
         plan.append(("obs.service_health", {"args": {"service": service}}))
         plan.append(("obs.error_rate", {"args": {"service": service, "minutes": str(log_minutes(asked))}}))
     if system == "azure":
         plan.append(("azure.health", {"args": {"group": args.get("group", "")}}))
-    return plan[:5]
+    return plan[:9]
+
+
+def _short_args(result: dict[str, Any]) -> str:
+    args = result.get("args") or {}
+    return " ".join(str(v)[:160] for v in (args.get("machine"), args.get("command"), args.get("action"), args.get("targets"), args.get("service"), result.get("job")) if v)
 
 
 def _prompt(state: AgentState) -> list[Any]:
@@ -206,7 +262,7 @@ def _prompt(state: AgentState) -> list[Any]:
     }.get(mode, "Fix the failure below.")
     lessons = learning.prompt_block(state.get("lessons") or {})
     rounds = [
-        {k: r.get(k) for k in ("round", "cause", "outcome", "error")} | {"ran": [f"{x.get('tool')} ok={x.get('ok')} checks={x.get('verified', '')}" for x in r.get("results") or []]}
+        {k: r.get(k) for k in ("round", "cause", "outcome", "error")} | {"ran": [f"{x.get('tool')} {_short_args(x)} ok={x.get('ok')} checks={x.get('verified', '')}: {str(x.get('summary') or x.get('error') or '')[:500]}" for x in r.get("results") or []]}
         for r in state.get("rounds") or []
     ]
     return [
@@ -216,7 +272,11 @@ def _prompt(state: AgentState) -> list[Any]:
                 "and you see the results and the automatic checks before you choose again. Use only the evidence.\n"
                 "Rules: reads first; at most ONE change per round (jenkins.build, jenkins.set_tag, vm.containers, or a changing vm.ssh); "
                 "the smallest safe change. Every change waits for an admin's approval, and a change below 90 confidence is reviewed by a person first, "
-                "so set confidence honestly and say in unsure what to confirm. Shell commands are single commands without ; && or redirection. "
+                "so set confidence honestly and say in unsure what to confirm. Shell commands are single commands without ; && or redirection, "
+                "and they must end on their own: docker logs --tail 200, never -f. "
+                "Copy server, container and job names exactly from the evidence or the lists below; never invent one. When a name is not there, read it first (docker ps -a). "
+                "Fix the cause, not the symptom: read the container's own logs and state before you restart it, and do not repeat a change that already failed. "
+                "Set fixed=true only when this evidence shows the problem is gone. "
                 "Never delete data, never touch secrets or keys, never run a job on the never-touch list. "
                 "Reads you may use: vm.status, vm.ssh (a read command), logs.search, obs.service_health, obs.error_rate, obs.running_digest, prom.query, "
                 "jenkins.query, jenkins.read_config, jenkins.repos, azure.health, dns.check, https.check, aws.call (list_/describe_/get_ calls; region 'all' when unknown), "
@@ -227,6 +287,8 @@ def _prompt(state: AgentState) -> list[Any]:
             content=(
                 f"Goal: {goal}\nTitle: {state.get('title', '')}\nIncident: {state.get('incident') or {}}\nFailure: {state.get('failure') or {}}\n"
                 f"Question: {state.get('question', '')}\nRound {state.get('round')} of {MAX_ROUNDS}.\n"
+                + (f"{names}\n" if (names := _names_block(state)) else "")
+                + (f"Steps refused last round, and why: {state.get('rejected')}. Correct them or choose another step.\n" if state.get("rejected") else "")
                 + (f"\n{lessons}\n" if lessons else "")
                 + f"\nEarlier rounds: {rounds}\n"
                 + (f"Changes you proposed last round that were held back (one change per round): {state.get('deferred')}. Propose one again only if the new evidence still calls for it.\n" if state.get("deferred") else "")
@@ -261,7 +323,7 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
             result = read(state, tool, spec.get("args") or {}, spec.get("job", ""))
             text = str(result.get("summary") or "") if result.get("ok") else f"[read failed: {(result.get('error') or {}).get('class', 'error')}] {(result.get('error') or {}).get('message') or result.get('summary') or ''}"
             evidence.append({"tool": tool, "args": str(spec), "output": text[:4000]})
-        for result in (state.get("results") or [])[-4:]:
+        for result in (state.get("results") or [])[-6:]:
             checks = "; ".join(f"{c.get('name')}: {'pass' if c.get('ok') else 'fail' if c.get('ok') is False else 'unknown'} ({c.get('detail', '')})" for c in result.get("checks") or [])
             evidence.append({"tool": f"last round: {result.get('tool')}", "args": str(result.get("args") or {}), "output": (str(result.get("summary") or result.get("error") or "")[:1600] + (f"\nChecks: {checks}" if checks else ""))})
         return {"evidence": evidence, "round": int(state.get("round") or 0) + 1}
@@ -274,12 +336,16 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
             return {"diagnosis": result.model_dump()}
         except Exception as exc:
             logger.info("agent loop diagnosis failed error=%s", type(exc).__name__)
-            return {"diagnosis": _rule_diagnosis(state) | {"cause": f"The model did not answer ({type(exc).__name__}); falling back to a retry rule."}}
+            rule = {"diagnosis": _rule_diagnosis(state) | {"cause": f"The model did not answer ({type(exc).__name__}); falling back to a retry rule."}}
+            if state.get("rejected"):
+                rule["diagnosis"]["stop_reason"] = "Every proposed step was refused: " + "; ".join(r["reason"] for r in state["rejected"])
+            return rule
 
     def guard(state: AgentState) -> dict[str, Any]:
         diagnosis = state.get("diagnosis") or {}
         lessons = state.get("lessons") or {}
         planned, rejected, deferred = [], [], []
+        machines, jobs = _known()
         seen_write = False
         for index, raw in enumerate((diagnosis.get("steps") or [])[:6], start=1):
             tool = str(raw.get("tool", ""))
@@ -291,6 +357,7 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
             elif tool == "vm.ssh" and args.get("command"):
                 args["command"] = with_log_period(args["command"], asked)
             tier, reason = step_tier(tool, args, job)
+            reason = reason or _unknown_name(tool, args, job, machines, jobs)
             if reason:
                 rejected.append({"step": str(index), "tool": tool, "reason": reason})
                 continue
@@ -315,6 +382,7 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
                     step["unsure"] = "The cause or a value in this change is inferred; confirm it before approving."
             planned.append(step)
         update: dict[str, Any] = {"planned": planned, "rejected": rejected, "deferred": deferred, "review": {}, "approval": {}}
+        update["refusals"] = int(state.get("refusals") or 0) + 1 if rejected and not planned else 0
         if diagnosis.get("fixed") and not any(s["tier"] != "T0" for s in planned):
             update["results"] = []
         return update
@@ -324,7 +392,9 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
         if diagnosis.get("fixed") and not any(s["tier"] != "T0" for s in state.get("planned") or []):
             return "observe"
         if not state.get("planned"):
-            return "stop"
+            # A refused step is corrected once with the reason in hand; after that a person takes over.
+            again = state.get("rejected") and int(state.get("refusals") or 0) <= 1 and int(state.get("round") or 0) < MAX_ROUNDS and model is not None
+            return "gather" if again else "stop"
         if not any(s["tier"] != "T0" for s in state.get("planned") or []):
             return "act"
         writes = [s for s in state.get("planned") or [] if s["tier"] != "T0"]
@@ -508,14 +578,17 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
                 check_step = diagnosis.get("verify") or ({"tool": failure.get("tool"), "job": failure.get("job", ""), "args": failure.get("args") or {}} if failure.get("tool") and failure.get("tool") not in WRITE_TOOLS else None)
                 if check_step and check_step.get("tool") in READ_TOOLS and step_tier(str(check_step.get("tool")), {k: str(v) for k, v in (check_step.get("args") or {}).items()}, str(check_step.get("job") or ""))[0] == "T0":
                     outcome = read(state, str(check_step["tool"]), check_step.get("args") or {}, str(check_step.get("job") or ""))
-                    ok = bool(outcome.get("ok"))
+                    # The read answering is not enough: "Exited (1)" is a successful read of a container that is down.
+                    ok = bool(outcome.get("ok")) and selfcheck.shows_working(str(check_step["tool"]), outcome)
                     error = outcome.get("error") or ("" if ok else outcome.get("summary"))
                 elif results:
                     ok = all(r.get("ok") for r in results)
                     failed = next((r for r in results if not r.get("ok")), None)
                     error = (failed or {}).get("error") or ""
                 else:
-                    ok = bool(diagnosis.get("fixed"))
+                    # "Fixed" is accepted only with evidence that was really read.
+                    ok = bool(diagnosis.get("fixed")) and any(not str(e.get("output") or "[read failed").startswith("[read failed") for e in state.get("evidence") or [])
+                    error = "" if ok else "Nothing could be read, so it is not known whether the problem is gone."
                 # A change whose own self-check failed is never "fixed", whatever the final read says.
                 if any(r.get("verified") == "failed" for r in results):
                     ok = False
@@ -598,7 +671,7 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
     graph.add_conditional_edges("start", route_start, {"watch": "watch", "gather": "gather"})
     graph.add_edge("gather", "think")
     graph.add_edge("think", "guard")
-    graph.add_conditional_edges("guard", route_after_guard, {"observe": "observe", "stop": "stop", "act": "act", "review": "review", "approval": "approval"})
+    graph.add_conditional_edges("guard", route_after_guard, {"observe": "observe", "stop": "stop", "act": "act", "review": "review", "approval": "approval", "gather": "gather"})
     graph.add_conditional_edges("review", route_after_review, {"approval": "approval", "stop": "stop"})
     graph.add_conditional_edges("approval", route_after_approval, {"act": "act", "stop": "stop"})
     graph.add_edge("act", "check")

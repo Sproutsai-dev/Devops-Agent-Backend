@@ -150,11 +150,23 @@ def _live_jobs() -> list[str]:
     if not url or not secret:
         raise RuntimeError("Jenkins is not connected")
     headers = _basic(user, secret)
-    tree = "jobs[name,_class,jobs[name,_class,jobs[name,_class]]],views[name,jobs[name]]"
+    # Views can sit inside views, so three levels are read.
+    views = "views[name,jobs[name],views[name,jobs[name],views[name,jobs[name]]]]"
+    tree = f"jobs[name,_class,jobs[name,_class,jobs[name,_class]]],{views}"
     with httpx.Client(timeout=TIMEOUT) as client:
         res = client.get(f"{url}/api/json", params={"tree": tree}, headers=headers)
     res.raise_for_status()
-    data = res.json() or {}
+    return job_paths(res.json() or {})
+
+
+# A job in several views is listed under the first of these, else under the first view that has it.
+_VIEW_ORDER = ("software-stack-pipelines", "candidate-platform")
+
+
+def job_paths(data: dict[str, Any]) -> list[str]:
+    """One path per Jenkins job: folder/name, view/name, or the plain name for a job in no view.
+
+    A job of a view also sits at the root of Jenkins. Listing it twice made one pipeline look like two options."""
     names: list[str] = []
 
     def walk(jobs: list[dict[str, Any]], prefix: str) -> None:
@@ -169,18 +181,26 @@ def _live_jobs() -> list[str]:
                 names.append(full)
 
     walk(data.get("jobs") or [], "")
-    seen = {n.split("/")[-1] for n in names if "/" in n}
-    for view in data.get("views") or []:
-        vname = view.get("name") or ""
-        if not vname or vname.lower() == "all":
-            continue
-        for job in view.get("jobs") or []:
-            leaf = job.get("name") or ""
-            if leaf and leaf not in seen:
-                full = f"{vname}/{leaf}"
-                if full not in names:
-                    names.append(full)
-    return sorted(set(names))
+    in_folders = {n.split("/")[-1] for n in names if "/" in n}
+    root = {n for n in names if "/" not in n}
+    found: dict[str, list[str]] = {}
+
+    def read_views(views: list[dict[str, Any]]) -> None:
+        for view in views or []:
+            vname = view.get("name") or ""
+            if vname and vname.lower() != "all":
+                for job in view.get("jobs") or []:
+                    leaf = job.get("name") or ""
+                    if leaf and (leaf in root or leaf not in in_folders):
+                        found.setdefault(leaf, []).append(vname)
+            read_views(view.get("views") or [])
+
+    read_views(data.get("views") or [])
+    paths = {n for n in names if n not in found}
+    for leaf, vnames in found.items():
+        view = next((v for v in _VIEW_ORDER if v in vnames), vnames[0])
+        paths.add(f"{view}/{leaf}")
+    return sorted(paths)
 
 
 def _live_tags(repo: str) -> list[str]:
