@@ -47,10 +47,17 @@ def test_an_approved_release_may_go_back_and_it_is_recorded(store):
     assert (row["job"], row["tag"], row["approved_by"]) == (JOB, "0.01.28.03", "admin-1")
 
 
+def test_a_stable_gold_image_is_a_good_way_back(store):
+    gate(store)
+    assert ask(store, digest=GOLD)["ok"] is True
+    assert ask(store)["ok"] is True
+    assert [row["is_gold"] for row in store.get(GATES, "r1")["rollbacks"]] == [True, False]
+
+
 @pytest.mark.parametrize(
     "over, words",
     [
-        ({"digest": GOLD}, "present GOLD"),
+        ({"digest": GOLD, "failing_digest": GOLD}, "failing"),
         ({"digest": BAD}, "failing"),
         ({"digest": ""}, "no digest"),
         ({"tag": "GOLD"}, "not a fixed version tag"),

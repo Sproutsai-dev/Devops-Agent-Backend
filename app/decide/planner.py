@@ -20,10 +20,10 @@ from app.decide.jenkins import env_of, fits, in_software_stack, never_touch, res
 from app.decide.names import name_words, own_words, owner_of
 from app.decide.orders import deploy_order, names_everything, waits_for
 from app.decide.period import DEFAULT_DAYS, is_month_to_date, period_args, read_period
-from app.decide.pipelines import Target, named_targets
+from app.decide.pipelines import Target, named_services, named_targets
 from app.decide.providers import Providers
 from app.decide.rules import Candidate, Resolution, resolve
-from app.decide.slots import Slots
+from app.decide.slots import Slots, compact, service_labels
 from app.decide.targets import resolve_build, resolve_datasource, resolve_group, resolve_machine, resolve_service, resolve_tag
 from app.registry.schema import LokiLabels, Service, ServiceRegistry
 
@@ -551,10 +551,11 @@ class Planner:
         """Release workflows keep the console's own steps; the decision fixes the service and the jobs they may touch."""
         low = self.slots.question.lower()
         if re.search(r"\bfull production release\b|\bperform a full\b", low):
-            workflow, service = "full_production_release", None
+            workflow, services, tags = "full_production_release", [], {}
         else:
             workflow = "patch_release" if "patch" in low else ("rollback" if re.search(r"roll ?back", low) else "single_service_release")
-            service = self._service(intent)
+            services, tags = self._release_services(intent, workflow)
+        service = services[0] if services else None
         if workflow == "rollback" and self.slots.env in {"dev", "staging"}:
             # The rollback workflow changes production. Staging goes back by deploying the older image.
             raise _Stop(
@@ -565,7 +566,7 @@ class Planner:
                 )
             )
         allowed: list[str] = []
-        for svc in [service] if service else self.registry.services.values():
+        for svc in services or self.registry.services.values():
             allowed.extend(svc.prod_deploy_jobs)
             if svc.patch_build_job:
                 allowed.append(svc.patch_build_job)
@@ -578,8 +579,67 @@ class Planner:
                 "allowed_jobs": sorted(set(allowed)),
                 "service": service.name if service else "",
                 "tag": self.slots.tag,
+                **(
+                    {
+                        "services": [svc.name for svc in services],
+                        "tags": tags,
+                        # A plan that leaves one of them out is refused, so a smaller release never looks like the whole.
+                        **({"required_jobs": {svc.name: _release_jobs(svc, workflow) for svc in services}} if workflow != "rollback" else {}),
+                    }
+                    if len(services) > 1
+                    else {}
+                ),
             },
         )
+
+    def _release_services(self, intent: str, workflow: str) -> tuple[list[Service], dict[str, str]]:
+        """Every service a release order names, each with its own tag. A name that fits no service is asked about: the
+        release is never quietly made smaller."""
+        slots = self.slots
+        if "service" in self.pinned:
+            return self._one_service(intent)
+        targets = named_targets(slots, self.registry, [])
+        known = {t.slots.service: t.slots.tag for t in targets if t.slots.service}
+        unknown = [t.label for t in targets if not t.slots.service and not _AFTER_RELEASE.match(t.label)]
+        order = {"patch_release": "patch release for", "rollback": "rollback"}.get(workflow, "full release for")
+
+        def again(names: dict[str, str]) -> str:
+            return f"{order} {_and([f'{name} {tag}'.strip() for name, tag in names.items()])}"
+
+        def ask(reply: str, question: str, suggestions: list[str]) -> _Stop:
+            return _Stop(Outcome("reply", intent, resolutions=list(self.resolutions), reply=reply, ask={"question": question, "suggestions": suggestions}))
+
+        if known and unknown:
+            meant = {word: _closest_name(word, self.registry) for word in unknown}
+            said = {t.label: t.slots.tag for t in targets}
+            corrected = {**known, **{name: said[word] for word, name in meant.items() if name}}
+            raise ask(
+                f"No service is called {_and([repr(word) for word in unknown])}, so nothing was started. I recognised {_and(list(known))}.",
+                f"Which service is {_and([repr(word) for word in unknown])}?",
+                list(dict.fromkeys([*([again(corrected)] if all(meant.values()) else []), again(known)])),
+            )
+        if not known:
+            mentioned = named_services(slots.question, self.registry)
+            if len(mentioned) > 1:
+                everyone = {name: "" for name in mentioned}
+                raise ask(
+                    f"You named {_and(mentioned)}, but I could not tell whether all of them should be released. Nothing was started.",
+                    "Which services should be released?",
+                    [again(everyone), *[again({name: ""}) for name in mentioned[:3]]],
+                )
+            return self._one_service(intent)
+        services: list[Service] = []
+        for name in known:
+            chosen = Candidate(name, 100, "named in the question")
+            self.resolutions.append(resolve("service", [chosen], exact=chosen))
+            services.append(self.registry.services[name])
+        slots.service = services[0].name
+        self._bind("service", slots.service, "exact")
+        return services, {name: tag for name, tag in known.items() if tag}
+
+    def _one_service(self, intent: str) -> tuple[list[Service], dict[str, str]]:
+        service = self._service(intent)
+        return ([service] if service else []), {}
 
     def _logs(self, intent: str) -> list[dict[str, Any]]:
         service = self._service(intent)
@@ -926,6 +986,22 @@ def ssh_tier(command: str) -> tuple[str, str]:
     return worst
 
 
+def _release_jobs(service: Service, workflow: str) -> list[str]:
+    return [*([service.patch_build_job] if workflow == "patch_release" and service.patch_build_job else []), *service.prod_deploy_jobs]
+
+
+# "... and monitor the containers" is what the person wants done with the release, not one more service.
+_AFTER_RELEASE = re.compile(r"(?:monitor|watch|verify|check|send|mail|email|notify|report|tell|let|make|show|update|give|keep|roll|rollback|wait|confirm|use|using|if|when|once|after)\b", re.I)
+
+
+def _closest_name(word: str, registry: ServiceRegistry) -> str:
+    """The service a misspelt name most likely means, or an empty string."""
+    from difflib import SequenceMatcher
+
+    best, name = max(((SequenceMatcher(None, compact(word), compact(label)).ratio(), svc.name) for svc in registry.services.values() for label in service_labels(svc)), default=(0.0, ""))
+    return name if best >= 0.8 else ""
+
+
 def _is_release_script(args: dict[str, Any]) -> bool:
     return (
         args.get("machine") == "sprouts-test-db"
@@ -973,6 +1049,12 @@ def validate_steps(intent: str, constraints: dict[str, Any], steps: list[dict[st
                     rejected.append({"step": str(index), "tool": tool, "reason": f"blocked command ({why}): {command[:80]}"})
                     continue
                 step["tier"] = tier
+    built = {str(step.get("job") or "") for step in steps if step.get("tool") == "jenkins.build"}
+    if not any(step.get("tool") == "plan.hold" for step in steps):
+        for name, needed in (constraints.get("required_jobs") or {}).items():
+            missing = [job for job in needed if job not in built]
+            if missing or not needed:
+                rejected.append({"step": "0", "tool": "jenkins.build", "reason": f"{name} was asked for, but {', '.join(missing) or 'no pipeline of it'} is not in the plan"})
     return rejected
 
 

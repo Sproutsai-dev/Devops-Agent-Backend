@@ -69,7 +69,9 @@ def match_services(text: str, registry: ServiceRegistry) -> list[tuple[Service, 
             needle = _norm(label)
             if not needle:
                 continue
-            if re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", norm):
+            # "agenticanalytics" is "agentic analytics" written as one word.
+            words = r"\s?".join(re.escape(word) for word in needle.split())
+            if re.search(rf"(?<![a-z0-9]){words}(?![a-z0-9])", norm):
                 length = len(needle)
                 if service.name not in hits or hits[service.name][1] < length:
                     hits[service.name] = (service, length)

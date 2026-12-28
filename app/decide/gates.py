@@ -220,8 +220,9 @@ def authorize_rollback(run_id: str, request: dict[str, Any], by: dict[str, Any],
     """May the release monitor put one service back on an earlier version, without asking again?
 
     The approval of a release covers this, and nothing more: the run must be an approved release that is still open, the
-    job must be one this run deployed, and the version must be a fixed tag whose digest is neither the present GOLD
-    nor the failing image. The kill switch and RELEASE_AUTO_ROLLBACK=off stop it. Every yes is recorded on the gate."""
+    job must be one this run deployed, and the version must be a fixed tag whose digest is not the failing image. That
+    version may be the present GOLD image: a stable GOLD is a good way back. When GOLD is what fails, its digest is the
+    failing one, so it is refused. The kill switch and RELEASE_AUTO_ROLLBACK=off stop it. Every yes is recorded on the gate."""
     from app.decide.jenkins import never_touch
 
     def no(reason: str) -> dict[str, Any]:
@@ -255,14 +256,12 @@ def authorize_rollback(run_id: str, request: dict[str, Any], by: dict[str, Any],
         return no("The version to go back to has no digest.")
     if request.get("adds_tag") and tag != f"rollback-{digest[7:19]}":
         return no("A tag added for a rollback must be named after its image.")
-    if digest == str(request.get("gold_digest") or ""):
-        return no("That version is the present GOLD image.")
     if digest == str(request.get("failing_digest") or ""):
         return no("That version is the one that is failing.")
     done = list(gate.get("rollbacks") or [])
     if sum(1 for row in done if row.get("job") == job) >= MAX_ROLLBACKS_PER_JOB:
         return no(f"{job} was already rolled back in this run.")
-    row = {"job": job, "tag": tag, "digest": digest, "reason": str(request.get("reason") or "")[:400], "adds_tag": bool(request.get("adds_tag")), "approved_by": gate.get("approved_by"), "at": now_iso()}
+    row = {"job": job, "tag": tag, "digest": digest, "reason": str(request.get("reason") or "")[:400], "adds_tag": bool(request.get("adds_tag")), "is_gold": digest == str(request.get("gold_digest") or ""), "approved_by": gate.get("approved_by"), "at": now_iso()}
     if not st.claim(GATES, run_id, {"state": "approved"}, {"rollbacks": done + [row]}):
         return no("The run was closed or aborted.")
     return {"ok": True, "reason": "", "live_writes": system_state(st)["live_writes"]}

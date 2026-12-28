@@ -176,6 +176,9 @@ class IntentDecision:
     candidates: list[IntentScore]
 
 
+_NAMED_RELEASE = re.compile(r"\s*(?:please\s+)?(?:deploy|roll ?out|ship|run|start|do)\s+(?:(?:a|an|the|this)\s+)?(?:patch|(?:single[- ]service\s+)?full(?:\s+production)?)\s+release\b", re.I)
+
+
 def decide_intent(text: str, names_target: bool = False) -> IntentDecision:
     ranked = score_intents(text, names_target)
     if not ranked:
@@ -188,6 +191,8 @@ def decide_intent(text: str, names_target: bool = False) -> IntentDecision:
     second = ranked[1].score if len(ranked) > 1 else 0
     if top.score >= 50 and top.score - second >= 25:
         return IntentDecision(top.intent, [top.intent], 100, "clear_winner", ranked)
+    if top.score >= 50 and {item.intent for item in strong} == {"release", "deploy"} and _NAMED_RELEASE.match(text or ""):
+        return IntentDecision("release", ["release"], 100, "names_the_release", ranked)  # "deploy patch release for X"
     # A read intent with a weaker read intent beside it is still a read.
     if top.score >= 50 and top.intent in READ_INTENTS and (len(ranked) < 2 or ranked[1].intent in READ_INTENTS):
         return IntentDecision(top.intent, [top.intent], 100, "read_leads", ranked)

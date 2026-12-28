@@ -69,7 +69,7 @@ def _find(flat: str, registry: ServiceRegistry, jobs: list[str]) -> Optional[lis
         for label in service_labels(svc):
             words = _flat(label).split()
             if words:
-                found += [_Span(m.start(), m.end(), " ".join(words), svc) for m in re.finditer(_words_pattern(words, r"\s+"), flat)]
+                found += [_Span(m.start(), m.end(), " ".join(words), svc) for m in re.finditer(_words_pattern(words, r"\s*"), flat)]
     labels = {_flat(label).replace(" ", "") for svc in registry.services.values() for label in service_labels(svc)}
     for name in {tuple(own_words(j)) for j in jobs}:
         # A pipeline services.yaml does not list (Temporal-Dev-Deploy) is named by its own words.
@@ -230,6 +230,12 @@ def _neighbour(flags: list, values: list, index: int, default):
     return default
 
 
+def named_services(text: str, registry: ServiceRegistry) -> list[str]:
+    """Every registry service the text names, in order, whatever stands between them."""
+    spans = _find(_flat(text), registry, []) or []
+    return list(dict.fromkeys(span.service.name for span in spans if span.service))
+
+
 def typed_job(text: str, jobs: list[str]) -> str:
     """The job written as Jenkins spells it. The longest name wins, so one name inside another is not picked."""
     low = text.lower()
@@ -237,4 +243,4 @@ def typed_job(text: str, jobs: list[str]) -> str:
     return max(hits, key=lambda j: (len(j.split("/")[-1]), len(j)), default="")
 
 
-__all__ = ["Target", "leaf_words", "named_targets", "typed_job"]
+__all__ = ["Target", "leaf_words", "named_services", "named_targets", "typed_job"]
