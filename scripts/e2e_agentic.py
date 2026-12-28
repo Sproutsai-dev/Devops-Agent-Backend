@@ -18,6 +18,7 @@ for key in [k for k in os.environ if k.startswith(("MONGO", "AZURE_", "COSMOS"))
     os.environ.pop(key)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import app.secrets.vault as _vault  # noqa: E402
 
@@ -29,6 +30,7 @@ from langgraph.checkpoint.memory import InMemorySaver  # noqa: E402
 from app.agentic import grants  # noqa: E402
 from app.decide.remediation import Remediations, set_remediations  # noqa: E402
 from app.decide.store import MemoryDocStore, set_default_store  # noqa: E402
+from scripted_model import TeamModel  # noqa: E402
 
 PORT = 8849
 
@@ -69,12 +71,34 @@ class SimConsole:
         self.digest = "sha256:" + "a" * 64
 
 
+def team():
+    """The agents' answers for "fix api on sprouts-test-app": two changes, one after the other, then the goal."""
+    change = lambda name: {"tool": "vm.containers", "args": {"machine": "sprouts-test-app", "action": "restart", "targets": name}, "confidence": 95, "why": f"{name} exited"}  # noqa: E731
+    agree = {"verdict": "approve", "confidence": 96, "summary": "The right container."}
+    assign = lambda name: {"next": "build", "build": f"restart {name}", "cause": f"{name} exited", "confidence": 95, "reason": f"{name} is down.", "plan": [{"agent": "build", "task": f"restart {name}", "status": "doing"}]}  # noqa: E731
+    return TeamModel(
+        orchestrator=[{"next": "research", "research": ["What stopped?"], "reason": "The cause is not known."}, assign("redis"), assign("api"), {"next": "goal_met", "cause": "both are up", "confidence": 95, "summary": "api answers again."}],
+        research=[{"reads": [{"tool": "vm.ssh", "args": {"machine": "sprouts-test-app", "command": "docker ps -a"}}]}, {"findings": "redis and api exited.", "confidence": 95}],
+        build=[{"change": change("redis")}, {"change": change("api")}],
+        review=[agree, agree],
+        goal=[{"met": True, "summary": "Both containers are up."}],
+    )
+
+
 def main():
     store = MemoryDocStore()
     set_default_store(store)
     console = SimConsole(store)
 
+    crew = Remediations(store=store, executor=lambda step, ctx: {"ok": True, "summary": "redis Up 2 seconds\napi Up 2 seconds"} if step["tool"] == "vm.status" else console(step, ctx), model=team(), saver=InMemorySaver(), background=True)
+
     class Resetting(Remediations):
+        def start(self, chat_id, decision, principal):
+            return crew.start(chat_id, decision, principal)
+
+        def answer(self, rid, approved, by):
+            return (crew if rid.startswith("FX") else super()).answer(rid, approved, by)
+
         def start_watch(self, req, principal):
             console.reset()
             return super().start_watch(req, principal)

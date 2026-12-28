@@ -25,7 +25,8 @@ When none is there, AWS shows as not connected and the agent says so.
 Tiers are set here, never by the model:
   T0  list_*, describe_*, get_*, head_*, lookup_*, search_* (except the secret reads below)
   T1  every other call (create, put, update, change, start, stop, send, ...)
-  T2  delete_*, terminate_*, remove_*, deregister_*, purge_*, detach_*, revoke_*, disable_*
+  T2  delete_*, terminate_*, stop_*, release_*, remove_*, deregister_*, purge_*, detach_*, revoke_*, disable_*,
+      and every IAM change
   T3  refused: reading secret values (Secrets Manager values, decrypted SSM parameters, KMS decrypt,
       temporary credentials, ECR login tokens) and IAM credential changes.
 """
@@ -42,10 +43,10 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-_READ = re.compile(r"^(list|describe|get|head|lookup|search|test_dns_answer|estimate|check|batch_get|batch_describe|simulate)_?", re.I)
+_READ = re.compile(r"^(list|describe|get|head|lookup|search|test_dns_answer|estimate|check|batch_get|batch_describe|simulate)(_|$)", re.I)
 # Reads by name that do not start with a read verb: CloudWatch Logs queries (they start and read a query, they change nothing).
 _READ_EXTRA = {("logs", "filter_log_events"), ("logs", "start_query"), ("logs", "stop_query"), ("cloudtrail", "lookup_events")}
-_DESTROY = re.compile(r"^(delete|terminate|remove|deregister|purge|detach|revoke|disable|cancel|abort|empty)_", re.I)
+_DESTROY = re.compile(r"^(delete|batch_delete|terminate|remove|deregister|purge|detach|revoke|disable|cancel|abort|empty|release|stop|reboot|schedule_key_deletion)(_|$)", re.I)
 _REFUSED = {
     ("secretsmanager", "get_secret_value"),
     ("secretsmanager", "batch_get_secret_value"),
@@ -66,13 +67,20 @@ _REFUSED = {
     ("codeartifact", "get_authorization_token"),
     ("sso", "get_role_credentials"),
     ("cognito-identity", "get_credentials_for_identity"),
+    ("lightsail", "download_default_key_pair"),
+    ("lightsail", "get_instance_access_details"),
+    ("lightsail", "get_relational_database_master_user_password"),
+    ("redshift-serverless", "get_credentials"),
+    ("ecr-public", "get_authorization_token"),
+    ("eks", "get_token"),
 }
 # Reads whose answer can carry secrets or file contents: they run only after approval, like a change.
 _SENSITIVE_READS = {
     ("s3", "get_object"), ("s3", "select_object_content"), ("ssm", "get_parameter"), ("ssm", "get_parameters"), ("ssm", "get_parameters_by_path"),
     ("ssm", "get_parameter_history"), ("lambda", "get_function"), ("dynamodb", "get_item"), ("dynamodb", "batch_get_item"), ("dynamodb", "query"),
     ("dynamodb", "scan"), ("dynamodb", "execute_statement"), ("kinesis", "get_records"), ("ec2", "get_console_output"), ("ecr", "get_download_url_for_layer"),
-    ("sqs", "receive_message"), ("athena", "get_query_results"),
+    ("sqs", "receive_message"), ("athena", "get_query_results"), ("codecommit", "get_file"), ("codecommit", "get_blob"), ("glue", "get_connection"), ("glue", "get_connections"),
+    ("amplify", "get_app"), ("amplify", "list_apps"),
 }
 
 _SERVICE = re.compile(r"^[a-z0-9-]{2,40}$")
@@ -84,14 +92,20 @@ def tier(service: str, operation: str, params: Optional[dict[str, Any]] = None) 
     svc, op = (service or "").strip().lower(), _snake(operation)
     if not _SERVICE.match(svc) or not _OPERATION.match(op):
         return "T3", "not a valid AWS service or operation name"
-    if (svc, op) in _REFUSED:
+    if (svc, op) in _REFUSED or (svc == "sts" and op.startswith("assume_role")):
         return "T3", f"{svc}.{op} would expose a secret or a credential; it is never run"
     if (svc, op) in _SENSITIVE_READS:
         if svc == "ssm" and not (params or {}).get("WithDecryption"):
             return "T0", "AWS read"
         return "T1", f"{svc}.{op} returns stored contents; it runs after approval"
+    if svc == "apigateway" and any(v for k, v in (params or {}).items() if k.lower() in {"includevalue", "includevalues"}):
+        return "T3", f"{svc}.{op} with the key values would expose a secret; it is never run"
+    if svc == "ec2" and op == "describe_instance_attribute" and str((params or {}).get("Attribute")) == "userData":
+        return "T1", f"{svc}.{op} returns the start-up script, which can hold passwords; it runs after approval"
     if _READ.match(op) or (svc, op) in _READ_EXTRA:
         return "T0", "AWS read"
+    if svc in {"iam", "organizations", "sso-admin"}:
+        return "T2", "access change"
     if _DESTROY.match(op):
         return "T2", "AWS delete-family call"
     return "T1", "AWS change"
@@ -287,6 +301,26 @@ def status(scan: bool = False) -> dict[str, Any]:
 # Calls ------------------------------------------------------------------------------------------------
 
 
+_HOLDS_VALUES = {"variables", "environmentvariables"}
+_NAMED_VALUES = {"environment", "environmentvariables", "secrets"}
+_SECRET_FIELD = {"userdata", "masteruserpassword", "secretstring", "authtoken", "privatekey", "keymaterial"}
+_HIDDEN = "(hidden)"
+
+
+def without_values(value: Any, key: str = "") -> Any:
+    """The answer with the values of environment variables and secrets replaced. Their names stay."""
+    name = key.lower()
+    if isinstance(value, dict):
+        if name in _HOLDS_VALUES:
+            return {k: _HIDDEN for k in value}
+        if name in _NAMED_VALUES and "value" in {k.lower() for k in value}:
+            return {k: _HIDDEN if k.lower() == "value" else v for k, v in value.items()}
+        return {k: without_values(v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [without_values(v, key) for v in value]
+    return _HIDDEN if name in _SECRET_FIELD and value else value
+
+
 def _jsonable(value: Any, limit: int = 12000) -> Any:
     text = json.dumps(value, default=str)
     if len(text) <= limit:
@@ -326,7 +360,7 @@ def call(service: str, operation: str, params: Optional[dict[str, Any]] = None, 
         return {"ok": False, "summary": f"AWS {service}.{op} failed: {msg}"}
     if isinstance(result, dict):
         result.pop("ResponseMetadata", None)
-    return {"ok": True, "summary": f"AWS {service}.{op} answered.", "data": _jsonable(result)}
+    return {"ok": True, "summary": f"AWS {service}.{op} answered.", "data": _jsonable(without_values(result))}
 
 
 def _call_all_regions(sess: Any, service: str, operation: str, params: Optional[dict[str, Any]], level: str) -> dict[str, Any]:

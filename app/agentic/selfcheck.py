@@ -7,7 +7,7 @@ the model, and every one is a read (tier T0), so a self-check never needs an app
                             against the digest that was approved (when the plan pinned one)
   jenkins.set_tag           the job's config now holds the new tag
   vm.containers             the container is up (start/restart) or exited (stop), and the service is healthy
-  nginx.site                nginx -t passes
+  nginx.site                nginx -t passes and the site's address answers
   aws.route53_record        the name resolves to the new value
   vm.certbot                the https URL answers with a valid certificate
   vm.cron                   the marked crontab line is installed
@@ -27,11 +27,13 @@ from typing import Any, Optional
 _FAIL_WORDS = re.compile(r"\b(degraded|unhealthy|down|failed|failure|exited|dead|inactive|crashloop|restarting|mismatch|not running|error:)\b", re.I)
 _HEALTHY = re.compile(r"\b(is healthy|healthy\b|active\b|up \d|up about|running)\b", re.I)
 _NGINX_OK = re.compile(r"(syntax is ok|test is successful)", re.I)
+# The console writes this for a command that ran and ended with an error.
+_EXIT = re.compile(r"ended with exit code ([1-9]\d*)")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
-def _check(name: str, tool: str, args: dict[str, str], kind: str, job: str = "", expect: str = "", required: bool = True) -> dict[str, Any]:
-    return {"name": name, "kind": kind, "expect": expect, "required": required, "step": {"tool": tool, "tier": "T0", "job": job, "args": {k: str(v) for k, v in args.items() if v not in (None, "")}}}
+def _check(name: str, tool: str, args: dict[str, str], kind: str, job: str = "", expect: str = "", required: bool = True, target: str = "") -> dict[str, Any]:
+    return {"name": name, "kind": kind, "expect": expect, "target": target, "required": required, "step": {"tool": tool, "tier": "T0", "job": job, "args": {k: str(v) for k, v in args.items() if v not in (None, "")}}}
 
 
 def _service(step: dict[str, Any]) -> str:
@@ -70,14 +72,15 @@ def checks_for(step: dict[str, Any]) -> list[dict[str, Any]]:
             checks.append(_check(f"{step.get('job')} holds TAG={tag}", "jenkins.read_config", {"job": str(step.get("job"))}, "contains", job=str(step.get("job")), expect=tag))
     elif tool == "vm.containers":
         action = args.get("action") or "restart"
-        for target in [t.strip() for t in (args.get("targets") or service).split("||") if t.strip()][:3]:
-            checks.append(_check(f"{target} is {'stopped' if action == 'stop' else 'running'}", "vm.status", {"service": target, "machine": machine}, "stopped" if action == "stop" else "running"))
+        for target in [t.strip() for t in re.split(r"\|\||,", args.get("targets") or service) if t.strip()][:10]:
+            checks.append(_check(f"{target} is {'stopped' if action == 'stop' else 'running'}", "vm.status", {"service": target, "machine": machine}, "stopped" if action == "stop" else "running", target=target))
         if action != "stop" and service:
             checks.append(_check(f"{service} health endpoint", "obs.service_health", {"service": service}, "health", required=False))
     elif tool == "nginx.site":
         checks.append(_check("nginx configuration test", "vm.ssh", {"machine": machine, "command": "sudo nginx -t 2>&1"}, "nginx"))
-        if args.get("server_name") and args.get("action", "add") == "add":
-            checks.append(_check(f"https://{args['server_name']} answers", "https.check", {"url": f"https://{args['server_name']}"}, "ok", required=False))
+        domain = args.get("domain") or args.get("server_name") or ""
+        if domain and args.get("action", "add") == "add":
+            checks.append(_check(f"https://{domain} answers", "https.check", {"url": f"https://{domain}"}, "ok", required=False))
     elif tool == "aws.route53_record":
         if args.get("name") and args.get("action", "upsert") != "delete":
             checks.append(_check(f"{args['name']} resolves to {args.get('value', '')}", "dns.check", {"name": args["name"], "expect": args.get("value", ""), "wait_seconds": "120"}, "ok", expect=args.get("value", "")))
@@ -102,7 +105,7 @@ def checks_for(step: dict[str, Any]) -> list[dict[str, Any]]:
             if shown:
                 checks.append(_check("the resource exists as expected", "az.call", {"command": shown}, "ok"))
         elif machine and service:
-            checks.append(_check(f"{service} status on {machine}", "vm.status", {"service": service, "machine": machine}, "running", required=False))
+            checks.append(_check(f"{service} status on {machine}", "vm.status", {"service": service, "machine": machine}, "running", required=False, target=service))
     if service and tool not in {"jenkins.build", "vm.containers"} and not any(c["kind"] == "health" for c in checks):
         checks.append(_check(f"{service} health endpoint", "obs.service_health", {"service": service}, "health", required=False))
     return checks
@@ -128,6 +131,41 @@ def _az_show(command: str) -> str:
     return " ".join(shlex.quote(w) for w in words[:verb] + ["show"] + keep)
 
 
+def _target_rows(text: str, target: str) -> tuple[list[str], bool]:
+    """(the lines about exactly this container, whether only longer names such as api-worker for api were listed)."""
+    if not target:
+        return [], False
+    exact = re.compile(rf"(?<![\w./:-]){re.escape(target)}(?![\w.:-])", re.I)
+    state = re.compile(r"\b(up (\d|about|less)|exited|created|dead|restarting|paused|removal)\b", re.I)
+    rows = [line for line in text.split("\n") if state.search(line)]
+    mine = [line for line in rows if exact.search(line)]
+    return mine, bool(rows) and not mine
+
+
+def _running(text: str, target: str) -> Optional[bool]:
+    mine, others = _target_rows(text, target)
+    if others:
+        # A systemd unit of that name still counts; another container with a longer name does not.
+        return True if re.search(r"(?m)^\s*active\b", text) else None
+    text = "\n".join(mine) or text
+    up = bool(re.search(r"\bup \d|\bup about|\bup less|\bactive\b|\brunning\b", text, re.I))
+    if mine and re.search(r"\(unhealthy\)|\(paused\)", text, re.I):
+        return False
+    if re.search(r"\b(exited|dead|inactive|restarting|created)\b", text, re.I) and not re.search(r"\bup \d|\bup about|\bup less|\bactive\b", text, re.I):
+        return False
+    return up or None
+
+
+def _stopped(text: str, target: str) -> Optional[bool]:
+    mine, others = _target_rows(text, target)
+    if others:
+        return None
+    text = "\n".join(mine) or text
+    if re.search(r"\bup \d|\bup about|\bup less\b|(?m:^\s*active\b)", text, re.I):
+        return False
+    return True if re.search(r"\b(exited|dead|created|inactive|stopped|not running|no such container)\b", text, re.I) else None
+
+
 def evaluate(check: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     """{"ok": True | False | None, "detail": str}. None means the check could not tell."""
     text = str(result.get("summary") or "")
@@ -150,18 +188,20 @@ def evaluate(check: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         if expected in seen and not re.search(r"\bmismatch\b", text, re.I):
             return {"ok": True, "detail": f"running {expected[:19]}… as approved"}
         return {"ok": False, "detail": f"running {', '.join(sorted(d[:19] + '…' for d in seen))}, approved {expected[:19]}…"}
-    if kind == "running":
-        if re.search(r"\b(exited|dead|inactive|restarting|created)\b", text, re.I) and not re.search(r"\bup \d|\bup about|\bactive\b", text, re.I):
-            return {"ok": False, "detail": first}
-        return {"ok": bool(re.search(r"\bup \d|\bup about|\bup less|\bactive\b|\brunning\b", text, re.I)) or None, "detail": first}
-    if kind == "stopped":
-        if re.search(r"\bup \d|\bup about|\bup less\b", text, re.I):
-            return {"ok": False, "detail": first}
-        return {"ok": True, "detail": first}
+    if kind in {"running", "stopped"}:
+        # An answer such as "could not sign in" shows neither state.
+        if not result.get("ok"):
+            return {"ok": None, "detail": first}
+        target = check.get("target", "")
+        return {"ok": _running(text, target) if kind == "running" else _stopped(text, target), "detail": first}
     if kind == "nginx":
-        return {"ok": bool(_NGINX_OK.search(text)), "detail": first}
+        return {"ok": bool(_NGINX_OK.search(text)) and not re.search(r"\btest failed\b", text, re.I), "detail": first}
     if kind == "contains":
-        return {"ok": check.get("expect", "") in text, "detail": first}
+        if not result.get("ok"):
+            return {"ok": None, "detail": first}
+        # The whole value: 1.2 is not found in 1.2.3.
+        expected = re.escape(check.get("expect", ""))
+        return {"ok": bool(re.search(rf"(?<![\w.-]){expected}(?![\w-]|\.\w)", text)), "detail": first}
     if kind == "error_rate":
         count = error_count(text)
         return {"ok": None if count is None else True, "detail": first, "errors": count}
@@ -169,19 +209,25 @@ def evaluate(check: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     expected = check.get("expect", "")
     if not result.get("ok"):
         return {"ok": False, "detail": first}
+    if _EXIT.search(text):
+        return {"ok": False, "detail": first}
     if expected and expected not in text:
         return {"ok": False, "detail": f"expected {expected!r}; got: {first}"}
     return {"ok": True, "detail": first}
 
 
-def shows_working(tool: str, result: dict[str, Any]) -> bool:
+def shows_working(tool: str, result: dict[str, Any], target: str = "") -> bool:
     """False when a read that answered says that the thing it read is down."""
     kind = {"vm.status": "running", "obs.service_health": "health"}.get(tool)
-    return kind is None or evaluate({"kind": kind}, result)["ok"] is not False
+    return kind is None or evaluate({"kind": kind, "target": target}, result)["ok"] is not False
 
 
 def error_count(text: str) -> Optional[int]:
-    """The error-line count from an obs.error_rate reading ("error_lines=12 ..."), or None."""
+    """The error-line count from an obs.error_rate reading ("error_lines=12 ..."), or None.
+
+    A window with no log line at all is None too: silence is not proof that nothing went wrong."""
+    if re.search(r"\btotal_lines\s*=\s*0\b", text or ""):
+        return None
     match = re.search(r"error_lines\s*=\s*(\d+)", text or "")
     return int(match.group(1)) if match else None
 

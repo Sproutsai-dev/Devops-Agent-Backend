@@ -939,9 +939,9 @@ _FILTERS = frozenset({"grep", "egrep", "head", "tail", "wc", "sort", "uniq", "aw
 
 
 def _pipeline_tier(segment: str) -> tuple[str, str]:
-    from app.policy.classifier import classify
+    from app.policy.classifier import classify, filter_problem, split_pipes
 
-    parts = [part.strip() for part in segment.split("|")]
+    parts = split_pipes(segment)
     if any(not part for part in parts):
         return "T3", "empty command in a pipe"
     first = classify(parts[0], system="vm")
@@ -950,8 +950,9 @@ def _pipeline_tier(segment: str) -> tuple[str, str]:
         words = part.split()
         head = words[0]
         if head in _FILTERS:
-            if head == "awk" and "system(" in part:
-                return "T3", "awk running a command"
+            problem = filter_problem(part)
+            if problem:
+                return "T3", problem
             continue
         if head == "xargs":
             # xargs runs the command after its flags once per input line; only a read is allowed there.

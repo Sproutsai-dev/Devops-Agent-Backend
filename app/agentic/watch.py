@@ -4,11 +4,13 @@ A deploy is judged regressed when, over the watch window:
   * the health endpoint reads unhealthy in WATCH_CONSECUTIVE samples in a row, or
   * the error-line count is above max(baseline x WATCH_FACTOR, baseline + WATCH_MIN_DELTA) in WATCH_CONSECUTIVE
     samples in a row (with no baseline: above WATCH_MAX_ERRORS).
+The baseline is counted over a longer window than one sample, so per_window() brings it to the same length first.
 One noisy sample never triggers a rollback. A watch whose readings could not be taken ends "unverified", never "healthy".
 """
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Any, Optional
 
@@ -38,6 +40,17 @@ def samples_planned() -> int:
     return max(int(s["consecutive"]), int(s["minutes"] * 60 // max(1.0, s["interval"])))
 
 
+def window_minutes() -> int:
+    """How many minutes of log one sample counts. Without a pause between samples, the whole watch window."""
+    s = settings()
+    return max(1, int(s["interval"] // 60) if s["interval"] > 0 else int(s["minutes"]))
+
+
+def per_window(count: Optional[int], minutes: float) -> Optional[int]:
+    """A count taken over ``minutes``, as the count to expect in one sample's window."""
+    return None if count is None else math.ceil(count * window_minutes() / max(1.0, minutes))
+
+
 def threshold(baseline: Optional[int]) -> float:
     s = settings()
     if baseline is None:
@@ -63,5 +76,9 @@ def judge(baseline: Optional[int], samples: list[dict[str, Any]]) -> dict[str, A
     readable = [x for x in samples if x.get("errors") is not None or x.get("healthy") is not None]
     if not readable:
         return {"regressed": False, "verified": False, "reason": "no error count or health reading could be taken after the deploy"}
-    worst = max((x.get("errors") or 0) for x in samples)
-    return {"regressed": False, "verified": True, "reason": f"errors stayed within {int(limit)} (highest {worst}) and health held over {len(samples)} readings"}
+    counted = [x["errors"] for x in samples if x.get("errors") is not None]
+    health = [x["healthy"] for x in samples if x.get("healthy") is not None]
+    # Only what was really read is claimed.
+    errors_text = f"errors stayed within {int(limit)} (highest {max(counted)})" if counted else "no log line could be counted"
+    health_text = "health held" if health else "the health endpoint gave no reading"
+    return {"regressed": False, "verified": True, "reason": f"{errors_text} and {health_text} over {len(samples)} readings"}

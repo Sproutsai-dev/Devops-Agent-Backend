@@ -1,4 +1,17 @@
-"""The agent loop: act, observe, re-plan. Claude runs a step, reads the result, and picks the next step itself.
+"""The agent loop: act, observe, re-plan, until the goal is met or a person must act.
+
+A team of agents works in it (app/agentic/team.py). In every round, after the first evidence is gathered:
+
+    orchestrate --(research)--> up to 3 research agents at once --> orchestrate
+        ^   |-----(build)-----> build agent -> guard -> review agent --(approve)--> [review] -> approval -> act
+        |   |                       ^                        |---(revise)---+
+        |   |                       +------------------------+              |
+        |   |<-------------------------------------(reject)-----------------+
+        |   |-----(goal met)--> review agent checks the goal --(yes)--> done
+        +-- observe <--(no)-----------+     every change that worked also comes back here, so the goal decides the end
+            (stop)----> a person must act
+
+With AGENT_TEAM=off one agent does all of it, as "think" below:
 
     start --(fix / investigate)--> gather -> think -> guard --(reads)--------------------------> act
                                      ^                  |--(change, confidence < 90)--> review -> approval -> act
@@ -20,7 +33,10 @@ Safety model (unchanged from the decision service, enforced here in code, never 
   * an approved change runs through a single-use grant that holds a hash of exactly that step;
   * a rollback runs without a second approval only when an admin pre-approved that exact rollback together with the
     deploy; otherwise it waits for an admin like any change;
-  * budgets: 8 rounds, 20 commands, 30 minutes; the same error twice in a row stops the loop.
+  * the review agent only ever makes the gates stricter: its objection sends a change back or to a person, its silence
+    sends it to a person, and its approval replaces nobody's;
+  * budgets: 8 rounds, 20 commands, 60 agent calls, 30 minutes of work (waiting for a person is not counted); the same
+    error twice in a row stops the loop.
 """
 
 from __future__ import annotations
@@ -116,6 +132,22 @@ class AgentState(TypedDict, total=False):
     repeats: int
     status: str
     stop_reason: str
+    ready_at: float  # when the change started to wait for a person
+    # The team
+    team_on: bool
+    must_approve: bool  # a goal the planner read into the person's words: every change waits for an admin, whatever the setting
+    team_next: str  # which node works next
+    questions: list[str]  # what the research agents were asked
+    team: list[dict[str, Any]]  # what each agent did, in order, for the console
+    plan: list[dict[str, Any]]  # the orchestrator's task list
+    reports: list[dict[str, Any]]
+    brief: str  # what the build agent was asked for
+    objections: list[dict[str, Any]]
+    objection_count: int  # this round
+    research_passes: int  # this round
+    build_misses: int  # this round
+    peer: dict[str, Any]
+    calls: int
 
 
 Record = Callable[[AgentState], None]
@@ -251,6 +283,14 @@ def _short_args(result: dict[str, Any]) -> str:
     return " ".join(str(v)[:160] for v in (args.get("machine"), args.get("command"), args.get("action"), args.get("targets"), args.get("service"), result.get("job")) if v)
 
 
+def _earlier(state: AgentState) -> list[dict[str, Any]]:
+    """What each earlier round did and how it ended, short enough for a prompt."""
+    return [
+        {k: r.get(k) for k in ("round", "cause", "outcome", "error")} | {"ran": [f"{x.get('tool')} {_short_args(x)} ok={x.get('ok')} checks={x.get('verified', '')}: {str(x.get('summary') or x.get('error') or '')[:500]}" for x in r.get("results") or []]}
+        for r in state.get("rounds") or []
+    ]
+
+
 def _prompt(state: AgentState) -> list[Any]:
     from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -261,10 +301,7 @@ def _prompt(state: AgentState) -> list[Any]:
         "watch": "Watch a deploy.",
     }.get(mode, "Fix the failure below.")
     lessons = learning.prompt_block(state.get("lessons") or {})
-    rounds = [
-        {k: r.get(k) for k in ("round", "cause", "outcome", "error")} | {"ran": [f"{x.get('tool')} {_short_args(x)} ok={x.get('ok')} checks={x.get('verified', '')}: {str(x.get('summary') or x.get('error') or '')[:500]}" for x in r.get("results") or []]}
-        for r in state.get("rounds") or []
-    ]
+    rounds = _earlier(state)
     return [
         SystemMessage(
             content=(
@@ -300,6 +337,10 @@ def _prompt(state: AgentState) -> list[Any]:
 
 
 def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointer: Any, store: Any = None, sleep: Callable[[float], None] = time.sleep):
+    from app.agentic import team as agents
+
+    crew = agents.Team(model)
+
     def ctx(state: AgentState, **extra: Any) -> dict[str, Any]:
         return {"remediation_id": state.get("remediation_id"), "loop_id": state.get("remediation_id"), "chat_id": state.get("chat_id"), **extra}
 
@@ -312,7 +353,7 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
     def start(state: AgentState) -> dict[str, Any]:
         incident = state.get("incident") or state.get("failure") or {}
         lessons = learning.recall(store, {**incident, "service": state.get("service") or incident.get("service", "")})
-        return {"lessons": lessons, "phase": "watch" if state.get("mode") == "watch" else "loop"}
+        return {"lessons": lessons, "phase": "watch" if state.get("mode") == "watch" else "loop", "team_on": model is not None and agents.team_enabled()}
 
     def route_start(state: AgentState) -> str:
         return "watch" if state.get("mode") == "watch" else "gather"
@@ -326,7 +367,13 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
         for result in (state.get("results") or [])[-6:]:
             checks = "; ".join(f"{c.get('name')}: {'pass' if c.get('ok') else 'fail' if c.get('ok') is False else 'unknown'} ({c.get('detail', '')})" for c in result.get("checks") or [])
             evidence.append({"tool": f"last round: {result.get('tool')}", "args": str(result.get("args") or {}), "output": (str(result.get("summary") or result.get("error") or "")[:1600] + (f"\nChecks: {checks}" if checks else ""))})
-        return {"evidence": evidence, "round": int(state.get("round") or 0) + 1}
+        verdict = (state.get("watch") or {}).get("verdict") or {}
+        if verdict and state.get("team_on"):
+            evidence.append({"tool": "deploy watch", "args": str((state.get("watch") or {}).get("service") or ""), "output": f"{'verified' if verdict.get('verified') else 'could not be verified'}: {verdict.get('reason', '')}"})
+        return {"evidence": evidence, "round": int(state.get("round") or 0) + 1, "objection_count": 0, "research_passes": 0, "build_misses": 0}
+
+    def route_after_gather(state: AgentState) -> str:
+        return "orchestrate" if state.get("team_on") else "think"
 
     def think(state: AgentState) -> dict[str, Any]:
         if model is None:
@@ -340,6 +387,208 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
             if state.get("rejected"):
                 rule["diagnosis"]["stop_reason"] = "Every proposed step was refused: " + "; ".join(r["reason"] for r in state["rejected"])
             return rule
+
+    # The team ----------------------------------------------------------------------------------------------------
+
+    def say(state: AgentState, update: dict[str, Any], agent: str, kind: str, text: str, **extra: Any) -> None:
+        """One line of the team's work, saved at once so the console shows it while the next agent works."""
+        line = {"at": time.time(), "round": state.get("round") or 0, "agent": agent, "kind": kind, "text": str(text or "")[:900], **extra}
+        update["team"] = [*(update.get("team") or state.get("team") or []), line][-150:]
+        record({**state, **update, "planned": []})
+
+    def view(state: AgentState, raw_reports: bool = True) -> str:
+        return agents.case(dict(state), _names_block(state), learning.prompt_block(state.get("lessons") or {}), _earlier(state), MAX_ROUNDS, raw_reports)
+
+    def reader(state: AgentState) -> Callable[[Any], dict[str, Any]]:
+        """Runs one read an agent asked for. Anything that is not a read is refused here, whatever the agent calls it."""
+        machines, jobs = _known()
+        asked = str(state.get("question") or "")
+
+        def run(item: Any) -> dict[str, Any]:
+            args = {k: str(v) for k, v in (item.args or {}).items()}
+            if item.tool == "logs.search":
+                args["question"] = "\n".join(x for x in (asked, args.get("question", "")) if x)
+            elif item.tool == "vm.ssh" and args.get("command"):
+                args["command"] = with_log_period(args["command"], asked)
+            what = agents.shown_step({"tool": item.tool, "job": item.job, "args": {k: v for k, v in args.items() if k != "question"}})
+            tier, reason = step_tier(item.tool, args, item.job)
+            reason = reason or ("this changes something; only reads run here" if tier != "T0" else "") or _unknown_name(item.tool, args, item.job, machines, jobs)
+            if reason:
+                return {"what": what, "ok": False, "output": f"[refused: {reason}]"}
+            result = read(state, item.tool, args, item.job)
+            error = result.get("error") or {}
+            text = str(result.get("summary") or "") if result.get("ok") else f"[read failed: {error.get('class', 'error')}] {error.get('message') or result.get('summary') or ''}"
+            return {"what": what, "ok": bool(result.get("ok")), "output": text[:4000]}
+
+        return run
+
+    def object_to(state: AgentState, by: str, text: str) -> list[dict[str, Any]]:
+        return [*(state.get("objections") or []), {"round": state.get("round") or 0, "by": by, "text": text[:900]}][-12:]
+
+    def halt(state: AgentState, update: dict[str, Any], reason: str) -> dict[str, Any]:
+        update["diagnosis"] = {**(state.get("diagnosis") or {}), **(update.get("diagnosis") or {}), "fixed": False, "steps": [], "stop_reason": reason}
+        return {**update, "team_next": "stop", "planned": [], "rejected": []}
+
+    def orchestrate(state: AgentState) -> dict[str, Any]:
+        update: dict[str, Any] = {}
+        calls = int(state.get("calls") or 0)
+        if _cancelled(store, state):
+            return halt(state, update, "The loop was stopped.")
+        if calls >= agents.MAX_CALLS:
+            return halt(state, update, f"The team used its {agents.MAX_CALLS} agent calls without reaching the goal, so a person must look at it.")
+        passes = int(state.get("research_passes") or 0)
+        left = agents.MAX_RESEARCH_PASSES - passes
+        try:
+            turn = crew.orchestrate(view(state) + f"\n\nYour plan so far: {state.get('plan') or 'none yet'}\nResearch passes left this round: {left}." + ("" if left > 0 else " Choose build, goal_met or stop."))
+        except agents.AgentError as exc:
+            # Without the orchestrator only the fixed rule is left: retry a transient failure once, else a person takes over.
+            rule = _rule_diagnosis(state)
+            update["calls"] = calls + 1
+            update["diagnosis"] = {**rule, "cause": f"The orchestrator did not answer ({exc}); falling back to a retry rule."}
+            if any(s.get("ok") and s.get("tier") != "T0" for s in state.get("results") or []):
+                return halt(state, update, "The last change ran and its checks passed, but the orchestrator did not answer, so nobody confirmed the whole goal.")
+            if not rule["steps"]:
+                return halt(state, update, f"The orchestrator did not answer ({exc}), so a person must look at it.")
+            say(state, update, "orchestrator", "fail", f"No answer ({exc}). Trying the failed step once more.")
+            return {**update, "team_next": "guard"}
+        chosen = turn.next
+        questions = [q.strip() for q in turn.research if q.strip()][: agents.MAX_RESEARCHERS]
+        if chosen == "research" and (left <= 0 or not questions):
+            chosen = "build" if turn.build.strip() else "stop"
+        if chosen == "build" and not turn.build.strip():
+            chosen = "stop"
+        update.update(
+            {
+                "review": {},
+                "approval": {},
+                "questions": questions,
+                "calls": calls + 1,
+                "plan": [t.model_dump() for t in turn.plan[:8]] or state.get("plan") or [],
+                "brief": turn.build.strip(),
+                "diagnosis": {"cause": turn.cause, "confidence": turn.confidence, "fixed": chosen == "goal_met", "steps": [], "verify": None, "summary": turn.summary or turn.reason, "stop_reason": ""},
+            }
+        )
+        said = turn.reason or turn.cause
+        if chosen == "research":
+            say(state, update, "orchestrator", "assign", said, to="research", tasks=questions)
+            return {**update, "team_next": "research"}
+        if chosen == "build":
+            say(state, update, "orchestrator", "assign", said, to="build", tasks=[turn.build.strip()[:400]])
+            return {**update, "team_next": "build"}
+        if chosen == "goal_met":
+            say(state, update, "orchestrator", "assign", turn.summary or said, to="review", tasks=["Check that the goal is reached"])
+            return {**update, "team_next": "accept"}
+        reason = turn.stop_reason.strip()
+        if not reason and not (state.get("mode") == "investigate" and turn.summary.strip()):
+            refused = "; ".join(r["reason"] for r in state.get("rejected") or [])
+            reason = "The team could not find a safe next step." + (f" {turn.reason}" if turn.reason else "") + (f" The last one was refused: {refused}" if refused else "")
+        say(state, update, "orchestrator", "stop", reason or turn.summary)
+        return halt(state, update, reason)
+
+    def by_team(state: AgentState) -> str:
+        return state.get("team_next") or "stop"
+
+    def research(state: AgentState) -> dict[str, Any]:
+        update: dict[str, Any] = {}
+        found = crew.research(view(state, raw_reports=False), state.get("questions") or [], reader(state))
+        for report in found:
+            reads = [{"what": item["what"], "ok": item["ok"]} for item in report["reads"]]
+            text = report["findings"] or report["unknown"] or "Nothing found."
+            say(state, update, "research", "report" if report["findings"] else "fail", text, question=report["question"], confidence=report["confidence"], reads=reads)
+        reports = [{k: v for k, v in report.items() if k != "calls"} | {"round": state.get("round") or 0} for report in found]
+        update["reports"] = [*(state.get("reports") or []), *reports][-10:]
+        update["calls"] = int(state.get("calls") or 0) + sum(int(r.get("calls") or 1) for r in found)
+        update["research_passes"] = int(state.get("research_passes") or 0) + 1
+        return update
+
+    def build(state: AgentState) -> dict[str, Any]:
+        update: dict[str, Any] = {"calls": int(state.get("calls") or 0) + 1}
+        diagnosis = dict(state.get("diagnosis") or {})
+        misses = int(state.get("build_misses") or 0)
+        if _cancelled(store, state):
+            return halt(state, update, "The loop was stopped.")
+        try:
+            turn = crew.build(view(state), state.get("brief") or "")
+            why_not = turn.cannot.strip() or ("" if turn.change else "The build agent wrote no change.")
+        except agents.AgentError as exc:
+            turn, why_not = None, f"The build agent did not answer ({exc})."
+        if turn is None or turn.change is None or why_not:
+            say(state, update, "build", "fail", why_not)
+            if misses >= 1:
+                return halt(state, update, f"No safe change could be written: {why_not}")
+            return {**update, "build_misses": misses + 1, "objections": object_to(state, "build agent", why_not), "team_next": "orchestrate"}
+        change = turn.change.model_dump()
+        diagnosis.update(steps=[change], verify=turn.check.model_dump() if turn.check else None, cause=diagnosis.get("cause") or turn.cause)
+        update["diagnosis"] = diagnosis
+        say(state, update, "build", "change", change.get("why") or turn.cause, step=agents.shown_step(change), confidence=change.get("confidence"))
+        return {**update, "team_next": "guard"}
+
+    def peer(state: AgentState) -> dict[str, Any]:
+        """The review agent checks the change before any person sees it."""
+        update: dict[str, Any] = {}
+        diagnosis = state.get("diagnosis") or {}
+        planned = [dict(s) for s in state.get("planned") or []]
+        change = next(s for s in planned if s["tier"] != "T0")
+        if _cancelled(store, state):
+            return halt(state, update, "The loop was stopped.")
+        described = f"{agents.shown_step(change)}\nWhy: {change.get('why', '')}\nCause it relies on: {diagnosis.get('cause', '')}\nBuild agent's confidence: {change.get('confidence')}" + (f"\nNot sure: {change['unsure']}" if change.get("unsure") else "")
+        limit = review_threshold()
+        try:
+            turn, reads, calls = crew.review(view(state), described, reader(state))
+        except agents.AgentError as exc:
+            # Silence is never an approval: a person looks at the change instead.
+            note = f"The review agent did not answer ({exc}), so a person must check this change."
+            change.update(confidence=min(change["confidence"], limit - 1), unsure=" ".join(x for x in (change.get("unsure"), note) if x))
+            update["calls"] = int(state.get("calls") or 0) + 1
+            say(state, update, "review", "fail", note)
+            return {**update, "planned": planned, "peer": {"status": "unavailable", "summary": note}, "team_next": "people"}
+        update["calls"] = int(state.get("calls") or 0) + calls
+        concerns = [c.strip() for c in turn.concerns if c.strip()][:6]
+        update["peer"] = {"status": "reviewed", "verdict": turn.verdict, "confidence": turn.confidence, "concerns": concerns, "summary": turn.summary}
+        shown = [{"what": item["what"], "ok": item["ok"]} for item in reads]
+        say(state, update, "review", turn.verdict, turn.summary or "; ".join(concerns) or turn.verdict, concerns=concerns, confidence=turn.confidence, reads=shown)
+        if turn.verdict == "approve":
+            if turn.confidence < limit:
+                change["unsure"] = " ".join(x for x in (change.get("unsure"), "Review agent: " + ("; ".join(concerns) or turn.summary or "not fully sure this is right.")) if x)
+            change["confidence"] = min(change["confidence"], turn.confidence)
+            return {**update, "planned": planned, "team_next": "people"}
+        count = int(state.get("objection_count") or 0) + 1
+        text = "; ".join(concerns) or turn.summary or f"verdict {turn.verdict}"
+        update.update(objection_count=count, objections=object_to(state, "review agent", f"{agents.shown_step(change)[:300]}: {text}"))
+        if count <= agents.MAX_OBJECTIONS:
+            return {**update, "planned": [], "team_next": "build" if turn.verdict == "revise" else "orchestrate"}
+        if turn.verdict == "reject":
+            return halt(state, update, f"The review agent refused the change {count} times: {text}")
+        # The two agents do not agree on a detail: a person decides, with the objection in front of them.
+        change.update(confidence=min(change["confidence"], turn.confidence, limit - 1), unsure=f"Review agent: {text}")
+        return {**update, "planned": planned, "team_next": "people"}
+
+    def route_after_peer(state: AgentState) -> str:
+        return to_people(state) if by_team(state) == "people" else by_team(state)
+
+    def accept(state: AgentState) -> dict[str, Any]:
+        """The orchestrator says the goal is met: the review agent checks it before the loop may end."""
+        diagnosis = dict(state.get("diagnosis") or {})
+        update: dict[str, Any] = {"results": [], "planned": [], "rejected": [], "deferred": []}
+        try:
+            turn, reads, calls = crew.goal_met(view(state), diagnosis.get("summary") or diagnosis.get("cause") or "", reader(state))
+        except agents.AgentError as exc:
+            diagnosis["unchecked"] = f"The review agent did not answer ({exc}), so the result was not checked a second time."
+            update.update(diagnosis=diagnosis, calls=int(state.get("calls") or 0) + 1)
+            say(state, update, "review", "fail", diagnosis["unchecked"])
+            return update
+        update["calls"] = int(state.get("calls") or 0) + calls
+        shown = [{"what": item["what"], "ok": item["ok"]} for item in reads]
+        if turn.met:
+            say(state, update, "review", "approve", turn.summary or "The goal is reached.", reads=shown)
+            return update
+        gap = turn.gap or turn.summary or "The evidence does not show it."
+        diagnosis["fixed"] = False
+        update.update(diagnosis=diagnosis, objections=object_to(state, "review agent", f"The goal is not reached yet: {gap}"))
+        say(state, update, "review", "revise", f"Not reached yet: {gap}", reads=shown)
+        return update
+
+    # Gates ---------------------------------------------------------------------------------------------------------
 
     def guard(state: AgentState) -> dict[str, Any]:
         diagnosis = state.get("diagnosis") or {}
@@ -381,7 +630,7 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
                 if step["confidence"] < review_threshold() and not step["unsure"]:
                     step["unsure"] = "The cause or a value in this change is inferred; confirm it before approving."
             planned.append(step)
-        update: dict[str, Any] = {"planned": planned, "rejected": rejected, "deferred": deferred, "review": {}, "approval": {}}
+        update: dict[str, Any] = {"planned": planned, "rejected": rejected, "deferred": deferred, "review": {}, "approval": {}, "peer": {}, "ready_at": time.time()}
         update["refusals"] = int(state.get("refusals") or 0) + 1 if rejected and not planned else 0
         if diagnosis.get("fixed") and not any(s["tier"] != "T0" for s in planned):
             update["results"] = []
@@ -397,24 +646,41 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
             return "gather" if again else "stop"
         if not any(s["tier"] != "T0" for s in state.get("planned") or []):
             return "act"
+        return "peer" if state.get("team_on") else to_people(state)
+
+    def to_people(state: AgentState) -> str:
         writes = [s for s in state.get("planned") or [] if s["tier"] != "T0"]
         if min(s.get("confidence", 100) for s in writes) < review_threshold():
             return "review"
         return "approval"
+
+    def waited(state: AgentState) -> dict[str, float]:
+        """The time a person took to answer does not count against the loop's 30 minutes."""
+        now = time.time()
+        return {"started": float(state.get("started") or now) + max(0.0, now - float(state.get("ready_at") or now)), "ready_at": now}
 
     def review(state: AgentState) -> dict[str, Any]:
         writes = [s for s in state.get("planned") or [] if s["tier"] != "T0"]
         items = [{"step": s["id"], "tool": s["tool"], "confidence": s.get("confidence", 0), "reason": s.get("unsure", "")} for s in writes]
         record({**state, "status": "needs_review", "review": {"items": items, "threshold": review_threshold()}})
         answer = interrupt({"remediation_id": state.get("remediation_id"), "review": items, "steps": state.get("planned")})
-        return {"review": {"items": items, **(answer or {})}}
+        update: dict[str, Any] = {"review": {"items": items, **(answer or {})}, **waited(state)}
+        note = str((answer or {}).get("note") or "").strip()
+        if state.get("team_on") and (answer or {}).get("action") == "change" and note:
+            # The person said what is wrong: the orchestrator plans again with it.
+            update.update(objections=object_to(state, "the person who reviewed it", note), planned=[])
+            say(state, update, "person", "revise", note)
+        return update
 
     def route_after_review(state: AgentState) -> str:
-        return "approval" if (state.get("review") or {}).get("action") == "confirm" else "stop"
+        answer = state.get("review") or {}
+        if answer.get("action") == "confirm":
+            return "approval"
+        return "orchestrate" if state.get("team_on") and answer.get("action") == "change" and str(answer.get("note") or "").strip() else "stop"
 
     def approval(state: AgentState) -> dict[str, Any]:
         writes = [s for s in state.get("planned") or [] if s["tier"] != "T0"]
-        auto = state.get("requester_role") == "admin" and not admin_writes_need_approval()
+        auto = state.get("requester_role") == "admin" and not admin_writes_need_approval() and not state.get("must_approve")
         if auto:
             answer = {"approved": True, "by": state.get("requested_by") or "admin", "auto": True}
         else:
@@ -424,7 +690,7 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
         if answer.get("approved"):
             for step in writes:
                 issued[_gkey(state, step)] = grant_store.issue(store, str(state.get("remediation_id") or ""), step, str(answer.get("by") or ""), "auto (admin's own change)" if auto else "approved")
-        return {"approval": answer, "grants": issued}
+        return {"approval": answer, "grants": issued, **waited(state)}
 
     def route_after_approval(state: AgentState) -> str:
         return "act" if (state.get("approval") or {}).get("approved") else "stop"
@@ -447,10 +713,15 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
                     results.append({**step, "ok": False, "summary": "", "error": {"class": "refused", "message": "No admin grant for this change; it was not run."}})
                     break
                 extra = {"grant": grant, "approved": True, "fix": True}
+                if step["tool"] == "jenkins.build" and state.get("phase") != "rollback":
+                    watch_state = {}  # every deploy of the loop is watched on its own, never against the one before it
                 if step["tool"] == "jenkins.build" and step["args"].get("service") and "baseline" not in watch_state:
                     # The error count just before a deploy is the baseline the watch compares against.
-                    base = read(state, "obs.error_rate", {"service": step["args"]["service"], "minutes": str(int(watch.settings()["minutes"]))})
-                    watch_state["baseline"] = selfcheck.error_count(str(base.get("summary") or ""))
+                    minutes, window = int(watch.settings()["minutes"]), watch.window_minutes()
+                    # The last minute is read too: a busy service's long count stops at the log limit and reads too low.
+                    counts = [watch.per_window(selfcheck.error_count(str(read(state, "obs.error_rate", {"service": step["args"]["service"], "minutes": str(span)}).get("summary") or "")), span) for span in sorted({minutes, window})]
+                    watch_state["baseline"] = max((c for c in counts if c is not None), default=None)
+                    watch_state["baseline_minutes"] = window
                     watch_state["service"] = step["args"]["service"]
             outcome = execute({k: v for k, v in step.items() if k not in {"why", "confidence", "unsure"}}, ctx(state, **extra))
             commands += 1
@@ -499,10 +770,13 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
         # The baseline is read before the deploy (by the loop's act step, or by the console before its deploy).
         # A reading taken now would already include the new release, so without one the absolute limit applies.
         info.setdefault("baseline", None)
+        # The console counts its baseline over 10 minutes; a sample covers one interval.
+        info["baseline"] = watch.per_window(info["baseline"], float(info.get("baseline_minutes") or 10))
+        info["baseline_minutes"] = watch.window_minutes()
         record({**state, "status": "watching", "watch": info})
         samples = list(info.get("samples") or [])
         interval = watch.settings()["interval"]
-        window = str(max(1, int(interval // 60) or 1))
+        window = str(watch.window_minutes())
         for _ in range(watch.samples_planned()):
             if _cancelled(store, state):
                 break
@@ -579,7 +853,7 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
                 if check_step and check_step.get("tool") in READ_TOOLS and step_tier(str(check_step.get("tool")), {k: str(v) for k, v in (check_step.get("args") or {}).items()}, str(check_step.get("job") or ""))[0] == "T0":
                     outcome = read(state, str(check_step["tool"]), check_step.get("args") or {}, str(check_step.get("job") or ""))
                     # The read answering is not enough: "Exited (1)" is a successful read of a container that is down.
-                    ok = bool(outcome.get("ok")) and selfcheck.shows_working(str(check_step["tool"]), outcome)
+                    ok = bool(outcome.get("ok")) and selfcheck.shows_working(str(check_step["tool"]), outcome, str((check_step.get("args") or {}).get("service") or ""))
                     error = outcome.get("error") or ("" if ok else outcome.get("summary"))
                 elif results:
                     ok = all(r.get("ok") for r in results)
@@ -587,7 +861,9 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
                     error = (failed or {}).get("error") or ""
                 else:
                     # "Fixed" is accepted only with evidence that was really read.
-                    ok = bool(diagnosis.get("fixed")) and any(not str(e.get("output") or "[read failed").startswith("[read failed") for e in state.get("evidence") or [])
+                    seen = any(not str(e.get("output") or "[read failed").startswith("[read failed") for e in state.get("evidence") or [])
+                    seen = seen or any(item.get("ok") for report in state.get("reports") or [] for item in report.get("reads") or [])
+                    ok = bool(diagnosis.get("fixed")) and seen
                     error = "" if ok else "Nothing could be read, so it is not known whether the problem is gone."
                 # A change whose own self-check failed is never "fixed", whatever the final read says.
                 if any(r.get("verified") == "failed" for r in results):
@@ -597,9 +873,19 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
                     stop_reason_watch = "The deploy ran, but the watch could not verify it: " + str((info["verdict"] or {}).get("reason", ""))
                 status, stop_reason = ("fixed", stop_reason_watch) if ok else ("running", "")
                 outcome_label = "fixed" if ok else "not_fixed"
-                if mode == "investigate" and ok and not writes_ran:
+                if state.get("team_on"):
+                    changed = [r for round_ in state.get("rounds") or [] for r in round_.get("results") or [] if r.get("tier") != "T0" and r.get("ok")]
+                    if ok and writes_ran:
+                        # One change worked. Whether the whole goal is reached is for the orchestrator and the review agent.
+                        status, stop_reason, outcome_label = "running", "", "change_worked"
+                    elif ok:
+                        unverified = info.get("verdict") and not (info["verdict"] or {}).get("verified") and any(r.get("tool") == "jenkins.build" for r in changed)
+                        notes = [diagnosis.get("summary"), diagnosis.get("unchecked"), "The deploy watch could not verify it: " + str(info["verdict"].get("reason", "")) if unverified else ""]
+                        stop_reason = " ".join(str(n).strip() for n in notes if n)
+                        writes_ran = bool(changed)
+                if status == "fixed" and mode == "investigate" and not writes_ran:
                     status, outcome_label = "investigated", "investigated"
-                    stop_reason = diagnosis.get("summary") or diagnosis.get("cause") or "Nothing needs a change."
+                    stop_reason = stop_reason or diagnosis.get("summary") or diagnosis.get("cause") or "Nothing needs a change."
         sig = signature(error) if not ok else ""
         repeats = int(state.get("repeats") or 0) + 1 if sig and sig == state.get("last_signature") else 0
         if status == "running":
@@ -665,14 +951,19 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
         return {}
 
     graph = StateGraph(AgentState)
-    for name, fn in (("start", start), ("gather", gather), ("think", think), ("guard", guard), ("review", review), ("approval", approval), ("act", act), ("check", check), ("watch", watch_node), ("judge", judge), ("observe", observe), ("stop", stop), ("learn", learn)):
+    for name, fn in (("start", start), ("gather", gather), ("orchestrate", orchestrate), ("research", research), ("build", build), ("peer", peer), ("accept", accept), ("think", think), ("guard", guard), ("review", review), ("approval", approval), ("act", act), ("check", check), ("watch", watch_node), ("judge", judge), ("observe", observe), ("stop", stop), ("learn", learn)):
         graph.add_node(name, fn)
     graph.add_edge(START, "start")
     graph.add_conditional_edges("start", route_start, {"watch": "watch", "gather": "gather"})
-    graph.add_edge("gather", "think")
+    graph.add_conditional_edges("gather", route_after_gather, {"orchestrate": "orchestrate", "think": "think"})
+    graph.add_conditional_edges("orchestrate", by_team, {"research": "research", "build": "build", "accept": "accept", "guard": "guard", "stop": "stop"})
+    graph.add_edge("research", "orchestrate")
+    graph.add_conditional_edges("build", by_team, {"guard": "guard", "orchestrate": "orchestrate", "stop": "stop"})
+    graph.add_conditional_edges("peer", route_after_peer, {"review": "review", "approval": "approval", "build": "build", "orchestrate": "orchestrate", "stop": "stop"})
+    graph.add_edge("accept", "observe")
     graph.add_edge("think", "guard")
-    graph.add_conditional_edges("guard", route_after_guard, {"observe": "observe", "stop": "stop", "act": "act", "review": "review", "approval": "approval", "gather": "gather"})
-    graph.add_conditional_edges("review", route_after_review, {"approval": "approval", "stop": "stop"})
+    graph.add_conditional_edges("guard", route_after_guard, {"observe": "observe", "stop": "stop", "act": "act", "peer": "peer", "review": "review", "approval": "approval", "gather": "gather"})
+    graph.add_conditional_edges("review", route_after_review, {"approval": "approval", "orchestrate": "orchestrate", "stop": "stop"})
     graph.add_conditional_edges("approval", route_after_approval, {"act": "act", "stop": "stop"})
     graph.add_edge("act", "check")
     graph.add_conditional_edges("check", route_after_check, {"observe": "observe", "judge": "judge", "watch": "watch"})

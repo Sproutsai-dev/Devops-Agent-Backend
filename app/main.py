@@ -67,6 +67,14 @@ def log_database_connection() -> None:
     connect_from_keyvault()
 
 
+def require_database() -> None:
+    """REQUIRE_MONGO=on (docker-compose.yml): refuse to start without the database instead of keeping chats and approvals in memory."""
+    from app.store.mongo_client import status
+
+    if os.environ.get("REQUIRE_MONGO", "off").lower() == "on" and not status()["connected"]:
+        raise RuntimeError(f"The database is required and did not connect: {status()['detail']}")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Log Key Vault names and the Mongo ping once, when the API process starts."""
@@ -82,6 +90,7 @@ async def lifespan(_app: FastAPI):
         log_keyvault_inventory()
         log_pem_inventory()
         log_database_connection()
+        require_database()
         log_ses_status()
         from app.notify.outbox import get_outbox
 
@@ -102,6 +111,9 @@ async def lifespan(_app: FastAPI):
         from app.agentic.service import install_finish_hook
 
         install_finish_hook()
+        from app.decide.remediation import close_interrupted_later
+
+        close_interrupted_later()
         start_poller()
     yield
 

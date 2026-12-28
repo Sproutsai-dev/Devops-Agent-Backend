@@ -25,8 +25,11 @@ logger = logging.getLogger(__name__)
 
 REMEDIATIONS = "remediations"
 # Fields of the loop state copied onto the remediation document the console reads.
-_SHOWN = ("mode", "title", "incident", "round", "commands", "rounds", "stop_reason", "checks", "watch", "rollback", "lessons", "review")
+_SHOWN = ("mode", "title", "incident", "round", "commands", "rounds", "stop_reason", "checks", "watch", "rollback", "lessons", "review", "team", "plan", "peer", "calls")
 TERMINAL = {"fixed", "stopped", "investigated", "healthy", "unverified", "rolled_back", "rollback_failed", "regressed", "aborted"}
+_WORKING = ("running", "watching", "stopping")
+# Longer than any single step or agent call: a loop that has not moved for this long after a start has no process.
+_INTERRUPTED_AFTER_SECONDS = 1800
 
 
 class RemediationError(Exception):
@@ -110,7 +113,8 @@ class Remediations:
             failure=constraints.get("failure") or {},
             service=constraints.get("service", ""),
             question=constraints.get("question", ""),
-            title=f"Fix: {(constraints.get('failure') or {}).get('message') or constraints.get('question') or 'the last failure'}"[:160],
+            must_approve=bool(constraints.get("must_approve")),
+            title=str(constraints.get("title") or "")[:160] or f"Fix: {(constraints.get('failure') or {}).get('message') or constraints.get('question') or 'the last failure'}"[:160],
         )
 
     def start_investigation(self, incident: dict[str, Any], title: str, trigger_id: str = "") -> dict[str, Any]:
@@ -158,7 +162,7 @@ class Remediations:
             rollback_preapproved_by=pre if rollback else "",
         )
 
-    def _begin(self, prefix: str, mode: str, chat_id: str, decision_id: str, principal: dict[str, Any], failure: dict[str, Any], service: str, question: str, title: str, incident: Optional[dict[str, Any]] = None, trigger_id: str = "", watch: Optional[dict[str, Any]] = None, rollback: Optional[list[dict[str, Any]]] = None, rollback_preapproved_by: str = "") -> dict[str, Any]:
+    def _begin(self, prefix: str, mode: str, chat_id: str, decision_id: str, principal: dict[str, Any], failure: dict[str, Any], service: str, question: str, title: str, incident: Optional[dict[str, Any]] = None, trigger_id: str = "", watch: Optional[dict[str, Any]] = None, rollback: Optional[list[dict[str, Any]]] = None, rollback_preapproved_by: str = "", must_approve: bool = False) -> dict[str, Any]:
         rid = self.store.next_id(prefix)
         doc = self.store.put(
             REMEDIATIONS,
@@ -204,12 +208,13 @@ class Remediations:
             "watch": watch or {},
             "rollback": rollback or [],
             "rollback_preapproved_by": rollback_preapproved_by,
+            "must_approve": must_approve,
         }
         self._run(rid, state)
         return self.store.get(REMEDIATIONS, rid) or doc
 
     def _run(self, rid: str, payload: Any) -> None:
-        config = {"configurable": {"thread_id": rid}, "recursion_limit": 200}
+        config = {"configurable": {"thread_id": rid}, "recursion_limit": 400}
 
         def go() -> None:
             try:
@@ -265,6 +270,28 @@ class Remediations:
         body.update({"status": "aborted", "abort": True, "aborted_by": by.get("user_id", ""), "aborted_at": now_iso(), "stop_reason": f"Stopped by {by.get('user_id') or 'a person'}; {revoked} unused approval(s) withdrawn.", "pending_steps": []})
         return self.store.put(REMEDIATIONS, rid, body)
 
+    def working(self) -> dict[str, str]:
+        """Loops that were at work, with their last update. One that waits for a person is not among them: its answer continues it."""
+        return {row["id"]: str(row.get("updated_at") or "") for status in _WORKING for row in self.store.find(REMEDIATIONS, {"status": status})}
+
+    def close_interrupted(self, before: dict[str, str]) -> list[str]:
+        """Close the loops in `before` that have not moved since: the process that ran them is gone, and they would show as running forever."""
+        closed = []
+        for rid, updated_at in before.items():
+            doc = self.store.get(REMEDIATIONS, rid) or {}
+            if doc.get("status") not in _WORKING or str(doc.get("updated_at") or "") != updated_at:
+                continue
+            reason = "The agent restarted while it was working on this. If a change was running, check its result, then ask again."
+            if self.store.claim(REMEDIATIONS, rid, {"status": doc["status"], "updated_at": doc.get("updated_at")}, {"status": "stopped", "stop_reason": reason, "finished_at": now_iso(), "pending_steps": []}):
+                grant_store.revoke_loop(self.store, rid)
+                closed.append(rid)
+                if self.on_finish is not None:
+                    try:
+                        self.on_finish(self.store.get(REMEDIATIONS, rid) or doc)
+                    except Exception as exc:
+                        logger.info("loop finish hook failed id=%s error=%s", rid, type(exc).__name__)
+        return closed
+
     def list(self, mode: str = "", limit: int = 50) -> list[dict[str, Any]]:
         filt = {"mode": mode} if mode else {}
         return self.store.find(REMEDIATIONS, filt, sort_key="started_at", descending=True, limit=limit)
@@ -286,6 +313,26 @@ def get_remediations() -> Remediations:
 def set_remediations(value: Optional[Remediations]) -> None:
     global _remediations
     _remediations = value
+
+
+def close_interrupted_later(wait: float = _INTERRUPTED_AFTER_SECONDS) -> threading.Thread:
+    """At start: note the loops an earlier process left at work, and close those that are still where they were after `wait` seconds."""
+
+    def run() -> None:
+        try:
+            before = get_remediations().working()
+            if not before:
+                return
+            time.sleep(wait)
+            closed = get_remediations().close_interrupted(before)
+            if closed:
+                logger.info("loops closed after a restart: %s", ", ".join(closed))
+        except Exception as exc:
+            logger.info("interrupted loops were not checked error=%s", type(exc).__name__)
+
+    thread = threading.Thread(target=run, name="interrupted-loops", daemon=True)
+    thread.start()
+    return thread
 
 
 def _with_local_reads(execute: Executor) -> Executor:

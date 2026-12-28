@@ -6,3 +6,7 @@ __pycache__
 .pytest_cache
 *.pem
 keyfile.json
+
+.data
+.mongo-data
+.mongo-log

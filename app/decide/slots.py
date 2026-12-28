@@ -268,6 +268,25 @@ def make_chat_model(model_name: str = ""):
         return None
 
 
+def system_message(model: Any, *parts: str):
+    """The instructions as one system message, the most stable part first.
+
+    On Bedrock each part but the last ends with a cache point: a next question, or a corrected draft, within five
+    minutes reads the unchanged start from Bedrock's cache, which is faster and costs a tenth. Any other model gets
+    plain text. DECIDE_PROMPT_CACHE=off turns it off."""
+    from langchain_core.messages import SystemMessage
+
+    if type(model).__name__ != "ChatBedrockConverse" or os.environ.get("DECIDE_PROMPT_CACHE", "on").lower() == "off":
+        return SystemMessage(content="".join(parts))
+    content: list[Any] = []
+    for i, part in enumerate(parts):
+        if part:
+            content.append({"type": "text", "text": part})
+            if i < len(parts) - 1:
+                content.append({"cachePoint": {"type": "default"}})
+    return SystemMessage(content=content)
+
+
 def history_messages(turns: list[dict[str, Any]]):
     """The chat's last turns as LangChain messages."""
     from langchain_core.messages import AIMessage, HumanMessage

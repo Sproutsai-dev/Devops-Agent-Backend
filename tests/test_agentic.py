@@ -12,6 +12,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from app.agentic import grants, learning, selfcheck, triggers, watch
 from app.decide.remediation import Remediations, set_remediations
 from app.decide.store import MemoryDocStore, set_default_store
+from scripted_model import ScriptedModel as FakeModel
 
 ADMIN = {"user_id": "admin-1", "role": "admin", "email": "admin@example.com"}
 MEMBER = {"user_id": "member-1", "role": "member", "email": "member@example.com"}
@@ -62,24 +63,9 @@ class Console:
         return [s for s, _ in self.calls if s.get("tier", "T0") != "T0"]
 
 
-class FakeModel:
-    def __init__(self, diagnoses):
-        self.diagnoses = list(diagnoses)
-        self.prompts: list[str] = []
-
-    def with_structured_output(self, schema):
-        model = self
-
-        class Runner:
-            def invoke(self, messages):
-                model.prompts.append("\n".join(str(m.content) for m in messages))
-                return schema(**model.diagnoses.pop(0))
-
-        return Runner()
-
-
-@pytest.fixture()
-def store(monkeypatch):
+@pytest.fixture(params=["one agent", "team"])
+def store(monkeypatch, request):
+    monkeypatch.setenv("AGENT_TEAM", "on" if request.param == "team" else "off")
     db = MemoryDocStore()
     set_default_store(db)
     monkeypatch.setenv("AGENT_WATCH_INTERVAL_SECONDS", "0")
@@ -130,7 +116,8 @@ def test_one_change_per_round_then_replan_with_the_result(store):
     # Self-checks ran after the change and the model saw them in the next round.
     checks = doc["rounds"][0]["results"][-1]["checks"]
     assert any(c["name"].startswith("sptsbackend is running") for c in checks)
-    assert "Checks:" in model.prompts[1] and "held back" in model.prompts[1]
+    later = "\n".join(model.prompts[1:])
+    assert "Checks:" in later and ("held back" in later or doc.get("team"))
     assert doc["status"] == "fixed" and doc["round"] == 2
     assert [r["outcome"] for r in doc["rounds"]] == ["not_fixed", "fixed"]
 
@@ -388,7 +375,8 @@ def test_investigation_reads_then_reports_without_changing_anything(store):
     incident = triggers.from_alertmanager({"alerts": [{"status": "firing", "labels": {"alertname": "HighErrorRate", "service": "api", "severity": "warning"}}]})[0]
     doc = fixes.start_investigation(incident, "Alert HighErrorRate on api")
     assert doc["status"] == "investigated" and "upstream" in doc["stop_reason"].lower()
-    assert console.writes() == [] and doc["round"] == 2
+    # The single agent reads in one round and reports in the next; the team's research comes back in the same round.
+    assert console.writes() == [] and doc["round"] == (1 if doc.get("team") else 2)
     assert store.get("incident_lessons", "alert:HighErrorRate:api")["runs"] == 1
 
 

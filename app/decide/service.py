@@ -215,6 +215,7 @@ class DecisionService:
         from app.decide.explain import explain_only
 
         explain = explain_only(slots.question)
+        replan: Any = None  # asks Claude for the plan again, with what the review agent objected to
         excerpts: list[dict[str, Any]] = []
         if outcome is None:
             model = self.model()
@@ -257,6 +258,13 @@ class DecisionService:
                             model, slots.question, snap, history_messages(turns[-6:]), pinned, explain=explain,
                             excerpts=excerpt_prompt(excerpts) if excerpts else "", lessons=past,
                         )
+
+                    def replan(objections: str) -> Any:
+                        return plan_with_claude(
+                            model, slots.question, snap, history_messages(turns[-6:]), pinned, explain=explain,
+                            excerpts=excerpt_prompt(excerpts) if excerpts else "", lessons=past, objections=objections,
+                        )[0]
+
                     if cache_key and outcome is not None and outcome.kind == "reply":
                         answers[cache_key] = (time.time(), copy.deepcopy(outcome))
                         while len(answers) > 200:
@@ -312,6 +320,13 @@ class DecisionService:
                 outcome = ruled
             else:
                 slots.intent = outcome.intent
+                if outcome.kind == "remediate":
+                    # A goal: what failed last in this chat is the first evidence, when it is about the same target.
+                    failure = context.get("last_failure") or {}
+                    named = {str(outcome.constraints.get(k) or "") for k in ("service", "machine", "job")} - {""}
+                    failed = {str(failure.get(k) or "") for k in ("service", "machine", "job")} | {str((failure.get("args") or {}).get(k) or "") for k in ("service", "machine")}
+                    if failure and (not named or named & failed):
+                        outcome.constraints["failure"] = failure
         if explain and _writes_or_runs(outcome):
             from app.decide.planner import Outcome
 
@@ -322,7 +337,9 @@ class DecisionService:
         if outcome.kind == "reply" and not outcome.ask and _DEAD_END.search(outcome.reply or ""):
             # A rules answer that found nothing (no model to answer it) still asks for the missing detail.
             outcome.ask = _context_ask(slots, self.providers, self.registry)
+        outcome, peer = self._peer_review(outcome, slots, replan if planner_kind == "claude" else None)
         body = outcome.to_dict()
+        body["peer_review"] = peer or {}
         body["bindings"] = outcome.bindings
         body["slots"] = slots.to_dict()
         body["planner"] = planner_kind
@@ -338,6 +355,35 @@ class DecisionService:
             body["next_order"] = rest[:1].upper() + rest[1:]
         body["sources_used"] = [f"{c['source']} part {int(c.get('part') or 0) + 1}" for c in excerpts][:10]
         return body
+
+    def _peer_review(self, outcome: Any, slots: Slots, replan: Any) -> tuple[Any, Optional[dict[str, Any]]]:
+        """The review agent checks a plan that changes something before any person sees it. A plan Claude wrote goes back
+        to it once with the objections. What is still open after that goes to the person (see _finish)."""
+        from app.agentic import team
+        from app.decide.ops import enrich_steps, has_writes, review_threshold
+
+        def check(one: Any) -> Optional[dict[str, Any]]:
+            if one.kind != "plan" or not has_writes(one.steps):
+                return None
+            one.steps = enrich_steps(one.steps)
+            return team.review_plan(self.model(), slots.question, one.steps, _review_context(one, self.registry), _past(self.store, slots))
+
+        if outcome.kind != "plan" or not has_writes(outcome.steps) or not team.plan_review_enabled() or self.model() is None:
+            return outcome, None
+        doing("The review agent is checking the plan", 66)
+        review = check(outcome)
+        if team.passed(review, 0) or replan is None:
+            doing(_said(review), 74, "ok" if team.passed(review, review_threshold()) and (review or {}).get("status") == "reviewed" else "fail")
+            return outcome, review
+        doing("The review agent objected, so Claude plans again", 70, "fail")
+        problems = "\n".join(f"- {'step ' + str(c['step']) if c.get('step') else 'the plan'}: {c['problem']}" for c in review["concerns"]) or f"- {review['summary']}"
+        written = "\n".join(f"{s.get('id')}. {team.shown_step(s)[:1500]}" for s in outcome.steps)
+        second = replan(f"You planned this before:\n{written}\nA review agent checked it and objected:\n{problems}\nPlan again. Fix what is right in the objections; keep what is right in your plan.")
+        if second is None or (second.kind == "plan" and not second.steps):
+            return outcome, review
+        again = check(second)
+        doing(_said(again) if again else "Claude changed its answer after the review", 76, "ok" if team.passed(again, review_threshold()) else "fail")
+        return second, {**again, "replanned": True} if again else None
 
     # Public API ----------------------------------------------------------------
 
@@ -504,9 +550,18 @@ class DecisionService:
         digest = plan_hash(clean)
         confidence = plan_confidence(clean)
         review = review_items(clean) if needs_review(clean, confidence) else []
+        from app.agentic import team
+        from app.decide.ops import review_threshold
+
+        # The console wrote these steps (a release, a file change): the review agent reads them before any person does.
+        about = {k: v for k, v in (decision.get("constraints") or {}).items() if k not in {"steps", "allowed_tools"}}
+        peer = team.review_plan(self.model(), decision.get("question", ""), clean, f"Workflow: {decision.get('workflow', '')}\nWhat was settled before the steps were written: {about}"[:6000])
+        if not team.passed(peer, review_threshold()):
+            review = review + team.review_rows(peer, clean, review_threshold())
+            confidence = min([confidence, *(row["confidence"] for row in review)])
         status = "needs_review" if review else "planned"
-        self.store.put(DECISIONS, decision_id, {**_strip(decision), "steps": clean, "plan_hash": digest, "status": status, "confidence": confidence, "review": review, "needs_approval": _needs_approval(clean, decision.get("requester_role", "member"))})
-        return {"ok": True, "rejected": [], "plan_hash": digest, "steps": clean, "status": status, "review": review, "confidence": confidence}
+        self.store.put(DECISIONS, decision_id, {**_strip(decision), "steps": clean, "plan_hash": digest, "status": status, "confidence": confidence, "review": review, "peer_review": peer or {}, "needs_approval": _needs_approval(clean, decision.get("requester_role", "member"))})
+        return {"ok": True, "rejected": [], "plan_hash": digest, "steps": clean, "status": status, "review": review, "peer_review": peer or {}, "confidence": confidence}
 
     def review(self, decision_id: str, principal: dict[str, Any], action: str, note: str = "") -> dict[str, Any]:
         """The person reviewed a plan below the threshold: confirm sends it on to approval (an admin still approves)."""
@@ -576,6 +631,15 @@ class DecisionService:
             # Below the review threshold a change is reviewed by the person before anyone can approve it.
             status = "needs_review"
             review = review_items(steps) or [{"step": None, "tool": "", "confidence": int(outcome.get("confidence", 0) or 0), "reason": "The plan as a whole is below the review threshold."}]
+        from app.agentic import team
+
+        peer = outcome.get("peer_review") or {}
+        confidence = outcome.get("confidence", 0)
+        if kind == "plan" and steps and not team.passed(peer, review_threshold()):
+            # The review agent still objects: the person sees why, and no admin can approve before that.
+            status = "needs_review"
+            review = review + team.review_rows(peer, steps, review_threshold())
+            confidence = min([int(confidence or 0), *(row["confidence"] for row in review)])
         existing = self.get(decision_id) or {}
         doc = {
             **_strip(existing),
@@ -587,7 +651,7 @@ class DecisionService:
             "kind": kind,
             "status": status,
             "intent": outcome.get("intent", ""),
-            "confidence": outcome.get("confidence", 0),
+            "confidence": confidence,
             "slots": slots,
             "resolutions": outcome.get("resolutions") or [],
             "steps": steps,
@@ -606,6 +670,7 @@ class DecisionService:
             "ask": ask,
             "next_order": outcome.get("next_order", ""),
             "review": review,
+            "peer_review": peer,
             "review_threshold": review_threshold(),
         }
         saved = self.store.put(DECISIONS, decision_id, doc)
@@ -689,6 +754,32 @@ def _pipeline_templates(store: Any, question: str, excerpts: list[dict[str, Any]
     picked = [d for _, d in sorted(scored, key=lambda x: -x[0])[:3]]
     seen = {(d.get("source"), d.get("part")) for d in picked}
     return picked + [e for e in excerpts if (e.get("source"), e.get("part")) not in seen][:7]
+
+
+def _said(review: Optional[dict[str, Any]]) -> str:
+    if (review or {}).get("status") != "reviewed":
+        return "The review agent did not answer"
+    return {"approve": "The review agent agrees with the plan", "revise": "The review agent wants a change", "reject": "The review agent does not agree with this plan"}[review["verdict"]]
+
+
+def _past(store: Any, slots: Slots) -> str:
+    from app.agentic.learning import lessons_for_question
+
+    try:
+        return lessons_for_question(store, slots.question, str(slots.service or ""))
+    except Exception as exc:  # lessons only inform the review
+        logger.info("lessons for the review could not be read error=%s", type(exc).__name__)
+        return ""
+
+
+def _review_context(outcome: Any, registry: ServiceRegistry) -> str:
+    """How each target was chosen, and what the registry says about the services in the plan."""
+    import json
+
+    chosen = [{"kind": r.kind, "chosen": r.chosen.name if r.chosen else "", "sure": r.confidence, "rule": r.rule, "why": r.chosen.why if r.chosen else r.reason} for r in outcome.resolutions]
+    named = {str((s.get("args") or {}).get("service") or "") for s in outcome.steps}
+    services = {n: {"prod_jobs": svc.prod_deploy_jobs, "staging_job": svc.staging_deploy_job, "acr_repo": svc.acr_repo, "containers": svc.containers} for n, svc in registry.services.items() if n in named}
+    return json.dumps({"targets": chosen, "registry": services}, default=str)[:12000]
 
 
 def _writes_or_runs(outcome: Any) -> bool:

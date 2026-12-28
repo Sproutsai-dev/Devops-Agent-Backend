@@ -15,6 +15,7 @@ from app.decide.planner import ssh_tier, validate_steps
 from app.decide.providers import mock_providers, set_providers
 from app.decide.remediation import Remediations, set_remediations
 from app.decide.service import DecisionService, set_service
+from scripted_model import ScriptedModel as FakeModel
 from app.decide.store import MemoryDocStore, set_default_store
 from app.notify.outbox import Outbox, set_outbox
 
@@ -321,27 +322,17 @@ def test_outbox_retries_then_fails():
 # Fix loop ---------------------------------------------------------------------------------------------
 
 
-class FakeModel:
-    """Returns scripted diagnoses through with_structured_output, like a LangChain chat model."""
-
-    def __init__(self, diagnoses):
-        self.diagnoses = list(diagnoses)
-
-    def with_structured_output(self, schema):
-        model = self
-
-        class Runner:
-            def invoke(self, messages):
-                return schema(**model.diagnoses.pop(0))
-
-        return Runner()
+@pytest.fixture(params=["one agent", "team"])
+def either(monkeypatch, request):
+    """The safety rules hold for the single agent and for the team."""
+    monkeypatch.setenv("AGENT_TEAM", "on" if request.param == "team" else "off")
 
 
 def _failure():
     return {"run_id": "R-9", "step_id": 1, "tool": "vm.status", "args": {"machine": "sprouts-prod-app", "service": "sproutsbackend"}, "system": "vm", "error_class": "unhealthy", "message": "container sproutsbackend exited"}
 
 
-def test_fix_loop_admin_change_still_waits_for_approval(env):
+def test_fix_loop_admin_change_still_waits_for_approval(either, env):
     """Every change needs an admin's approval, also when an admin started the loop."""
     restart = {"tool": "vm.containers", "args": {"machine": "sprouts-prod-app", "action": "restart", "targets": "sproutsbackend"}, "why": "restart"}
     model = FakeModel([{"cause": "exited", "confidence": 95, "steps": [restart]}])
@@ -354,7 +345,7 @@ def test_fix_loop_admin_change_still_waits_for_approval(env):
     assert any(c["tool"] == "vm.containers" for c in env["executor"].calls)
 
 
-def test_fix_loop_admin_runs_at_once_when_the_setting_is_off(env, monkeypatch):
+def test_fix_loop_admin_runs_at_once_when_the_setting_is_off(either, env, monkeypatch):
     monkeypatch.setenv("DECIDE_ADMIN_WRITES_NEED_APPROVAL", "off")
     restart = {"tool": "vm.containers", "args": {"machine": "sprouts-prod-app", "action": "restart", "targets": "sproutsbackend"}, "why": "restart"}
     model = FakeModel([{"cause": "exited", "confidence": 95, "steps": [restart]}])
@@ -363,7 +354,7 @@ def test_fix_loop_admin_runs_at_once_when_the_setting_is_off(env, monkeypatch):
     assert doc["status"] == "fixed"
 
 
-def test_fix_loop_member_waits_for_review_then_admin(env):
+def test_fix_loop_member_waits_for_review_then_admin(either, env):
     restart = {"tool": "vm.containers", "args": {"machine": "sprouts-prod-app", "action": "restart", "targets": "sproutsbackend"}}
     model = FakeModel([{"cause": "exited", "confidence": 80, "steps": [restart]}])
     fixes = Remediations(store=env["store"], executor=env["executor"], model=model, saver=InMemorySaver(), background=False)
@@ -379,7 +370,7 @@ def test_fix_loop_member_waits_for_review_then_admin(env):
     assert doc["status"] == "fixed"
 
 
-def test_fix_loop_stops_on_same_error_twice(env, monkeypatch):
+def test_fix_loop_stops_on_same_error_twice(either, env, monkeypatch):
     monkeypatch.setenv("DECIDE_ADMIN_WRITES_NEED_APPROVAL", "off")
     failing = FakeExecutor(lambda step, n: {"ok": step.get("tool") != "vm.status", "summary": "", "error": {"class": "unhealthy", "message": "exited 1"}})
     step = {"tool": "vm.ssh", "args": {"machine": "sprouts-prod-app", "command": "docker start sproutsbackend"}, "confidence": 95}
@@ -390,7 +381,7 @@ def test_fix_loop_stops_on_same_error_twice(env, monkeypatch):
     assert len([r for r in doc["rounds"] if r["outcome"] == "not_fixed"]) == 2
 
 
-def test_fix_loop_refuses_blocked_commands(env):
+def test_fix_loop_refuses_blocked_commands(either, env):
     model = FakeModel([{"cause": "x", "confidence": 50, "steps": [{"tool": "vm.ssh", "args": {"machine": "m", "command": "rm -rf / ; echo"}}]}])
     fixes = Remediations(store=env["store"], executor=env["executor"], model=model, saver=InMemorySaver(), background=False)
     doc = fixes.start("c1", {"id": "D-w", "constraints": {"failure": _failure()}}, ADMIN)

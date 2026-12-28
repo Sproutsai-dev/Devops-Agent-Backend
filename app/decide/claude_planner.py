@@ -76,18 +76,20 @@ class PlanOut(BaseModel):
     """The plan for one question."""
 
     intent: PlannerIntent
-    kind: Literal["plan", "choice", "reply"] = Field(
+    kind: Literal["plan", "choice", "reply", "goal"] = Field(
         description=(
             "reply = you answer the question yourself, in full, in markdown, with no live read: explanations, how a flow works "
             "(use the code and pipeline excerpts), how-to, theory, comparisons, general DevOps or any other knowledge, follow-ups from "
             "figures in the chat. plan = live reads (or a change the person ordered) are needed for the answer. choice = only when two or "
-            "more real targets fit equally and the answer depends on which."
+            "more real targets fit equally and the answer depends on which. goal = the person ordered an outcome, not a step, and reaching it "
+            "needs finding out, changing and checking in several rounds."
         )
     )
     steps: list[Step] = Field(default_factory=list)
     choice_kind: str = Field(default="", description="For a choice: machine, service, job, group or intent.")
     choice_question: str = ""
     options: list[Option] = Field(default_factory=list)
+    goal_targets: list[Cite] = Field(default_factory=list, description="For kind=goal: the service, machine or job the goal is about.")
     reply: str = Field(default="", description="For kind=reply: the complete answer the person reads. Specific, structured, cites the excerpt sources it used.")
     reasoning: str = Field(default="", description="One or two sentences on how the plan follows from the question and the snapshot.")
     follow_up: str = Field(
@@ -114,6 +116,11 @@ Kubernetes, databases, coding, or a question unrelated to ops. Decide the shape 
   services, "the backend" or "the api" when several backends exist, two hosts, two environments, two jobs, two tags or two time
   windows. Do not pick one silently. When one target clearly fits best, you may plan it, and the first line of the answer says
   which one you assumed and why.
+- kind=goal when the person ordered an outcome and the steps to it are not known yet: "get the staging backend healthy again", "make sure
+  metantz-consumer stops restarting", "bring the error rate of X down". No steps: cite goal_targets. A team of agents (research, build, review)
+  then works on it round by round until it is reached, and an admin approves every change. Use it only for work on containers, servers and
+  Jenkins builds. A question ("why is X down", "is X healthy"), an exact order ("restart X", "deploy X to staging"), a file edit, and any
+  AWS, Azure, DNS, nginx or cron work are not goals: plan those as above.
 Never answer "not found" as a dead end. If the question names something the snapshot does not have, or is too vague to answer
 accurately, say what you searched, give the closest matches from the snapshot, answer whatever you can, and ALWAYS set follow_up to one
 short question that asks the person for the missing context, with suggestions taken from real names. The conversation continues
@@ -205,6 +212,9 @@ _COMMON = frozenset(
 )
 
 
+_OUTCOME = re.compile(r"\b(get|bring|make sure|ensure|keep|restore|recover|stabili[sz]e|heal|solve|sort out|resolve|repair|fix|debug|troubleshoot)\b", re.I)
+
+
 def close_names(question: str, names: set[str], cutoff: float = 0.75) -> dict[str, list[str]]:
     """Words in the question that are not a name themselves but are close to two or more names (a typo or a short name)."""
     import difflib
@@ -235,6 +245,28 @@ def named_in_full(question: str, names: set[str]) -> list[str]:
     return sorted(n for n, words in hits.items() if not any(words != other and f" {words} " in f" {other} " for other in hits.values()))
 
 
+def named_by_alias(question: str, snap: dict[str, Any]) -> set[str]:
+    """The services the question names by their own container or by an alias only they have ("sproutsbackend" and
+    "sprouts backend" are sptsbackend). An alias that is part of another service's name, such as "backend", settles nothing."""
+    plain = lambda text: " ".join(re.findall(r"[a-z0-9]+", text.lower()))  # noqa: E731
+    rows = {sid.split(":", 1)[-1]: row for sid, row in (snap.get("registry_services") or {}).items() if isinstance(row, dict)}
+    owners: dict[str, set[str]] = {}
+    for name, row in rows.items():
+        for alias in [*(row.get("aliases") or []), row.get("loki") or ""]:
+            words = plain(str(alias))
+            if len(words) >= 4:
+                owners.setdefault(words, set()).add(name)
+    names = {n: plain(n) for n in rows}
+    asked = f" {plain(question or '')} "
+    hits = {
+        words: next(iter(who))
+        for words, who in owners.items()
+        if len(who) == 1 and f" {words} " in asked and not any(words in other for n, other in names.items() if n not in who)
+    }
+    # "gtm backend" inside "sprouts gtm backend consumers": only the longest wording given counts.
+    return {name for words, name in hits.items() if not any(words != other and f" {words} " in f" {other} " for other in [*hits, *[w for w in names.values() if f" {w} " in asked]])}
+
+
 # Tools that write a file themselves: "add x to nginx at /etc/nginx/conf.d/x.conf" is a file change too.
 _FILE_TOOLS = frozenset({"vm.edit_file", "vm.write_file", "nginx.site", "vm.cron", "vm.certbot", "aws.route53_record"})
 
@@ -248,6 +280,14 @@ def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool 
     jobs = {i.split(":", 1)[1] for i in ids if i.startswith("job:")}
     if out.kind == "reply":
         return [] if out.reply.strip() else ["kind=reply needs the reply text"]
+    if out.kind == "goal":
+        if explain or not (asks_for_write(question) or _OUTCOME.search(question or "")):
+            return ["the person asked a question, not for an outcome; plan the reads that answer it, or reply"]
+        if edits_a_file(question):
+            return ["a change to a file is kind=plan with vm.edit_file"]
+        errors += [f"cited {c.id}, which is not in the snapshot" for c in out.goal_targets if c.id not in ids]
+        errors += [f"{c.id} is only {c.confidence}% sure; ask a choice instead of guessing" for c in out.goal_targets if c.confidence < 80]
+        return errors
     if out.kind == "choice":
         if len(out.options) < 2:
             errors.append("a choice needs at least two options")
@@ -322,11 +362,12 @@ def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool 
 
             tier, why = ssh_tier(args.get("command") or "")
             if tier == "T3":
-                errors.append(f"step {n}: command refused ({why})")
+                hint = "; docker needs no sudo on these servers, so write it without" if re.match(r"\s*sudo\s+docker\s+(image|rmi|builder)\b", args.get("command") or "") else ""
+                errors.append(f"step {n}: command refused ({why}){hint}")
             elif tier != "T0" and not write_ok:
                 errors.append(f"step {n}: '{args.get('command')}' changes the server ({why}); the question only asks to read")
     # A misspelt or partial name that fits two or more services is never settled silently.
-    in_full = set(named_in_full(question, services | machines))
+    in_full = set(named_in_full(question, services | machines)) | named_by_alias(question, snap)
     lowered_q = (question or "").lower()
     for word, hits in close_names(question, services | machines).items():
         picked = {(_args(s).get("service") or _args(s).get("machine") or "") for s in out.steps}
@@ -489,6 +530,14 @@ def to_outcome(out: PlanOut, question: str) -> Outcome:
     if out.kind == "reply":
         ask = {"question": out.follow_up.strip(), "suggestions": [x.strip() for x in out.suggestions if x.strip()][:4]} if out.follow_up.strip() else None
         return Outcome("reply", intent, resolutions=[intent_res], reply=out.reply, ask=ask)
+    if out.kind == "goal":
+        named = {c.kind: c.id.split(":", 1)[-1] for c in reversed(out.goal_targets)}
+        found = [Resolution(c.kind, "pick", 100, "claude_cited", Candidate(c.id.split(":", 1)[-1], c.confidence, f"{c.reason} (cites {c.id})"), []) for c in out.goal_targets]
+        # The planner read a goal into the words, so no setting lets a change of this run go without an admin's approval.
+        constraints: dict[str, Any] = {"failure": {}, "service": named.get("service", ""), "question": question, "must_approve": True, "title": f"Goal: {question.split(chr(10))[0]}"[:160]}
+        constraints.update({k: named[k] for k in ("machine", "job") if named.get(k)})
+        bound = {k: {"value": named[k], "source": "claude_cited"} for k in ("machine", "service", "job") if named.get(k)}
+        return Outcome("remediate", "remediate", workflow="fix", resolutions=[Resolution("intent", "pick", 100, "claude_planned", Candidate("remediate", 100, out.reasoning[:200] or "an outcome to reach"), []), *found], bindings=bound, constraints=constraints)
     if out.kind == "choice":
         options = [{"id": f"o{i + 1}", "name": o.name.split(":", 1)[-1] if ":" in o.name else o.name, "score": 60, "why": o.why} for i, o in enumerate(out.options[:4])]
         kind = out.choice_kind or "target"
@@ -566,11 +615,14 @@ def plan_with_claude(
     explain: bool = False,
     excerpts: str = "",
     lessons: str = "",
+    objections: str = "",
 ) -> tuple[Optional[Outcome], str]:
     """(outcome, note). outcome is None when the caller should fall back to the rules planner."""
     if model is None:
         return None, "no model configured"
-    from langchain_core.messages import HumanMessage, SystemMessage
+    from langchain_core.messages import HumanMessage
+
+    from app.decide.slots import system_message
 
     structured = model.with_structured_output(PlanOut)
     picked = "".join(
@@ -578,18 +630,15 @@ def plan_with_claude(
         for k, v in (pinned or {}).items()
     )
     base = [
-        SystemMessage(
-            content=SYSTEM
-            + (EXPLAIN_ONLY if explain else "")
-            + "\n"
-            + catalog_prompt()
-            + "\nSnapshot:\n"
-            + to_prompt(snap)
-            + ("\n\nCode, config and pipeline excerpts that match the question (read from disk and Jenkins, never run):\n" + excerpts if excerpts else "")
+        system_message(
+            model,
+            SYSTEM + (EXPLAIN_ONLY if explain else "") + "\n" + catalog_prompt(),
+            "\nSnapshot:\n" + to_prompt(snap),
+            ("\n\nCode, config and pipeline excerpts that match the question (read from disk and Jenkins, never run):\n" + excerpts if excerpts else "")
             + ("\n\nLearned from earlier runs and chats on this system (what worked, what failed and what people corrected; use it, do not invent from it):\n" + lessons if lessons else "")
         ),
         *history,
-        HumanMessage(content=question + picked),
+        HumanMessage(content=question + picked + (f"\n\n{objections}" if objections else "")),
     ]
     messages = list(base)
     failures = 0

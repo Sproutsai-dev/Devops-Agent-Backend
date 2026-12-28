@@ -45,9 +45,16 @@ _AZ_REFUSED = (
     ("account", "clear"), ("account", "get-access-token"), ("servicebus", "namespace", "authorization-rule", "keys"),
     ("eventhubs", "namespace", "authorization-rule", "keys"), ("sql", "db", "export"),
 )
+# Any other command whose answer is a key, a password or a connection string.
+_AZ_SECRET_READ = re.compile(
+    r"(?:(?<!keyvault )\b(?:keys|key|admin-key|query-key|shared-key|credential|connection-string)|\bcontainerapp secret) (?:list|show)$|"
+    r"\b(?:list|show|get)-(?:[a-z-]+-)?(?:keys|key|connection-strings?|credentials?|publishing-profiles|shared-keys|access-token|secrets)$|\bgenerate-sas$|\bget-credentials$"
+)
+# Settings of an app: useful, but their values often are passwords. They run after approval, like a change.
+_AZ_SETTINGS_READ = re.compile(r"\b(?:appsettings|app-settings) list$")
 _AZ_READ_VERBS = re.compile(r"^(list|show|get|query|exists|check-name|check-name-availability|wait|what-if|version|list-[a-z-]+|show-[a-z-]+|get-[a-z-]+)$")
 _AZ_DESTROY_VERBS = re.compile(
-    r"^(delete|purge|remove|deallocate|stop|power-off|reimage|redeploy|restart|reset|revoke|disable|detach|regenerate[a-z-]*|rotate[a-z-]*|run-command|invoke)$"
+    r"^(delete[a-z-]*|purge[a-z-]*|remove[a-z-]*|deallocate|stop|power-off|reimage|redeploy|restart|reset|revoke|disable|detach|regenerate[a-z-]*|rotate[a-z-]*|run-command|invoke)$"
 )
 _AZ_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_.,:/=@+%\-\[\]{}*?'\"# ]{0,400}$")
 # Groups whose create takes --tags. The tag lets an abort find everything the create made, also after a restart.
@@ -92,6 +99,25 @@ def az_option(tokens: list[str], *names: str) -> str:
     return ""
 
 
+def _script_refused(tokens: list[str]) -> str:
+    """Why a script sent to a VM through Azure would be refused over SSH too, or ""."""
+    from app.policy.classifier import classify
+
+    at = next((i for i, tok in enumerate(tokens) if tok.split("=")[0] in {"--scripts", "--script"}), -1)
+    if at < 0:
+        return ""
+    lines = [tokens[at].split("=", 1)[1]] if "=" in tokens[at] else []
+    for tok in tokens[at + 1 :]:
+        if tok.startswith("--"):
+            break
+        lines.append(tok)
+    for line in [*lines, " ".join(lines)]:
+        found = classify(line, system="vm")
+        if found.tier.value == "T3" and found.reason not in {"shell metacharacters rejected", "unparseable command", "empty command"}:
+            return found.reason
+    return ""
+
+
 def az_tier(command: str) -> tuple[str, str]:
     if re.search(r"[;&|`<>\n]|\$\(", command or ""):
         return "T3", "shell syntax is not allowed in an az command"
@@ -114,6 +140,16 @@ def az_tier(command: str) -> tuple[str, str]:
         return ("T2", "az rest DELETE") if method == "delete" else ("T1", f"az rest {method.upper()}")
     if not words:
         return "T3", "no az command words"
+    phrase = " ".join(words)
+    # Public halves and names, not secrets.
+    if _AZ_SECRET_READ.search(phrase) and words[:1] != ["sshkey"] and not (phrase == "containerapp secret list" and "--show-values" not in tokens):
+        return "T3", f"az {phrase} reads or hands out secrets; it is never run"
+    if _AZ_SETTINGS_READ.search(phrase):
+        return "T1", f"az {phrase} returns stored settings, which can hold passwords; it runs after approval"
+    if words[-2:] == ["run-command", "invoke"] or words[-2:] == ["run-command", "create"]:
+        why = _script_refused(tokens)
+        if why:
+            return "T3", f"the script is refused: {why}"
     verb = words[-1]
     if words[:2] == ["vm", "user"] or words[:2] == ["role", "assignment"] and verb in {"create", "delete"}:
         return "T2", "access change"

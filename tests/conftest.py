@@ -17,6 +17,9 @@ os.environ.setdefault("LEGACY_ENGINE", "on")
 os.environ["OPS_INTERNAL_TOKEN"] = ""
 os.environ["OPS_WEBHOOK_TOKEN"] = ""
 os.environ["AUTH_MODE"] = "dev"
+# These suites script one model answer per call. The team has its own suites (test_team.py), and test_agentic.py runs in both modes.
+os.environ.setdefault("AGENT_TEAM", "off")
+os.environ.setdefault("AGENT_PLAN_REVIEW", "off")
 
 import app.secrets.vault as _vault  # noqa: E402
 
