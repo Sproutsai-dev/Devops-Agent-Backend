@@ -158,6 +158,15 @@ def _title(incident: dict[str, Any]) -> str:
     return f"Failed run{' on ' + incident['service'] if incident.get('service') else ''}: investigating"
 
 
+def record_alert(payload: str, store: Optional[DocStore] = None) -> None:
+    """Keep what Alertmanager sent, secrets removed. A store error never stops the investigation."""
+    try:
+        db = store or default_store()
+        db.put("alerts", db.next_id("AL"), {"payload": payload})
+    except Exception as exc:
+        logger.warning("alert not stored error=%s", type(exc).__name__)
+
+
 def handle(incidents: list[dict[str, Any]], store: Optional[DocStore] = None, starter: Optional[Callable[[dict[str, Any], str, str], dict[str, Any]]] = None, notify: Optional[Callable[[dict[str, Any]], None]] = None) -> list[dict[str, Any]]:
     """Dedupe, record and open an investigation for each new incident. Returns what happened to each."""
     db = store or default_store()

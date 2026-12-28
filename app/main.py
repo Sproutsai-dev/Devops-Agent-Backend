@@ -36,6 +36,7 @@ from app.store.mongo_client import (
     clean_filter,
     connect_from_keyvault,
     count_docs,
+    database,
     find_docs,
     get_doc,
     insert_doc,
@@ -68,10 +69,10 @@ def log_database_connection() -> None:
 
 
 def require_database() -> None:
-    """REQUIRE_MONGO=on (docker-compose.yml): refuse to start without the database instead of keeping chats and approvals in memory."""
+    """Refuse to start without the database instead of keeping chats and approvals in memory. REQUIRE_MONGO=off allows it."""
     from app.store.mongo_client import status
 
-    if os.environ.get("REQUIRE_MONGO", "off").lower() == "on" and not status()["connected"]:
+    if os.environ.get("REQUIRE_MONGO", "on").strip().lower() != "off" and not status()["connected"]:
         raise RuntimeError(f"The database is required and did not connect: {status()['detail']}")
 
 
@@ -382,6 +383,9 @@ def store_list(collection: str, principal: Principal = Depends(current_principal
     if principal.role != "admin":
         raise HTTPException(403)
     _known_collection(collection)
+    if database() is None:
+        # An empty list would read as "nothing is stored".
+        raise HTTPException(503, "database unavailable")
     return {"docs": list_docs(collection)}
 
 
@@ -390,6 +394,8 @@ def store_get(collection: str, doc_id: str, principal: Principal = Depends(curre
     if principal.role != "admin":
         raise HTTPException(403)
     _known_collection(collection)
+    if database() is None:
+        raise HTTPException(503, "database unavailable")
     return {"doc": get_doc(collection, doc_id)}
 
 
@@ -398,7 +404,9 @@ def store_put(collection: str, doc_id: str, body: StoreIn, principal: Principal 
     if principal.role != "admin":
         raise HTTPException(403)
     _known_collection(collection)
-    upsert(collection, doc_id, body.doc)
+    if not upsert(collection, doc_id, body.doc):
+        # The caller tries again until the document is stored. "ok" here would lose it.
+        raise HTTPException(503, "database unavailable")
     return {"ok": True}
 
 
@@ -407,7 +415,8 @@ def store_delete(collection: str, doc_id: str, principal: Principal = Depends(cu
     if principal.role != "admin":
         raise HTTPException(403)
     _known_collection(collection)
-    remove_doc(collection, doc_id)
+    if not remove_doc(collection, doc_id):
+        raise HTTPException(503, "database unavailable")
     return {"ok": True}
 
 
@@ -859,10 +868,11 @@ async def alertmanager_webhook(request: Request):
     """Firing alerts open an investigation on their own (deduplicated, reads only until an admin approves a change)."""
     _require_webhook_token(request)
     payload = await request.json()
-    store.insert("alerts", {"payload": mask_text(json.dumps(payload))[:2000]})
     from starlette.concurrency import run_in_threadpool
 
-    from app.agentic.triggers import from_alertmanager, handle
+    from app.agentic.triggers import from_alertmanager, handle, record_alert
+
+    await run_in_threadpool(record_alert, mask_text(json.dumps(payload))[:2000])
 
     outcomes = await run_in_threadpool(handle, from_alertmanager(payload if isinstance(payload, dict) else {}))
     return {"ok": True, "investigations": outcomes}

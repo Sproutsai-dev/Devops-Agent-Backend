@@ -237,9 +237,21 @@ def execute_ops_step(step: dict[str, Any], world, store, run_id: str, plan: dict
         reports = store.find("cost_reports", run_id=run_id)
         data = reports[-1] if reports else world.cost.query("2026-11")
         files = render_cost_report(data)
-        for kind, path in files.items():
-            store.insert("generated_files", {"run_id": run_id, "kind": kind, "path": path})
-        return {"ok": True, "summary": "PDF and DOCX written", "files": files}
+        # Logic block: generated reports are stored in Mongo. No file is written on the server.
+        stored = {}
+        for kind, item in files.items():
+            store.insert(
+                "generated_files",
+                {
+                    "run_id": run_id,
+                    "kind": kind,
+                    "filename": item["filename"],
+                    "content_type": item["content_type"],
+                    "content_b64": item["content_b64"],
+                },
+            )
+            stored[kind] = item["filename"]
+        return {"ok": True, "summary": "PDF and DOCX written", "files": stored}
     if tool == "acr.list_tags":
         tags = world.acr.list_tags(args["repo"])
         protected = {world.acr.get_digest(args["repo"], t) for t in tags if t in {"GOLD", "latest"} or t.startswith("release-")}

@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 # Collections owned by the decision service. They are not reachable through the generic /store routes.
 DECIDE_COLLECTIONS = frozenset(
-    {"chat_context", "decisions", "run_gates", "approval_tokens_v2", "mail_outbox", "remediations", "counters",
+    {"alerts", "chat_context", "decisions", "run_gates", "approval_tokens_v2", "mail_outbox", "remediations", "counters",
      "incident_lessons", "agent_grants", "agent_triggers", "deploy_watches"}
 )
 

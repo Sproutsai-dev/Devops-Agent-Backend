@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import io
-from pathlib import Path
 from typing import Any
 
 from app.store.masking import mask_text
-
-OUTPUT = Path("/tmp/ops-agent-reports")
-OUTPUT.mkdir(parents=True, exist_ok=True)
 
 
 def build_run_report(run_id: str, store) -> str:
@@ -47,21 +44,32 @@ def build_run_report(run_id: str, store) -> str:
     return mask_text("\n".join(lines))
 
 
-def render_cost_report(data: dict[str, Any]) -> dict[str, str]:
-    """Write PDF (reportlab) and DOCX (python-docx) from cost totals."""
-    title = f"Azure cost analysis — {data.get('month')}"
-    pdf_path = OUTPUT / f"cost-{data.get('month')}.pdf"
-    docx_path = OUTPUT / f"cost-{data.get('month')}.docx"
-    _write_pdf(pdf_path, title, data)
-    _write_docx(docx_path, title, data)
-    return {"pdf": str(pdf_path), "docx": str(docx_path)}
+def render_cost_report(data: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """Build PDF and DOCX bytes. The caller stores them in Mongo, not on disk."""
+    month = str(data.get("month") or "report")
+    title = f"Azure cost analysis — {month}"
+    pdf_bytes = _write_pdf(title, data)
+    docx_bytes = _write_docx(title, data)
+    return {
+        "pdf": {
+            "filename": f"cost-{month}.pdf",
+            "content_type": "application/pdf",
+            "content_b64": base64.b64encode(pdf_bytes).decode("ascii"),
+        },
+        "docx": {
+            "filename": f"cost-{month}.docx",
+            "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "content_b64": base64.b64encode(docx_bytes).decode("ascii"),
+        },
+    }
 
 
-def _write_pdf(path: Path, title: str, data: dict[str, Any]) -> None:
+def _write_pdf(title: str, data: dict[str, Any]) -> bytes:
     from reportlab.lib.pagesizes import letter
     from reportlab.pdfgen import canvas
 
-    c = canvas.Canvas(str(path), pagesize=letter)
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=letter)
     c.setFont("Helvetica-Bold", 16)
     c.drawString(72, 720, title)
     c.setFont("Helvetica", 11)
@@ -80,9 +88,10 @@ def _write_pdf(path: Path, title: str, data: dict[str, Any]) -> None:
         c.drawString(72, y, line)
         y -= 16
     c.save()
+    return buf.getvalue()
 
 
-def _write_docx(path: Path, title: str, data: dict[str, Any]) -> None:
+def _write_docx(title: str, data: dict[str, Any]) -> bytes:
     from docx import Document
 
     doc = Document()
@@ -96,4 +105,6 @@ def _write_docx(path: Path, title: str, data: dict[str, Any]) -> None:
         cells = table.add_row().cells
         cells[0].text = row["name"]
         cells[1].text = str(row["cost"])
-    doc.save(str(path))
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()

@@ -1,12 +1,20 @@
 from app.policy.engine import PolicyEngine, Principal
 from app.policy.classifier import Classification, RiskTier
 from app.registry.discover import next_patch_tag
-from app.store.masking import MASK_PLACEHOLDER, mask_text
+from app.store.masking import MASK_PLACEHOLDER, mask_obj, mask_text
 
 
 def test_next_patch_tag():
     assert next_patch_tag(["0.01.28.01", "0.01.28.02"], "0.01.28") == "0.01.28.03"
     assert next_patch_tag([], "0.01.28") == "0.01.28.01"
+
+
+def test_given_pdf_bytes_when_mask_obj_then_content_b64_is_unchanged():
+    body = "JVBERi0xLjQK"
+    masked = mask_obj({"content_b64": body, "note": "token=secret-value"})
+    assert masked["content_b64"] == body
+    assert "secret-value" not in masked["note"]
+    assert MASK_PLACEHOLDER in masked["note"]
 
 
 def test_masking_strips_keys_and_webhooks():

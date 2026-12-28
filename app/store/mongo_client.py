@@ -179,6 +179,7 @@ CONSOLE_COLLECTIONS = {
     "settings",
     "emails",
     "approval_tokens",
+    "reports",
 }
 
 

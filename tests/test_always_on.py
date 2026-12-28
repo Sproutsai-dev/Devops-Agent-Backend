@@ -41,8 +41,9 @@ def test_the_check_runs_after_the_wait(loops):
 
 def test_the_api_does_not_start_without_a_required_database(monkeypatch):
     monkeypatch.setattr(mongo_client, "_status", {"connected": False, "detail": "MONGO_URI did not connect."})
+    monkeypatch.setenv("REQUIRE_MONGO", "off")
     main.require_database()
-    monkeypatch.setenv("REQUIRE_MONGO", "on")
+    monkeypatch.delenv("REQUIRE_MONGO")
     with pytest.raises(RuntimeError, match="did not connect"):
         main.require_database()
     monkeypatch.setattr(mongo_client, "_status", {"connected": True, "detail": ""})

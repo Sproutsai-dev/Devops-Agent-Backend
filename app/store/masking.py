@@ -39,11 +39,14 @@ def mask_text(value: str | None) -> str:
 
 
 def mask_obj(data):
-    """Recursively mask strings in dicts/lists before storage or LLM use."""
+    """Recursively mask strings in dicts/lists before storage or LLM use.
+
+    content_b64 is a stored PDF or DOCX. Masking that string would break the file.
+    """
     if isinstance(data, str):
         return mask_text(data)
     if isinstance(data, dict):
-        return {k: mask_obj(v) for k, v in data.items()}
+        return {k: (v if k == "content_b64" else mask_obj(v)) for k, v in data.items()}
     if isinstance(data, list):
         return [mask_obj(v) for v in data]
     return data

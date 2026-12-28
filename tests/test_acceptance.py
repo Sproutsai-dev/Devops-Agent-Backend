@@ -183,6 +183,11 @@ def test_at11_cost_pdf_docx():
     files = r.store.find("generated_files")
     kinds = {f["kind"] for f in files}
     assert "pdf" in kinds and "docx" in kinds
+    pdf = next(f for f in files if f["kind"] == "pdf")
+    assert "path" not in pdf
+    assert pdf["content_b64"]
+    import base64
+    assert base64.b64decode(pdf["content_b64"]).startswith(b"%PDF")
 
 
 def test_at12_provider_detection():
