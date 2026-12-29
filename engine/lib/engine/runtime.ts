@@ -3266,7 +3266,7 @@ function relatedFromRun(run: Run): RelatedWork {
 }
 
 export function recordAlert(title: string, body: string, extra?: { summary?: string; kind?: string; href?: string; audience?: "admin" | "everyone" }) {
-  notify(title, body, undefined, undefined, { ...extra, audience: extra?.audience || "everyone" });
+  return notify(title, body, undefined, undefined, { ...extra, audience: extra?.audience || "everyone" });
 }
 
 /** Run, source, and key changes. These stay on the activity list, not in the bell. */
@@ -3302,6 +3302,7 @@ function notify(
   globalStore.notifications.unshift(note);
   // Keep the row after it drops off the page. The list hides anything older than three days.
   void import("../core.js").then((mod) => mod.storeUpsert("notifications", note.id, note)).catch(() => undefined);
+  return note.id;
 }
 
 function isReadBy(note: OpsNotification, userId: string) {

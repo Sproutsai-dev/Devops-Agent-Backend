@@ -13,6 +13,8 @@ type WatchState = {
   /** The bad status each service was last mailed about. */
   mailed?: Record<string, string>;
   sources?: string;
+  /** The last notice about each service, so its mail names it. */
+  notices?: Record<string, string>;
 };
 
 const watch = globalThis as { __opsHealthWatch?: WatchState };
@@ -34,13 +36,14 @@ async function checkHealthAndAlert() {
     if (service.status !== "degraded" && service.status !== "down") continue;
     if (previous === service.status) continue;
     const copy = noticeCopy("health", { service: service.name, status: service.status }, `/health?service=${encodeURIComponent(service.name)}`);
-    recordAlert(copy.title, copy.body, { summary: copy.summary, kind: copy.kind, href: copy.href });
+    (state().notices ||= {})[service.name] = recordAlert(copy.title, copy.body, { summary: copy.summary, kind: copy.kind, href: copy.href });
   }
   // A service that recovered can alert again the next time it fails.
   for (const name of Object.keys(state().last)) {
     if (!seen.has(name)) delete state().last[name];
   }
-  await notifyTeamOfUnhealthy(healthNews(board.services, (state().mailed ||= {}), justDeployed())).catch(() => undefined);
+  const news = healthNews(board.services, (state().mailed ||= {}), justDeployed());
+  await notifyTeamOfUnhealthy(news, news.map((item) => state().notices?.[item.name] || "").filter(Boolean)).catch(() => undefined);
 }
 
 /** Probe every source. Mail and notify only when the not-connected set changes. */
@@ -68,14 +71,14 @@ async function checkSourcesAndAlert() {
   state().sources = signature;
   const lines = down.map((source) => `${source.name} is ${source.status}. ${source.detail}`).join("\n");
   const copy = noticeCopy("source", { count: String(down.length), total: String(results.length), lines });
-  recordAlert(copy.title, copy.body, { summary: copy.summary, kind: copy.kind, href: copy.href });
+  const noticeId = recordAlert(copy.title, copy.body, { summary: copy.summary, kind: copy.kind, href: copy.href });
   recordHistory({
     kind: "source",
     title: copy.summary,
     detail: down.map((source) => `${source.name}: ${source.status}`).join(", "),
     href: "/settings?tab=integration",
   });
-  await notifyAdminsOfSources(down, results.length).catch(() => undefined);
+  await notifyAdminsOfSources(down, results.length, noticeId).catch(() => undefined);
 }
 
 /** Start the 3-minute health check and source probe once per process. */

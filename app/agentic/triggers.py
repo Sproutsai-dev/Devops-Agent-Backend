@@ -158,13 +158,25 @@ def _title(incident: dict[str, Any]) -> str:
     return f"Failed run{' on ' + incident['service'] if incident.get('service') else ''}: investigating"
 
 
-def record_alert(payload: str, store: Optional[DocStore] = None) -> None:
-    """Keep what Alertmanager sent, secrets removed. A store error never stops the investigation."""
+def record_alert(payload: str, store: Optional[DocStore] = None) -> str:
+    """Keep what Alertmanager sent, secrets removed, and return its id. A store error never stops the investigation."""
     try:
         db = store or default_store()
-        db.put("alerts", db.next_id("AL"), {"payload": payload})
+        return str(db.put("alerts", db.next_id("AL"), {"payload": payload})["id"])
     except Exception as exc:
         logger.warning("alert not stored error=%s", type(exc).__name__)
+        return ""
+
+
+def link_alert(alert_id: str, outcomes: list[dict[str, Any]], store: Optional[DocStore] = None) -> None:
+    """Name the investigations this alert opened, or joined, on its record."""
+    found = list(dict.fromkeys(str(o["remediation_id"]) for o in outcomes if o.get("remediation_id")))
+    if not alert_id or not found:
+        return
+    try:
+        (store or default_store()).claim("alerts", alert_id, {}, {"remediation_ids": found})
+    except Exception as exc:
+        logger.warning("alert not linked error=%s", type(exc).__name__)
 
 
 def handle(incidents: list[dict[str, Any]], store: Optional[DocStore] = None, starter: Optional[Callable[[dict[str, Any], str, str], dict[str, Any]]] = None, notify: Optional[Callable[[dict[str, Any]], None]] = None) -> list[dict[str, Any]]:

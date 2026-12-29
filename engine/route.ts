@@ -113,7 +113,8 @@ function answeredHere(joined: string): boolean {
     head === "notifications" ||
     head === "settings" ||
     // Learning from past chats: ratings and accuracy, answered through the decision service with the console token.
-    head === "learning"
+    head === "learning" ||
+    head === "records"
   );
 }
 
@@ -910,6 +911,17 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     } catch {
       return jsonError("missing", 404);
     }
+  }
+
+  // One record by its id, with every record connected to it: chat, messages, runs, approvals, deployments, mails, reports.
+  const recordMatch = joined.match(/^records\/([^/]+)$/);
+  if (recordMatch && request.method === "GET") {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const { relatedRecords } = await import("./lib/db");
+    const res = await relatedRecords(recordMatch[1], url.searchParams.get("collection") || "", ["1", "true"].includes(url.searchParams.get("brief") || "")).catch(() => null);
+    if (!res) return jsonError("The database did not answer. Try again in a moment.", 503);
+    return new Response(await res.text(), { status: res.status, headers: { "content-type": "application/json", ...NO_STORE } });
   }
 
   if (joined === "grafana/servers" && request.method === "GET") {

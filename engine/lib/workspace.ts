@@ -318,10 +318,10 @@ export async function startChatTurn(
     chat = await createChat(principal, brief.shown, opts.projectId);
   }
   // The question text stays the sentence. The file itself is stored on the message so the chat can open it.
-  await addMessage(chat.id, "user", brief.shown, brief.file ? { file: brief.file } : undefined);
+  const questionId = await addMessage(chat.id, "user", brief.shown, brief.file ? { file: brief.file } : undefined);
   return withTurn({ id: opts.turnId, chat_id: chat.id, user_id: principal.userId }, async () => {
     const packed = await startPrompt(brief.prompt, principal, opts.origin || "", chat.id, `${chat.id}:${Date.now()}`);
-    return finishChatTurn(principal, chat, brief.note || "", packed);
+    return finishChatTurn(principal, chat, brief.note || "", packed, questionId);
   });
 }
 
@@ -338,6 +338,8 @@ export async function finishChatTurn(
   chat: Chat,
   note: string,
   packed: Awaited<ReturnType<typeof import("./engine/runtime").startPrompt>>,
+  /** The message this answers. Not known when a choice card was answered. */
+  questionId = "",
 ) {
   const brief = { note };
   const run = packed.run;
@@ -417,6 +419,7 @@ export async function finishChatTurn(
   await addMessage(chat.id, "assistant", assistant, {
     chips,
     run_id: run.run_id,
+    ...(questionId ? { question_id: questionId } : {}),
     workflow: run.workflow,
     service: run.services[0],
     state: run.state,

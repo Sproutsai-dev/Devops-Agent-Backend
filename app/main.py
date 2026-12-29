@@ -31,6 +31,7 @@ from app.notify.mail import log_ses_status, send_mail
 from app.fleet.machines import tagged_inventory
 from app.secrets.pems import list_pem_files, log_pem_inventory
 from app.secrets.vault import log_keyvault_inventory, vault
+from app.store.links import link_existing_later, related
 from app.store.mongo_client import (
     COLLECTIONS,
     CONSOLE_COLLECTIONS,
@@ -94,6 +95,9 @@ async def lifespan(_app: FastAPI):
         log_pem_inventory()
         log_database_connection()
         require_database()
+        if database() is not None and os.environ.get("LINK_RECORDS", "on").lower() != "off":
+            # Records saved by an older version get their links. It only adds them, and finds nothing to do the next time.
+            link_existing_later(database())
         log_ses_status()
         from app.notify.outbox import get_outbox
 
@@ -436,6 +440,20 @@ def store_delete(collection: str, doc_id: str, principal: Principal = Depends(cu
     if not remove_doc(collection, doc_id):
         raise HTTPException(503, "database unavailable")
     return {"ok": True}
+
+
+@app.get(f"{settings.api_prefix}/records/{{record_id}}")
+def related_records(record_id: str, collection: str = "", brief: bool = False, principal: Principal = Depends(current_principal)):
+    """One record by its id, and every record connected to it. ``brief`` gives only the ids, links and dates."""
+    if principal.role != "admin":
+        raise HTTPException(403)
+    db = database()
+    if db is None:
+        raise HTTPException(503, "database unavailable")
+    found = related(db, record_id, collection, brief)
+    if found is None:
+        raise HTTPException(404, "No record has this id.")
+    return found
 
 
 @app.get(f"{settings.api_prefix}/pems")
@@ -888,11 +906,12 @@ async def alertmanager_webhook(request: Request):
     payload = await request.json()
     from starlette.concurrency import run_in_threadpool
 
-    from app.agentic.triggers import from_alertmanager, handle, record_alert
+    from app.agentic.triggers import from_alertmanager, handle, link_alert, record_alert
 
-    await run_in_threadpool(record_alert, mask_text(json.dumps(payload))[:2000])
+    alert_id = await run_in_threadpool(record_alert, mask_text(json.dumps(payload))[:2000])
 
     outcomes = await run_in_threadpool(handle, from_alertmanager(payload if isinstance(payload, dict) else {}))
+    await run_in_threadpool(link_alert, alert_id, outcomes)
     return {"ok": True, "investigations": outcomes}
 
 
