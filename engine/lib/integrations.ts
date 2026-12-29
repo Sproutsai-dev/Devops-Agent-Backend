@@ -139,10 +139,10 @@ export async function integrationStatus() {
 }
 
 /** Sources that belong in the header. VM host and Amaara are not part of this count. */
-export function countedSource(source: { id?: string; name?: string }) {
+export function countedSource(source: { id?: string; name?: string; status?: string }) {
   if (source.id === "vm") return false;
-  // A provider that is only planned (Google Cloud) is shown in Integrations but not counted as a source.
-  if (source.id === "gcp") return false;
+  // Google Cloud counts only once somebody signed in with it.
+  if (source.id === "gcp") return source.status === "ok" || source.status === "offline";
   return !/amaara|amara/i.test(source.name || "");
 }
 
@@ -168,7 +168,6 @@ async function githubStatus(githubUrl?: string) {
     urlSet: Boolean(githubUrl || tokenMask),
     tokenSet: Boolean(tokenMask),
     tokenMask,
-    oauthReady: secretSet(["GITHUB_CLIENT_ID"]) && secretSet(["GITHUB_CLIENT_SECRET"]),
   };
 }
 
@@ -191,6 +190,5 @@ async function azureStatus(acrName?: string) {
     tokenLabel,
     subscriptionSet: Boolean(subscriptionMask),
     subscriptionMask,
-    oauthReady: secretSet(["AZURE_TENANT_ID"]) && secretSet(["AZURE_CLIENT_ID"]) && secretSet(["AZURE_CLIENT_SECRET"]),
   };
 }

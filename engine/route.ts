@@ -114,6 +114,7 @@ function answeredHere(joined: string): boolean {
     head === "settings" ||
     // Azure can take longer than the forwarding below waits, and a write must not be tried twice.
     head === "keyvault" ||
+    head === "connections" ||
     // Learning from past chats: ratings and accuracy, answered through the decision service with the console token.
     head === "learning" ||
     head === "records"
@@ -285,6 +286,12 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   }
 
   const principalOrError = await principalFrom(request);
+  // The browser itself opens these two, so it is always sent to a page, also when nobody is signed in.
+  const { handleOauthPage, isOauthPage } = await import("./lib/connections");
+  if (request.method === "GET" && isOauthPage(joined)) {
+    if (isPrincipal(principalOrError)) await ensureReady();
+    return handleOauthPage(request, joined, isPrincipal(principalOrError) ? principalOrError : null, publicOrigin(request));
+  }
   if (!isPrincipal(principalOrError)) return principalOrError;
   const principal = principalOrError;
   await ensureReady();
@@ -996,96 +1003,9 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     return Response.json(inbox, { headers: NO_STORE });
   }
 
-  if (joined === "oauth/github/start" && request.method === "GET") {
-    const clientId = process.env.GITHUB_CLIENT_ID || "";
-    if (!clientId) return jsonError("Set GITHUB_CLIENT_ID to connect with GitHub.", 400);
-    const redirectUri = `${publicOrigin(request)}/api/v1/oauth/github/callback`;
-    const target = new URL("https://github.com/login/oauth/authorize");
-    target.searchParams.set("client_id", clientId);
-    target.searchParams.set("redirect_uri", redirectUri);
-    target.searchParams.set("scope", "read:user repo");
-    return Response.redirect(target);
-  }
-
-  if (joined === "oauth/github/callback" && request.method === "GET") {
-    const code = url.searchParams.get("code") || "";
-    const clientId = process.env.GITHUB_CLIENT_ID || "";
-    const clientSecret = process.env.GITHUB_CLIENT_SECRET || "";
-    if (!code || !clientId || !clientSecret) return Response.redirect(`${publicOrigin(request)}/settings?tab=integration&oauth=github`);
-    const exchanged = await fetch("https://github.com/login/oauth/access_token", {
-      method: "POST",
-      headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        client_id: clientId,
-        client_secret: clientSecret,
-        code,
-        redirect_uri: `${publicOrigin(request)}/api/v1/oauth/github/callback`,
-      }),
-    });
-    const token = (await exchanged.json().catch(() => ({}))) as { access_token?: string };
-    if (!token.access_token) return Response.redirect(`${publicOrigin(request)}/settings?tab=integration&oauth=github`);
-    await putSecret("GITHUB_TOKEN", token.access_token);
-    const { recordHistory } = await import("./lib/engine/runtime");
-    recordHistory({ kind: "key", title: "GitHub connected", detail: "Signed in with GitHub. The token stays in Key Vault.", href: "/settings?tab=integration" });
-    return Response.redirect(`${publicOrigin(request)}/settings?tab=integration`);
-  }
-
-  if (joined === "oauth/azure/start" && request.method === "GET") {
-    const tenant = process.env.AZURE_TENANT_ID || "";
-    const clientId = process.env.AZURE_CLIENT_ID || "";
-    if (!tenant || !clientId) return jsonError("Set AZURE_TENANT_ID and AZURE_CLIENT_ID to connect with Microsoft.", 400);
-    const target = new URL(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize`);
-    target.searchParams.set("client_id", clientId);
-    target.searchParams.set("response_type", "code");
-    target.searchParams.set("redirect_uri", `${publicOrigin(request)}/api/v1/oauth/azure/callback`);
-    target.searchParams.set("scope", "https://management.azure.com/user_impersonation offline_access");
-    return Response.redirect(target);
-  }
-
-  if (joined === "oauth/azure/callback" && request.method === "GET") {
-    const code = url.searchParams.get("code") || "";
-    const tenant = process.env.AZURE_TENANT_ID || "";
-    const clientId = process.env.AZURE_CLIENT_ID || "";
-    const clientSecret = process.env.AZURE_CLIENT_SECRET || "";
-    if (!code || !tenant || !clientId || !clientSecret) return Response.redirect(`${publicOrigin(request)}/settings?tab=integration&oauth=azure`);
-    const exchanged = await fetch(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        client_id: clientId,
-        client_secret: clientSecret,
-        code,
-        redirect_uri: `${publicOrigin(request)}/api/v1/oauth/azure/callback`,
-        grant_type: "authorization_code",
-        scope: "https://management.azure.com/user_impersonation offline_access",
-      }),
-    });
-    const token = (await exchanged.json().catch(() => ({}))) as { access_token?: string };
-    if (!token.access_token) return Response.redirect(`${publicOrigin(request)}/settings?tab=integration&oauth=azure`);
-    await putSecret("AZURE_OAUTH_TOKEN", token.access_token);
-    const { recordHistory } = await import("./lib/engine/runtime");
-    recordHistory({ kind: "key", title: "Microsoft connected", detail: "Signed in with Microsoft. The token stays in Key Vault.", href: "/settings?tab=integration" });
-    return Response.redirect(`${publicOrigin(request)}/settings?tab=integration`);
-  }
-
-  if (joined === "secrets/github" && request.method === "POST") {
-    const denied = adminOnly(principal);
-    if (denied) return denied;
-    const body = await request.json();
-    const token = String(body.token || "").trim();
-    if (!token) return jsonError("token required", 400);
-    await putSecret("GITHUB_TOKEN", token);
-    return Response.json({ ok: true });
-  }
-
-  if (joined === "secrets/azure" && request.method === "POST") {
-    const denied = adminOnly(principal);
-    if (denied) return denied;
-    const body = await request.json();
-    const token = String(body.token || "").trim();
-    if (!token) return jsonError("token required", 400);
-    await putSecret("AZURE_OAUTH_TOKEN", token);
-    return Response.json({ ok: true });
+  if (joined === "connections" || joined.startsWith("connections/")) {
+    const { handleConnections } = await import("./lib/connections");
+    return handleConnections(request, joined, principal, publicOrigin(request));
   }
 
   // A secret under a name of the admin's choice. The value goes to Key Vault only: no log, history or answer holds it.

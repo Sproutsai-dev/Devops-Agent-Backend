@@ -1,6 +1,6 @@
 /**
  * The Azure logins this server may read with: the app registration in the environment, then the one in the server's
- * keyfile when that is another app. An app may be allowed to push images and still see nothing in the subscription, and
+ * keyfile when that is another app, then the person who used Connect with Microsoft. An app may be allowed to push images and still see nothing in the subscription, and
  * Azure answers such an app with an empty list, not with an error. So a read uses the login that sees the most.
  *
  * Only reads use this. Steps that change Azure keep the Azure CLI's own sign-in. Secrets and tokens are never logged.
@@ -8,10 +8,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-export type AzureLogin = { source: "environment" | "keyfile"; app: string; token: string };
+export type AzureLogin = { source: "environment" | "keyfile" | "microsoft"; app: string; token: string };
 /** `sees` is how many resources the login can list, up to one page. -1 when Azure refused or did not answer. */
 export type AzureReadLogin = AzureLogin & { sees: number };
-type AppRegistration = { source: AzureLogin["source"]; tenant: string; app: string; secret: string };
+type AppRegistration = { source: "environment" | "keyfile"; tenant: string; app: string; secret: string };
 
 const ARM = "https://management.azure.com";
 const TIMEOUT = 10_000;
@@ -60,10 +60,16 @@ async function signIn(entry: AppRegistration): Promise<AzureLogin | null> {
   }
 }
 
+async function person(): Promise<AzureLogin | null> {
+  const { connectedToken } = await import("../connections");
+  const token = await connectedToken("azure");
+  return token ? { source: "microsoft", app: "", token } : null;
+}
+
 /** Every login Azure accepts, the environment's first. */
 export async function azureLogins(): Promise<AzureLogin[]> {
-  const signed = await Promise.all((await registrations()).map(signIn));
-  return signed.filter((login): login is AzureLogin => Boolean(login));
+  const [apps, signedIn] = await Promise.all([registrations().then((found) => Promise.all(found.map(signIn))), person()]);
+  return [...apps, signedIn].filter((login): login is AzureLogin => Boolean(login));
 }
 
 async function countResources(token: string, subscription: string) {
@@ -83,8 +89,8 @@ let chosen: { key: string; at: number; login: AzureReadLogin } | null = null;
 
 /** The login to read Azure with. A login that sees something is kept for ten minutes, one that sees nothing for one. */
 export async function azureReadLogin(): Promise<AzureReadLogin | null> {
-  const [subscription, entries] = await Promise.all([setting("AZURE_SUBSCRIPTION_ID"), registrations()]);
-  const key = [subscription, ...entries.map((entry) => `${entry.tenant}/${entry.app}`)].join(" ");
+  const [subscription, entries, signedIn] = await Promise.all([setting("AZURE_SUBSCRIPTION_ID"), registrations(), person()]);
+  const key = [subscription, ...entries.map((entry) => `${entry.tenant}/${entry.app}`), signedIn ? "microsoft" : ""].join(" ");
   if (chosen && chosen.key === key && Date.now() - chosen.at < (chosen.login.sees > 0 ? 600_000 : 60_000)) return chosen.login;
   const logins = await azureLogins();
   if (!logins.length) return null;

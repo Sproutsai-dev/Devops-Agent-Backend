@@ -97,6 +97,12 @@ export async function envOrVault(...names: string[]) {
   return "";
 }
 
+/** The GitHub account connected in Settings, else the token in the environment. */
+async function githubToken() {
+  const { connectedToken } = await import("../connections");
+  return (await connectedToken("github")) || (await envOrVault("GITHUB_TOKEN"));
+}
+
 /** Private key from the creds folder. The file contents are not logged. */
 function pemFromCreds() {
   const dir = process.env.VM_PEM_DIR?.trim() || resolve(process.cwd(), "../../creds");
@@ -204,7 +210,8 @@ export async function probeConnector(id: string): Promise<{ ok: boolean; status:
       return { ok: true, status: "ok", detail: `AWS · ${st.identity || "signed in"} · account ${st.account || ""} · all enabled regions${st.root ? " · ROOT KEYS: use an IAM user" : ""}` };
     }
     if (id === "gcp") {
-      return { ok: false, status: "disconnected", detail: "Google Cloud is not connected yet. Planned: a service account JSON in Key Vault (gcp-service-account-json)." };
+      const { connectionCheck } = await import("../connections");
+      return connectionCheck("gcp");
     }
     if (id === "jenkins") {
       const session = await jenkinsSession();
@@ -261,8 +268,7 @@ export async function probeConnector(id: string): Promise<{ ok: boolean; status:
       return { ok: true, status: "ok", detail: "Azure subscription reachable" };
     }
     if (id === "github") {
-      // Token from the environment. Key Vault is read by the backend, not this console.
-      const gh = (await envOrVault("GITHUB_TOKEN")) || "";
+      const gh = await githubToken();
       if (!gh) return { ok: false, status: "disconnected", detail: "No GitHub token is saved for this console." };
       const res = await fetch("https://api.github.com/user", { headers: { authorization: `Bearer ${gh}`, "user-agent": "sprouts-ops-console" } });
       if (!res.ok) return { ok: false, status: "offline", detail: `GitHub ${res.status}` };
@@ -1988,7 +1994,7 @@ const githubCache = { at: 0, repos: [] as string[] };
  * is not connected, or when none or several fit and no known organisation of the team settles it.
  */
 export async function githubRepoUrl(names: string[], owners: string[]) {
-  const token = await envOrVault("GITHUB_TOKEN");
+  const token = await githubToken();
   if (!token) return "";
   if (!githubCache.repos.length || Date.now() - githubCache.at > 10 * 60_000) {
     const base = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/$/, "");
@@ -2387,7 +2393,7 @@ export async function executeStep(
       return { ok: Boolean(registry), summary: registry ? `The configured ACR name is ${registry}.` : "ACR name is not configured." };
     }
     if (step.tool === "github.reach") {
-      const gh = await envOrVault("GITHUB_TOKEN");
+      const gh = await githubToken();
       if (!gh) return { ok: false, summary: "GitHub is not connected." };
       const res = await fetch("https://api.github.com/user", {
         headers: { authorization: `Bearer ${gh}`, "user-agent": "sprouts-ops-console" },
@@ -2593,7 +2599,7 @@ export async function executeStep(
       return { ok: true, summary: (await acrTags(repo)).summary };
     }
     if (step.tool.startsWith("git.")) {
-      const gh = await envOrVault("GITHUB_TOKEN");
+      const gh = await githubToken();
       if (!gh) throw new Error("GitHub is not connected");
       if (!liveWrites && write) return { ok: true, summary: `Shadow: skipped ${step.tool}` };
       return { ok: false, summary: `The console has no way to run ${step.tool}, so nothing was done on GitHub.` };

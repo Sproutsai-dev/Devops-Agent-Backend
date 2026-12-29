@@ -31,6 +31,27 @@ def _secret(*names: str) -> str:
     return ""
 
 
+def _github_token() -> str:
+    """The account connected in Settings, else the token from Key Vault or the environment."""
+    from app.connect.accounts import access_token
+
+    return access_token("github") or _secret("GITHUB_TOKEN")
+
+
+class _MicrosoftSignIn:
+    """The person who used Connect with Microsoft, in the shape of an Azure credential."""
+
+    def get_token(self, _scope: str):
+        from types import SimpleNamespace
+
+        from app.connect.accounts import access_token
+
+        token = access_token("azure")
+        if not token:
+            raise RuntimeError("no Microsoft sign-in")
+        return SimpleNamespace(token=token)
+
+
 def _basic(user: str, password: str) -> dict[str, str]:
     import base64
 
@@ -54,9 +75,12 @@ def _arm_login() -> tuple[Optional[str], int]:
     sub = _secret("AZURE_SUBSCRIPTION_ID")
     now = time.time()
     if _arm_choice and _arm_choice["sub"] == sub and now < _arm_choice["until"]:
-        return _arm_choice["credential"].get_token("https://management.azure.com/.default").token, _arm_choice["sees"]
+        try:
+            return _arm_choice["credential"].get_token("https://management.azure.com/.default").token, _arm_choice["sees"]
+        except Exception:
+            _arm_choice.clear()
     best: Optional[tuple[Any, str, int]] = None
-    for _source, credential in _identities():
+    for _source, credential in [*_identities(), ("microsoft", _MicrosoftSignIn())]:
         try:
             token = credential.get_token("https://management.azure.com/.default").token
         except Exception:
@@ -150,9 +174,9 @@ def probe_connector(cid: str) -> dict[str, Any]:
                 return {"ok": False, "status": "offline", "detail": "Azure accepted the sign-in but shows it no resources. It needs the Reader role on the subscription."}
             return {"ok": True, "status": "ok", "detail": "Azure subscription reachable"}
         if cid == "github":
-            gh = _secret("GITHUB_TOKEN")
+            gh = _github_token()
             if not gh:
-                return {"ok": False, "status": "disconnected", "detail": "Set GITHUB_TOKEN."}
+                return {"ok": False, "status": "disconnected", "detail": "GitHub is not connected."}
             with httpx.Client(timeout=TIMEOUT) as client:
                 res = client.get(
                     "https://api.github.com/user",
@@ -518,7 +542,7 @@ class LiveGitHub:
         return
 
     def _headers(self) -> dict[str, str]:
-        gh = _secret("GITHUB_TOKEN")
+        gh = _github_token()
         if not gh:
             raise RuntimeError("GitHub is not connected")
         return {"Authorization": f"Bearer {gh}", "User-Agent": "sprouts-ops-console", "Accept": "application/vnd.github+json"}

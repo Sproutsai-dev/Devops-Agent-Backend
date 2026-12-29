@@ -20,6 +20,10 @@ Without them, reads fall back to the ops credentials (today's behaviour).
 Regions: AWS has no global region. Global services (IAM, Route 53, CloudFront, Organizations, Cost Explorer) are
 called in us-east-1; every other service needs a region, and region "all" runs a read in every enabled region
 (see aws_scan). AWS_REGION, when set, is only the home endpoint (the region list, and calls whose region is unknown).
+An account connected with the AWS sign-in in Settings (IAM Identity Center) comes before all of these, for reads and for
+changes, with the role picked there. When that sign-in has ended, the keys above take over only if they belong to the
+same AWS account, so nothing ever runs in another account than the one shown.
+
 When none is there, AWS shows as not connected and the agent says so.
 
 Tiers are set here, never by the model:
@@ -148,6 +152,13 @@ def session(force: bool = False):
             _cached.update(session=None, error="boto3 is not installed", at=time.time())
             return None
         region = home_region()
+        from app.connect.accounts import aws_keys
+
+        linked = aws_keys()
+        if linked["state"] == "ok":
+            made = boto3.Session(aws_access_key_id=linked["key"], aws_secret_access_key=linked["secret"], aws_session_token=linked["token"], region_name=region)
+            _cached.update(session=made, source=f"AWS sign-in, role {linked['role']}", at=time.time(), error="")
+            return made
         made = None
         source = ""
         profile = (os.environ.get("AWS_OPS_PROFILE") or os.environ.get("AWS_PROFILE") or "").strip()
@@ -167,8 +178,21 @@ def session(force: bool = False):
             elif use_env and os.environ.get("AWS_ACCESS_KEY_ID") and os.environ.get("AWS_SECRET_ACCESS_KEY"):
                 # boto3 reads the keys from the environment itself; they are never copied here.
                 made, source = boto3.Session(region_name=region), "backend environment (AWS_ACCESS_KEY_ID)"
-        _cached.update(session=made, source=source, at=time.time(), error="" if made else "no AWS credentials are set up")
+        error = "" if made else "no AWS credentials are set up"
+        if linked["state"] == "down":
+            if made and _account_of(made) != linked["account_id"]:
+                made = None
+            error = linked["error"]
+            source = f"{source}. {error}" if made else ""
+        _cached.update(session=made, source=source, at=time.time(), error=error)
         return made
+
+
+def _account_of(made: Any) -> str:
+    try:
+        return str(made.client("sts").get_caller_identity().get("Account") or "")
+    except Exception:
+        return ""
 
 
 _ro_cached: dict[str, Any] = {"at": 0.0, "session": None, "source": "", "error": ""}
@@ -206,7 +230,11 @@ def readonly_session(force: bool = False):
 
 
 def read_session():
-    """Reads use the read-only identity when there is one, else the ops identity."""
+    """The account connected in Settings, else the read-only identity when there is one, else the ops identity."""
+    from app.connect.accounts import aws_linked
+
+    if aws_linked():
+        return session()
     return readonly_session() or session()
 
 
@@ -266,7 +294,9 @@ def status(scan: bool = False) -> dict[str, Any]:
     permission matrix and resource counts across every enabled region."""
     sess = session(force=True)
     if sess is None:
-        ro = readonly_session(force=True)
+        from app.connect.accounts import aws_linked
+
+        ro = None if aws_linked() else readonly_session(force=True)
         if ro is not None:
             # Only the read-only identity: every read works, every change is refused until ops keys exist.
             return {"connected": True, "reads_only": True, "source": _ro_cached.get("source", ""), "read_only": readonly_status(), "region": "all enabled regions", "note": "Only read-only credentials are set up, so AWS changes cannot run."}
@@ -341,6 +371,8 @@ def call(service: str, operation: str, params: Optional[dict[str, Any]] = None, 
     if client_factory is None:
         sess = read_session() if level == "T0" else session()
         if sess is None:
+            if "sign-in" in str(_cached.get("error") or ""):
+                return {"ok": False, "summary": f"{_cached['error']}."}
             if level != "T0" and readonly_session() is not None:
                 return {"ok": False, "summary": "Only read-only AWS credentials are set up, so this change cannot run. Add the ops credentials (AWS_OPS_PROFILE) for approved changes."}
             return {"ok": False, "summary": "AWS is not connected. Set an AWS profile or the Key Vault secret names in Settings, Sources, AWS."}

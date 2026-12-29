@@ -29,15 +29,14 @@ export const CLOUD_PROVIDERS: CloudProvider[] = [
     note: "Every enabled region; global services (IAM, Route 53, CloudFront, Cost Explorer) once.",
     available: true,
     setup:
-      "In the backend: AWS_OPS_PROFILE (an AWS CLI profile), Key Vault secrets aws-access-key-id / aws-secret-access-key, AWS_OPS_ACCESS_KEY_ID / AWS_OPS_SECRET_ACCESS_KEY, or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY in its .env. Then restart the backend.",
+      "Connect with AWS (IAM Identity Center) in Settings, Integrations. Or in the backend: AWS_OPS_PROFILE (an AWS CLI profile), Key Vault secrets aws-access-key-id / aws-secret-access-key, AWS_OPS_ACCESS_KEY_ID / AWS_OPS_SECRET_ACCESS_KEY, or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY in its .env. Then restart the backend.",
   },
   {
     id: "gcp",
     name: "Google Cloud",
-    note: "Not connected yet. Planned: a service account JSON kept in Key Vault.",
-    available: false,
-    setup:
-      "Planned: a service account with the Viewer role (and narrower write roles where wanted), its JSON key stored in Key Vault as gcp-service-account-json, and GCP_PROJECT_IDS listing the projects to read. Not wired yet.",
+    note: "Not connected. Sign in with Google in Settings, Integrations.",
+    available: true,
+    setup: "Connect with Google in Settings, Integrations. Read-only access to the projects the account sees.",
   },
 ];
 

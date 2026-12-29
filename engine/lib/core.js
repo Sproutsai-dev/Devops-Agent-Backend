@@ -4,7 +4,7 @@
  */
 import { saveDurably, saveError } from "./durable-save.js";
 
-function backendApi(path, init = {}) {
+export function backendApi(path, init = {}) {
   const base = (process.env.OPS_AGENT_API_URL || "http://127.0.0.1:8847").replace(/\/$/, "");
   const headers = {
     "content-type": "application/json",

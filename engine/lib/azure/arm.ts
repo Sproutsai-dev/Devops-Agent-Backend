@@ -207,7 +207,7 @@ export async function consoleReader(): Promise<ArmReader> {
   ]);
   const subscription = named || (await az(["account", "show", "--query", "id", "-o", "tsv"]));
   const identities: Identity[] = logins.map((login) => ({
-    name: login.source === "keyfile" ? "the app in the server's keyfile" : "the console's service principal",
+    name: login.source === "microsoft" ? "the account connected with Microsoft" : login.source === "keyfile" ? "the app in the server's keyfile" : "the console's service principal",
     token: login.token,
     app: login.app,
   }));

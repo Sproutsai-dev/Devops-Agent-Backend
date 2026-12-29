@@ -185,6 +185,10 @@ from app.api.decide_routes import build_router as _decide_router  # noqa: E402
 
 app.include_router(_decide_router(settings.api_prefix, current_principal))
 
+from app.api.connect_routes import build_router as _connect_router  # noqa: E402
+
+app.include_router(_connect_router(settings.api_prefix, current_principal))
+
 
 _HITS: dict[str, list[float]] = {}
 _PROBE = (
