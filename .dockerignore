@@ -1,3 +1,7 @@
+# node_modules, dist: built in the image itself.
+engine/node_modules
+engine/dist
+engine/.ops-jwt-secret
 .venv
 .env
 .env.*
