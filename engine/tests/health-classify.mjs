@@ -16,6 +16,7 @@ const cases = [
   ["no baseline, heavy", { ...up, errors1h: 600 }, "degraded"],
   ["logs unknown", { ...up }, "healthy"],
   ["restarted 5 min ago", { ...up, uptimeSec: 300 }, "degraded"],
+  ["restarting again and again", { ...up, uptimeSec: 60, restarts30m: 5 }, "degraded"],
   ["restarted 2 h ago", { ...up, uptimeSec: 7200 }, "healthy"],
   ["oom kill", { ...up, oomKills1h: 2 }, "degraded"],
   ["memory 95% of limit", { ...up, memOfLimitPct: 95 }, "degraded"],

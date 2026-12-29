@@ -12,6 +12,7 @@ import urllib.request
 os.environ["OPS_ENV_FILE"] = ""
 os.environ["MOCK_CONNECTORS"] = "true"
 os.environ["SHADOW_MODE"] = "true"
+os.environ["AGENT_AUTO_INVESTIGATE"] = "on"
 os.environ["AGENT_WATCH_INTERVAL_SECONDS"] = "0"
 os.environ.pop("OPS_INTERNAL_TOKEN", None)
 for key in [k for k in os.environ if k.startswith(("MONGO", "AZURE_", "COSMOS"))]:

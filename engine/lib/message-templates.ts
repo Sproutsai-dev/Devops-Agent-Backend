@@ -16,18 +16,6 @@ export function fillTemplate(text: string, blanks: Record<string, string>) {
 
 /** In-app notices. The title is the bell line. */
 export const NOTICE_TEMPLATES: Record<string, { title: string; summary: string; body: string; href: string }> = {
-  source: {
-    title: "{{count}} of {{total}} sources are not connected",
-    summary: "{{count}} sources need a URL or a token.",
-    body: "{{lines}}",
-    href: "/settings?tab=integration",
-  },
-  health: {
-    title: "{{service}} is {{status}}",
-    summary: "{{service}} failed the health check.",
-    body: "{{service}} is {{status}}. Open Service health and start an investigation.",
-    href: "/health",
-  },
   investigation_done: {
     title: "Investigation finished",
     summary: "The report for {{service}} is ready.",
@@ -75,20 +63,6 @@ export const EMAIL_TEMPLATES: MessageTemplate[] = [
     workflow: "user_change",
     title: "Approve user change · {{email}}",
     body: "What: create or update operator\nName: {{name}}\nEmail: {{email}}\nRole: {{role}}\nRequested by: {{requester}}\nOpen the console Approvals tab to approve once.\n{{console}}",
-  },
-  {
-    id: "email-sources",
-    kind: "email",
-    workflow: "sources",
-    title: "{{count}} of {{total}} sources are not connected",
-    body: "{{lines}}\nOpen Settings, Integrations, and choose Test live on a source to check it again.",
-  },
-  {
-    id: "email-health",
-    kind: "email",
-    workflow: "health",
-    title: "{{headline}}",
-    body: "{{lines}}\n\nOpen Service health and choose Investigate for the live trace.\nServices whose secrets are not configured stay unmonitored and do not send this mail.",
   },
   {
     id: "email-release-problem",

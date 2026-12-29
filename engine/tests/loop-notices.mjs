@@ -36,11 +36,11 @@ assert.match(shown.body, /no free memory/);
 loops["IN-2"] = loop("IN-2", { interrupted: true });
 await agentEvent({ kind: "loop_finished", remediation_id: "IN-2", mode: "investigate", title: loops["IN-2"].title });
 await ended("IN-2");
-assert.equal(about("IN-2").length, 0, "an alert that a restart cut off is opened again, so nobody is told");
+assert.equal(about("IN-2").length, 0, "nobody waits for an investigation that a restart cut off");
 
 assert.equal(loopNotice(loop("x", { status: "aborted" })), null, "a person stopped it");
 assert.equal(loopNotice(loop("x", { mode: "fix" })), null);
-assert.match(loopNotice(loop("x", { interrupted: true, incident: { kind: "build" }, title: "Jenkins prod/api #9 failed: investigating" })).title, /^Jenkins prod\/api #9 failed: needs a person$/);
+assert.equal(loopNotice(loop("x", { mode: "watch", status: "healthy" })), null, "a deploy that went well");
 assert.equal(loopNotice(loop("x", { mode: "watch", status: "rolled_back" })).title, "Deploy watch of api: rolled back");
 
 // Notices stored by earlier versions.
@@ -48,7 +48,6 @@ globalStore.notifications.push(
   { id: "N-old-1", title: "Investigation opened on its own", summary: "Investigation opened on its own", body: "Alert X", ts: Date.now(), read: false, readBy: [] },
   { id: "N-old-2", title: "Investigation: stopped", summary: "Investigation: stopped", body: "Alert X on api\n\nStopped: no model", ts: Date.now(), read: false, readBy: [] },
 );
-const old = listInbox(admin).notifications.filter((note) => note.id.startsWith("N-old"));
-assert.deepEqual(old.map((note) => [note.id, note.summary]), [["N-old-2", "Alert X on api Stopped: no model"]]);
+assert.deepEqual(listInbox(admin).notifications.filter((note) => note.id.startsWith("N-old")), [], "notices about automatic investigations are not shown");
 console.log("loop notices: ok");
 process.exit(0);
