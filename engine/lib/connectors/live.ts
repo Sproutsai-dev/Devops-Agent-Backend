@@ -35,6 +35,7 @@ import { catalogServices, jobsForQuestion, matchCatalog, pickJobForQuestion, pic
 import { patchReleaseBranch } from "../standards";
 import { NEEDS_INPUT, certbotScript, cronScript, jobFromTemplate, needsInput, nginxScript, writeFileScript } from "./ops-tools";
 import { azCall, azCleanup, type AzResult } from "./az-ops";
+import { azureReadLogin, noAccess } from "../azure/logins";
 
 type Step = { tool: string; tier: string; job?: string; args?: Record<string, string> };
 type ConnectorStatus = "ok" | "offline" | "disconnected";
@@ -81,26 +82,9 @@ function basicAuth(user: string, password: string) {
   return "Basic " + Buffer.from(`${user}:${password}`).toString("base64");
 }
 
-/** ARM token from the service principal in this console or the operations-agent env. Key Vault is not called. */
+/** ARM token for reads: the server's login that sees the most of the subscription. Key Vault is not called. */
 export async function azureArmToken(): Promise<string | null> {
-  const tenant = await envOrVault("AZURE_TENANT_ID");
-  const clientId = await envOrVault("AZURE_CLIENT_ID");
-  const clientSecret = await envOrVault("AZURE_CLIENT_SECRET");
-  if (!tenant || !clientId || !clientSecret) return null;
-  const body = new URLSearchParams({
-    grant_type: "client_credentials",
-    client_id: clientId,
-    client_secret: clientSecret,
-    scope: "https://management.azure.com/.default",
-  });
-  const res = await fetch(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body,
-  });
-  if (!res.ok) return null;
-  const data = (await res.json()) as { access_token: string };
-  return data.access_token;
+  return (await azureReadLogin())?.token || null;
 }
 
 /** Resolve a connector credential from this process or the backend env file. Never log the value. */
@@ -262,7 +246,8 @@ export async function probeConnector(id: string): Promise<{ ok: boolean; status:
       return { ok: true, status: "ok", detail: metrics ? "Grafana metrics reachable · Prometheus datasource" : "Grafana metrics reachable" };
     }
     if (id === "azure") {
-      const token = await azureArmToken();
+      const login = await azureReadLogin();
+      const token = login?.token;
       const sub = await envOrVault("AZURE_SUBSCRIPTION_ID");
       if (!token) return { ok: false, status: "disconnected", detail: "Set AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_CLIENT_SECRET." };
       if (!sub) return { ok: false, status: "disconnected", detail: "Set AZURE_SUBSCRIPTION_ID." };
@@ -270,6 +255,8 @@ export async function probeConnector(id: string): Promise<{ ok: boolean; status:
         headers: { authorization: `Bearer ${token}` },
       });
       if (!res.ok) return { ok: false, status: "offline", detail: `Azure ARM ${res.status}` };
+      // An app with a role on one registry can open the subscription and still see none of its resources.
+      if (login.sees === 0) return { ok: false, status: "offline", detail: noAccess([login.app]) };
       return { ok: true, status: "ok", detail: "Azure subscription reachable" };
     }
     if (id === "github") {

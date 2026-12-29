@@ -38,12 +38,55 @@ def _basic(user: str, password: str) -> dict[str, str]:
     return {"Authorization": f"Basic {token}"}
 
 
-def _arm_token() -> Optional[str]:
-    """Azure ARM token via DefaultAzureCredential (service principal env vars)."""
-    try:
-        from azure.identity import DefaultAzureCredential
+# The login used for Azure reads, by source, kept for a while so each read does not count resources again.
+_arm_choice: dict[str, Any] = {}
 
-        return DefaultAzureCredential().get_token("https://management.azure.com/.default").token
+
+def _arm_login() -> tuple[Optional[str], int]:
+    """(token, resources it can list) for the server's Azure login that sees the most. -1 when Azure refused the list.
+
+    Azure answers an app without a role with an empty list, not an error, so the first login that signs in is not enough.
+    Only reads use this.
+    """
+    from app.secrets.vault import _identities, load_azure_credentials
+
+    load_azure_credentials()
+    sub = _secret("AZURE_SUBSCRIPTION_ID")
+    now = time.time()
+    if _arm_choice and _arm_choice["sub"] == sub and now < _arm_choice["until"]:
+        return _arm_choice["credential"].get_token("https://management.azure.com/.default").token, _arm_choice["sees"]
+    best: Optional[tuple[Any, str, int]] = None
+    for _source, credential in _identities():
+        try:
+            token = credential.get_token("https://management.azure.com/.default").token
+        except Exception:
+            continue
+        sees = -1
+        if sub:
+            try:
+                with httpx.Client(timeout=TIMEOUT) as client:
+                    res = client.get(
+                        f"https://management.azure.com/subscriptions/{sub}/resources",
+                        params={"api-version": "2021-04-01"},
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                if res.status_code < 400:
+                    sees = len((res.json() or {}).get("value") or [])
+            except Exception:
+                sees = -1
+        # Equal counts keep the environment's login, which comes first.
+        if best is None or sees > best[2]:
+            best = (credential, token, sees)
+    if best is None:
+        return None, -1
+    _arm_choice.update(sub=sub, credential=best[0], sees=best[2], until=now + (600 if best[2] > 0 else 60))
+    return best[1], best[2]
+
+
+def _arm_token() -> Optional[str]:
+    """Azure ARM token for reads."""
+    try:
+        return _arm_login()[0]
     except Exception:
         return None
 
@@ -90,7 +133,7 @@ def probe_connector(cid: str) -> dict[str, Any]:
             kind = "log" if cid == "grafana_logs" else "Prometheus"
             return {"ok": True, "status": "ok", "detail": f"Grafana reachable · {kind} datasource"}
         if cid == "azure":
-            token = _arm_token()
+            token, sees = _arm_login()
             sub = _secret("AZURE_SUBSCRIPTION_ID")
             if not token:
                 return {"ok": False, "status": "disconnected", "detail": "Set AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_CLIENT_SECRET."}
@@ -103,6 +146,8 @@ def probe_connector(cid: str) -> dict[str, Any]:
                 )
             if res.status_code >= 400:
                 return {"ok": False, "status": "offline", "detail": f"Azure ARM {res.status_code}"}
+            if sees == 0:
+                return {"ok": False, "status": "offline", "detail": "Azure accepted the sign-in but shows it no resources. It needs the Reader role on the subscription."}
             return {"ok": True, "status": "ok", "detail": "Azure subscription reachable"}
         if cid == "github":
             gh = _secret("GITHUB_TOKEN")

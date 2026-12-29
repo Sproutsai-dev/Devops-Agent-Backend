@@ -16,6 +16,8 @@ for (const tool of ["az", "tailscale"]) {
 }
 const vm = (name, over = {}) => ({ name, group: "G", power: "VM running", publicIp: "127.0.0.1", privateIp: "10.0.0.4", user: "azureuser", keys: [`${right.public} x`], ...over });
 const peer = (HostName, ip, over = {}) => ({ HostName, DNSName: `${HostName}.t.ts.net.`, OS: "linux", Online: true, TailscaleIPs: [ip], ...over });
+// The VM list also asks Azure over HTTPS when az shows none. This test has no Azure.
+globalThis.fetch = async () => { throw new Error("no network in this test"); };
 const { forgetRoute, openMachine, knownAddresses } = await import("../lib/server-address.ts");
 function world({ vms = [], peers = [], running = true, azError = "" }) {
   writeFileSync(at("state.json"), JSON.stringify({ vms, azError, net: { BackendState: running ? "Running" : "Stopped", Peer: Object.fromEntries(peers.map((item, i) => [i, item])) } }));

@@ -2,22 +2,25 @@
  * Reads Azure Resource Manager for the cost report. It cannot change Azure: the only calls it makes are GET, and the
  * POST that Cost Management uses for its query endpoint. Any other path is refused before it leaves the console.
  *
- * Two identities may be signed in, the console's service principal and the Azure CLI account, and each may see things the
- * other cannot. Lists are read with both and joined; a single read moves to the second when the first is refused.
+ * Several identities may be signed in: the console's app registrations and the Azure CLI account. Each may see things the
+ * others cannot. Lists are read with all and joined; a single read moves to the next when one is refused.
  */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { azureLogins } from "./logins";
 
 const execFileAsync = promisify(execFile);
 const AZ_BINS = ["az", "/opt/homebrew/bin/az", "/usr/local/bin/az"];
 const ARM = "https://management.azure.com";
 
 export type Read<T> = { ok: true; data: T } | { ok: false; status: number; error: string };
-export type Identity = { name: string; token: string };
+export type Identity = { name: string; token: string; app?: string };
 export type CostAnswer = { properties?: { columns?: { name: string }[]; rows?: unknown[][]; nextLink?: string | null } };
 export type ArmReader = {
   subscription: string;
   identities: string[];
+  /** App ids of the app registrations among them. */
+  apps: string[];
   /** One object. Azure can answer an identity that may not see something with an empty success; `filled` says what a real answer looks like. */
   get<T>(path: string, filled?: (data: T) => boolean): Promise<Read<T>>;
   /** Every page of a list, joined over the signed-in identities. */
@@ -122,6 +125,7 @@ export function makeReader(input: { identities: Identity[]; subscription: string
   return {
     subscription,
     identities: identities.map((item) => item.name),
+    apps: identities.flatMap((item) => (item.app ? [item.app] : [])),
     async get<T>(path: string, filled?: (data: T) => boolean) {
       let last: Read<T> = none;
       let empty: Read<T> | null = null;
@@ -193,17 +197,20 @@ export function makeReader(input: { identities: Identity[]; subscription: string
   };
 }
 
-/** The reader for this console: its service principal, then the account signed in to the Azure CLI. */
+/** The reader for this console: its app registrations (environment, then keyfile), then the account signed in to the Azure CLI. */
 export async function consoleReader(): Promise<ArmReader> {
-  const { azureArmToken, envOrVault } = await import("../connectors/live");
-  const [principal, cli, named] = await Promise.all([
-    azureArmToken().catch(() => null),
+  const { envOrVault } = await import("../connectors/live");
+  const [logins, cli, named] = await Promise.all([
+    azureLogins(),
     az(["account", "get-access-token", "--resource", ARM, "--query", "accessToken", "-o", "tsv"]),
     envOrVault("AZURE_SUBSCRIPTION_ID"),
   ]);
   const subscription = named || (await az(["account", "show", "--query", "id", "-o", "tsv"]));
-  const identities: Identity[] = [];
-  if (principal) identities.push({ name: "the console's service principal", token: principal });
+  const identities: Identity[] = logins.map((login) => ({
+    name: login.source === "keyfile" ? "the app in the server's keyfile" : "the console's service principal",
+    token: login.token,
+    app: login.app,
+  }));
   if (cli) identities.push({ name: "the signed-in Azure CLI account", token: cli });
   return makeReader({ identities, subscription });
 }
