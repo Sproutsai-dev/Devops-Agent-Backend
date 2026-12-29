@@ -30,6 +30,12 @@ export type LiveTurn = {
   percent: number;
   started_at: number;
   ended_at: number;
+  /** The run that came out of it. */
+  run_id: string;
+  /** The person pressed stop. Work that is still going on for this turn ends at its next check. */
+  stopped: boolean;
+  stop: () => void;
+  untilStopped: Promise<void>;
 };
 
 type Context = { sinks: Sink[]; quiet: boolean; turn?: LiveTurn };
@@ -148,7 +154,18 @@ const TURN_ID = /^[A-Za-z0-9-]{8,64}$/;
 export async function withTurn<T>(input: { id?: string; chat_id: string; user_id: string }, work: () => Promise<T>): Promise<T> {
   for (const [id, old] of turns) if (old.ended_at && Date.now() - old.ended_at > KEEP_MS) turns.delete(id);
   const asked = input.id && TURN_ID.test(input.id) && !turns.has(input.id) ? input.id : crypto.randomUUID();
-  const turn: LiveTurn = { id: asked, chat_id: input.chat_id, user_id: input.user_id, lines: [], stage: "Reading the question", percent: 2, started_at: Date.now(), ended_at: 0 };
+  let release = () => {};
+  const untilStopped = new Promise<void>((done) => {
+    release = done;
+  });
+  const turn: LiveTurn = {
+    id: asked, chat_id: input.chat_id, user_id: input.user_id, lines: [], stage: "Reading the question", percent: 2, started_at: Date.now(), ended_at: 0,
+    run_id: "", stopped: false, untilStopped,
+    stop: () => {
+      turn.stopped = true;
+      release();
+    },
+  };
   turns.set(turn.id, turn);
   const sink: Sink = {
     key: "turn",
@@ -168,6 +185,46 @@ export async function withTurn<T>(input: { id?: string; chat_id: string; user_id
   } finally {
     turn.ended_at = Date.now();
   }
+}
+
+/** Thrown inside a turn that was stopped, so nothing is started for it any more. */
+export class TurnStopped extends Error {
+  constructor() {
+    super("Stopped before anything ran.");
+  }
+}
+
+export const turnStopped = () => Boolean(context.getStore()?.turn?.stopped);
+
+export function haltIfStopped() {
+  if (turnStopped()) throw new TurnStopped();
+}
+
+/** The work of this turn, or null as soon as the person stops it. A call that is under way is left to end on its own. */
+export async function unlessStopped<T>(work: Promise<T>): Promise<T | null> {
+  const turn = context.getStore()?.turn;
+  if (!turn) return work;
+  try {
+    return await Promise.race([work, turn.untilStopped.then(() => null)]);
+  } catch (err) {
+    if (err instanceof TurnStopped) return null;
+    throw err;
+  }
+}
+
+/** From here on, stopping this turn means aborting this run. */
+export function turnBecame(runId: string) {
+  const turn = context.getStore()?.turn;
+  if (turn) turn.run_id = runId;
+}
+
+/** Stop a turn. Null when it is unknown or somebody else's. When it was already answered, the run that came out of it. */
+export function stopTurn(id: string, who: { userId: string; role: string }): { run_id: string } | null {
+  const turn = turns.get(id);
+  if (!turn || (who.role !== "admin" && turn.user_id !== who.userId)) return null;
+  if (turn.ended_at) return { run_id: turn.run_id };
+  turn.stop();
+  return { run_id: "" };
 }
 
 /** What was said so far in this turn, for the run that comes out of it. */

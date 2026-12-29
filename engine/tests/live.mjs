@@ -54,6 +54,26 @@ await check("two turns at the same time do not mix", async () => {
   assert.deepEqual(await Promise.all([one("turn-bbbbbbbb", "x"), one("turn-cccccccc", "y")]), [["x", "x", "x"], ["y", "y", "y"]]);
 });
 
+await check("stopping a turn answers at once, and its work ends at the next check", async () => {
+  let release;
+  let started = false;
+  const asked = live.withTurn({ id: "turn-dddddddd", chat_id: "z", user_id: "u1" }, () => live.unlessStopped((async () => {
+    await new Promise((done) => (release = done));
+    live.haltIfStopped();
+    started = true;
+  })()));
+  assert.equal(live.stopTurn("turn-dddddddd", { userId: "u2", role: "member" }), null);
+  assert.equal(live.stopTurn("turn-unknown1", admin), null);
+  live.stopTurn("turn-dddddddd", { userId: "u1", role: "member" });
+  assert.equal(await asked, null);
+  release();
+  await new Promise((done) => setTimeout(done, 5));
+  assert.equal(started, false);
+  await live.withTurn({ id: "turn-eeeeeeee", chat_id: "z", user_id: "u1" }, async () => live.turnBecame("R-1"));
+  assert.deepEqual(live.stopTurn("turn-eeeeeeee", admin), { run_id: "R-1" });
+  await assert.rejects(live.withTurn({ chat_id: "z", user_id: "u1" }, () => live.unlessStopped(Promise.reject(new Error("other")))), /other/);
+});
+
 const script = '#!/bin/bash\n# pull | push\nif [ "$1" = "x" ]; then\n  docker images | grep "a|b" | awk \'{print $1}\'\n  - `date`\nfi\n';
 await check("code keeps every character", () => {
   for (const lang of ["bash", "json", "python", "groovy", "yaml", "", "unknown"]) assert.equal(highlight(script, lang).map((token) => token.text).join(""), script);

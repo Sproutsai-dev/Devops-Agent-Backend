@@ -1,4 +1,4 @@
-import { withTurn } from "./live";
+import { turnBecame, turnStopped, unlessStopped, withTurn } from "./live";
 import { randomBytes } from "node:crypto";
 import { consumerUseChip, machinePhrase, workflowTitle } from "./labels";
 import { find, insert, patch, remove } from "./db";
@@ -319,10 +319,28 @@ export async function startChatTurn(
   }
   // The question text stays the sentence. The file itself is stored on the message so the chat can open it.
   const questionId = await addMessage(chat.id, "user", brief.shown, brief.file ? { file: brief.file } : undefined);
-  return withTurn({ id: opts.turnId, chat_id: chat.id, user_id: principal.userId }, async () => {
-    const packed = await startPrompt(brief.prompt, principal, opts.origin || "", chat.id, `${chat.id}:${Date.now()}`);
-    return finishChatTurn(principal, chat, brief.note || "", packed, questionId);
-  });
+  return withTurn({ id: opts.turnId, chat_id: chat.id, user_id: principal.userId }, () =>
+    answerTurn(principal, chat, brief.note || "", brief.prompt, () => startPrompt(brief.prompt, principal, opts.origin || "", chat.id, `${chat.id}:${Date.now()}`), questionId),
+  );
+}
+
+type Packed = Awaited<ReturnType<typeof import("./engine/runtime").startPrompt>>;
+
+/** Plan one message and save its answer, unless the person stops it first. */
+async function answerTurn(principal: Principal, chat: Chat, note: string, prompt: string, plan: () => Promise<Packed>, questionId = "") {
+  const { abortIfOpen, pack, stoppedReply } = await import("./engine/runtime");
+  const work = plan();
+  const packed = await unlessStopped(work);
+  if (!packed) {
+    // The planning ends at its next check. A run it had already made by then is aborted.
+    void work.then((late) => abortIfOpen(late.run.run_id, principal)).catch(() => undefined);
+    return finishChatTurn(principal, chat, "", await stoppedReply(prompt, principal, chat.id), questionId);
+  }
+  turnBecame(packed.run.run_id);
+  const done = await finishChatTurn(principal, chat, note, packed, questionId);
+  if (!turnStopped()) return done;
+  await abortIfOpen(packed.run.run_id, principal);
+  return { ...done, ...pack(packed.run.run_id) };
 }
 
 /** The person answered a choice card. The next decision becomes the next assistant message. */
@@ -330,7 +348,7 @@ export async function answerChatChoice(principal: Principal, chatId: string, cho
   const found = await getChat(principal, chatId);
   if (!found) throw new Error("missing chat");
   const { answerChoice } = await import("./engine/runtime");
-  return withTurn({ id: turnId, chat_id: chatId, user_id: principal.userId }, async () => finishChatTurn(principal, found.chat, "", await answerChoice(principal, chatId, choiceId, optionIds, origin)));
+  return withTurn({ id: turnId, chat_id: chatId, user_id: principal.userId }, () => answerTurn(principal, found.chat, "", found.chat.title, () => answerChoice(principal, chatId, choiceId, optionIds, origin)));
 }
 
 export async function finishChatTurn(

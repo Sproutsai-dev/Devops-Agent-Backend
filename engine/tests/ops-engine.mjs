@@ -136,5 +136,32 @@ await check("a step that no longer builds the approved command stops and asks", 
   assert.match(done.run.ask.question, /abort/);
 });
 
+const { stopTurn, withTurn, unlessStopped } = await import("../lib/live.ts");
+const { abortIfOpen, startPrompt } = rt;
+const planning = (question, chat, turn, who = admin) => withTurn({ id: turn, chat_id: chat, user_id: who.userId }, async () => {
+  const work = startPrompt(question, who, "", chat, `t-${turn}`);
+  return { work: work.catch((err) => err), first: await unlessStopped(work) };
+});
+
+await check("stop while the question is planned: no run is made and no approval is asked", async () => {
+  const before = Object.keys(globalStore.runs).length;
+  const turn = `turn-stop-${tag}`;
+  const asked = planning("restart nginx on sprouts-test-app", `e2e-${tag}-stop`, turn);
+  assert.equal(stopTurn(turn, member), null, "somebody else cannot stop it");
+  assert.deepEqual(stopTurn(turn, admin), { run_id: "" });
+  const { work, first } = await asked;
+  assert.equal(first, null);
+  assert.match((await work).message, /Stopped before anything ran/);
+  assert.equal(Object.keys(globalStore.runs).length, before);
+});
+
+await check("stop just after the plan was ready aborts its run", async () => {
+  const { first } = await planning("restart nginx on sprouts-test-app", `e2e-${tag}-late`, `turn-late-${tag}`);
+  assert.equal(first.run.state, "awaiting_approval", first.run.report);
+  await abortIfOpen(first.run.run_id, admin);
+  assert.ok(await until(() => globalStore.runs[first.run.run_id].state === "aborted"));
+  await abortIfOpen(first.run.run_id, admin); // over: nothing happens
+});
+
 console.log(`\n${n - failures} of ${n} passed`);
 process.exit(failures ? 1 : 0);

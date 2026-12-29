@@ -434,6 +434,24 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     return Response.json({ turn }, { headers: NO_STORE });
   }
 
+  // Stop a message that is still being planned. When its run has started meanwhile, that run is aborted.
+  const stopMatch = joined.match(/^live\/([^/]+)\/stop$/);
+  if (stopMatch && request.method === "POST") {
+    const { stopTurn } = await import("./lib/live");
+    const stopped = stopTurn(stopMatch[1], principal);
+    if (!stopped) return jsonError("This question is not being worked on.", 404);
+    try {
+      if (stopped.run_id) {
+        const { abortIfOpen, loadRun } = await import("./lib/engine/runtime");
+        await loadRun(stopped.run_id);
+        await abortIfOpen(stopped.run_id, principal);
+      }
+      return Response.json({ ok: true }, { headers: NO_STORE });
+    } catch (err) {
+      return jsonError(err instanceof Error ? err.message : "refused", 409);
+    }
+  }
+
   const choiceMatch = joined.match(/^chats\/([^/]+)\/choices\/([^/]+)$/);
   if (choiceMatch && (request.method === "POST" || request.method === "DELETE")) {
     try {

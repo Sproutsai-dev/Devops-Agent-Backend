@@ -13,7 +13,7 @@ import { callFixAgent, fixRequest, handOffReport, needsFix, type HandOff } from 
 import { releaseLead, releaseProblems, releaseReport, type ServiceOutcome } from "../release-monitor";
 import { prepareWatch, runWatch, watchSeconds, type BuildStatus, type Io, type ReleaseWatch, type Unit } from "./release-watch";
 import { isWriteSshCommand } from "../machines";
-import { isLive, say, stage, turnSoFar, withSink, type LiveLine } from "../live";
+import { haltIfStopped, isLive, say, stage, turnSoFar, turnStopped, withSink, type LiveLine } from "../live";
 import { stepTitle } from "../labels";
 import { fence } from "../report-blocks";
 import { catalogServices, matchCatalog, pickStagingJob, type CatalogService } from "../service-catalog";
@@ -48,6 +48,7 @@ import {
   reviewDecision,
   undoOnBackend,
   abortLoop,
+  cancelChoice,
   learnFromRun,
   reportFailedRun,
   reviewLoop,
@@ -994,6 +995,7 @@ export async function startPrompt(prompt: string, principal: Principal, origin =
       return await runFromDecision(decision, prompt, principal, origin);
     } catch (err) {
       if (!(err instanceof BackendUnavailable)) throw err;
+      haltIfStopped();
       // The decision service is down. Reads may still be answered; nothing that writes is run.
       return startLegacy(prompt, principal, origin, { readOnly: true, note: err.message });
     }
@@ -1257,12 +1259,34 @@ function baseRun(prompt: string, principal: Principal, fields: Partial<Run>): Ru
 
 /** A run that only answers. Nothing is executed. */
 async function replyRun(prompt: string, principal: Principal, text: string, state = "succeeded", extra: Partial<Run> = {}) {
+  haltIfStopped();
+  return saveReply(prompt, principal, text, state, extra);
+}
+
+async function saveReply(prompt: string, principal: Principal, text: string, state: string, extra: Partial<Run>) {
   const run = baseRun(prompt, principal, { workflow: "reply", state, report: text, ...extra });
   globalStore.runs[run.run_id] = run;
   emit(run.run_id, "run.created", { workflow: "reply" });
   emit(run.run_id, "run.finished", { state });
   await persistRun(run.run_id);
   return pack(run.run_id);
+}
+
+/** The answer to a question that was stopped while it was being planned. */
+export function stoppedReply(prompt: string, principal: Principal, chatId: string) {
+  return saveReply(prompt, principal, "Stopped. Nothing was changed.", "aborted", { chat_id: chatId });
+}
+
+/** The person pressed stop just as the plan was ready. What came out of it is aborted like any other run. */
+export async function abortIfOpen(runId: string, principal: Principal) {
+  const run = globalStore.runs[runId];
+  if (run?.plan && ["running", "awaiting_approval", "awaiting_review"].includes(run.state)) await abort(runId, principal);
+}
+
+/** The backend may have opened something for a question that was stopped meanwhile: an agent loop or a choice card. */
+async function dropDecision(decision: Decision, principal: Principal) {
+  if (decision.remediation_id) await abortLoop(principal, decision.remediation_id).catch(() => undefined);
+  if (decision.kind === "choice" && decision.choice) await cancelChoice(principal, decision.chat_id, decision.choice.choice_id).catch(() => undefined);
 }
 
 const PLAN_ATTEMPTS = 3;
@@ -1315,6 +1339,8 @@ function workflowForDecision(decision: Decision, steps: Step[]) {
 
 /** Turn a backend decision into a run: a choice card, a reply, a fix loop, or a plan that runs. */
 export async function runFromDecision(decision: Decision, prompt: string, principal: Principal, origin: string): Promise<ReturnType<typeof pack>> {
+  if (turnStopped()) await dropDecision(decision, principal);
+  haltIfStopped();
   const lines = confidenceLines(decision);
   const common: Partial<Run> = { decision_id: decision.id, chat_id: decision.chat_id, confidence: lines, peer_review: decision.peer_review };
   if (decision.kind === "choice" && decision.choice) {
@@ -1356,6 +1382,7 @@ export async function runFromDecision(decision: Decision, prompt: string, princi
     // Self-correcting plan loop: a draft the backend refuses is redrafted with the reasons, up to three drafts.
     stage("Working out the steps", 60);
     for (let attempt = 1; attempt <= PLAN_ATTEMPTS; attempt += 1) {
+      haltIfStopped();
       if (attempt > 1) say("info", `Writing the plan again (${attempt} of ${PLAN_ATTEMPTS})`);
       if (RELEASE_WORKFLOWS.has(decision.workflow)) {
         drafted = await releaseParameterSteps(decision.workflow, prompt, { services: decision.constraints?.services, tags: decision.constraints?.tags });
@@ -1386,6 +1413,7 @@ export async function runFromDecision(decision: Decision, prompt: string, princi
         const ask = reply ? null : retryAsk(prompt, "Try again, or add the detail I should use (the server, service, path or exact command).");
         return replyRun(prompt, principal, text, ask ? "awaiting_input" : "succeeded", { ...common, modelNote, ask });
       }
+      haltIfStopped();
       say("info", "Checking the plan against the rules");
       stage("Checking the plan", 94);
       checked = await submitSteps(principal, decision.id, drafted.map((step) => ({ id: step.id, tool: step.tool, tier: step.tier, job: step.job, args: step.args, confidence: step.confidence })));
@@ -1405,6 +1433,7 @@ export async function runFromDecision(decision: Decision, prompt: string, princi
       decision = { ...decision, status: "needs_review", review: checked.review || [], confidence: checked.confidence ?? decision.confidence };
     }
   }
+  haltIfStopped();
   if (!steps.length) return replyRun(prompt, principal, reply || decision.reply || "Nothing to run for that question.", "succeeded", common);
   if (decision.status === "needs_review") {
     return reviewRunFor(decision, steps, planHash, workflow, prompt, principal, { ...common, scope, modelNote });
@@ -1545,6 +1574,12 @@ async function startPlannedRun(
     }
   }
   if (!gate) return replyRun(prompt, principal, "Nothing was run. The run could not be registered.", "failed", common);
+  if (turnStopped()) {
+    // Registered with the backend, but not started here. Its gate is closed so nothing can be approved later.
+    await abortGate(principal, run_id).catch(() => undefined);
+    await closeGate(principal, run_id, "aborted");
+    haltIfStopped();
+  }
   const max = steps.reduce((m, step) => (step.tier > m ? step.tier : m), "T0" as Step["tier"]);
   const plan = { steps, max_tier: max, hash: planHash };
   const needsAdmin = gate.state === "awaiting_approval";
@@ -1597,7 +1632,8 @@ async function startPlannedRun(
         return pack(run_id);
       }
     }
-    await requestAdminApproval(run, principal, origin);
+    // Stopped while those reads ran: the admins are not asked. The caller aborts the run.
+    if (!turnStopped()) await requestAdminApproval(run, principal, origin);
     await persistRun(run_id);
     return pack(run_id);
   }
