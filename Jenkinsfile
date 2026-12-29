@@ -73,7 +73,7 @@ pipeline {
         LLM_BEDROCK_REGION = 'ap-southeast-2'
         LLM_ALLOW_FALLBACK = ''
         JENKINS_URL      = 'https://jenkins.aiflow.net.in'
-        // The one Jenkins account of the agent. JENKINS_ADMIN_TOKEN below is this user's API token.
+        // The one Jenkins account of the agent. JENKINS_ADMIN_TOKEN is bound from Jenkins credentials at deploy.
         JENKINS_USER     = 'niraj'
         PROMETHEUS_URL   = 'https://prometheus.aiflow.net.in'
         PROMETHEUS_USER  = ''
@@ -122,6 +122,8 @@ pipeline {
         SDLC_PROD_DEPLOYS = 'approval'
         DECIDE_MODE      = 'on'
         FOLLOWUP_MODE    = 'auto'
+        // Secret values stay in Jenkins credentials. This file only names the IDs bound at deploy.
+        // OPS_JWT_SECRET signs the sign-in JWT; a new value signs everyone out.
     }
 
     stages {
@@ -334,7 +336,7 @@ echo "Image pulled successfully."
         // ==================================================
         // 6. RUN BACKEND CONTAINER
         // Every runtime variable is defined in this Jenkinsfile.
-        // Secret values are bound from Jenkins credentials. They are not written in this file.
+        // Secret values are bound from Jenkins credentials, not written in this file.
         // AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not here: the backend reads them from Azure Key Vault.
         // The server .env files are not read.
         // ==================================================
