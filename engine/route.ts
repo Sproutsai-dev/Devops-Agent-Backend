@@ -988,7 +988,7 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
         if (chat) return { ...note, href: `/chats/${chat.id}` };
       }
       const service = note.related?.service || mentionedService(`${note.title} ${note.body}`);
-      if (service && /health|degraded|down|slow/i.test(`${note.title} ${note.kind || ""}`)) {
+      if (service && note.kind !== "investigation" && /health|degraded|down|slow/i.test(`${note.title} ${note.kind || ""}`)) {
         return { ...note, href: `/health?service=${encodeURIComponent(service)}` };
       }
       return note;

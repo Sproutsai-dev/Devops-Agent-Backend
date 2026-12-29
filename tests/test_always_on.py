@@ -25,6 +25,7 @@ def test_a_loop_whose_process_is_gone_is_closed_and_others_are_left_alone(loops)
     loops.store.put(REMEDIATIONS, "FX-4", {"id": "FX-4", "status": "running", "mode": "fix", "round": 2})
     before["FX-4"] = "2026-01-01T00:00:00Z"
     assert sorted(loops.close_interrupted(before)) == ["FX-1", "WA-1"]
+    assert loops.get("FX-1")["interrupted"] is True
     assert "restarted" in loops.get("FX-1")["stop_reason"] and loops.get("FX-1")["status"] == "stopped"
     assert loops.get("FX-2")["status"] == "awaiting_approval" and loops.get("FX-4")["status"] == "running"
     assert sorted(told) == ["FX-1", "WA-1"]

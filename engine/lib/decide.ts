@@ -133,6 +133,10 @@ export type Remediation = {
   round: number;
   commands: number;
   stop_reason: string;
+  /** What opened an investigation. */
+  incident?: { kind?: string };
+  /** A restart of the backend cut the loop off. */
+  interrupted?: boolean;
   pending_steps?: (DecisionStep & { confidence?: number; unsure?: string; why?: string })[];
   review?: { items?: ReviewItem[]; threshold?: number };
   /** The agent team: what each agent did, and the orchestrator's task list. Empty when one agent works alone. */

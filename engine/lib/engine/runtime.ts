@@ -1999,6 +1999,26 @@ function teamLine(line: TeamLine) {
   return `${AGENT_NAMES[line.agent] || line.agent}: ${said}${given}`;
 }
 
+/**
+ * The one notice about a loop that ended: it names the problem and says what was found. Null when there is nothing to
+ * tell: a person stopped it, or a restart cut it off and the alert, if it still fires, opens it again.
+ */
+export function loopNotice(remediation: Pick<import("../decide").Remediation, "mode" | "title" | "service" | "status" | "stop_reason" | "incident" | "interrupted">) {
+  if (remediation.mode !== "investigate" && remediation.mode !== "watch") return null;
+  if (remediation.status === "aborted") return null;
+  const summary = (remediation.stop_reason || "").replace(/\s+/g, " ").trim().slice(0, 300);
+  if (remediation.mode === "watch") {
+    const ended = remediation.status.replace("_", " ");
+    return { title: `Deploy watch${remediation.service ? ` of ${remediation.service}` : ""}: ${ended}`, summary, kind: undefined };
+  }
+  if (remediation.interrupted && remediation.incident?.kind === "alert") return null;
+  const problem = (remediation.title || "Investigation").replace(/: investigating$/, "");
+  const ended = remediation.status === "stopped" ? "needs a person" : remediation.status;
+  return { title: `${problem}: ${ended}`, summary, kind: "investigation" };
+}
+
+const LOOP_ENDED = new Set(["succeeded", "failed", "cancelled", "aborted"]);
+
 const following = new Set<string>();
 
 async function followRemediation(runId: string, principal: Principal) {
@@ -2089,10 +2109,8 @@ async function followLoop(runId: string, principal: Principal) {
     } else {
       run.state = LOOP_DONE[remediation.status] || "failed";
       emit(runId, "run.finished", { state: run.state });
-      if (remediation.mode === "investigate" || remediation.mode === "watch") {
-        const title = remediation.mode === "watch" ? `Deploy watch: ${remediation.status.replace("_", " ")}` : `Investigation: ${remediation.status}`;
-        notify(title, run.report || "", runId, relatedFromRun(run), { audience: "admin", href: "/inbox" });
-      }
+      const notice = loopNotice(remediation);
+      if (notice) notify(notice.title, run.report || "", runId, relatedFromRun(run), { audience: "admin", href: "/inbox", summary: notice.summary, kind: notice.kind });
       await persistRun(runId);
       try {
         const { saveTurnAnswer, storeReportByRun } = await import("../workspace");
@@ -2158,12 +2176,13 @@ export async function agentEvent(event: Record<string, string>) {
     globalStore.runs[run.run_id] = run;
     emit(run.run_id, "run.created", { workflow, source: event.source || "agent" });
     if (event.kind === "investigation") {
-      notify("Investigation opened on its own", `${event.title}${event.summary ? `\n\n${event.summary}` : ""}`, run.run_id, relatedFromRun(run), { audience: "admin", kind: "investigation", href: "/inbox" });
+      // On the activity list only. The bell gets one notice, with the finding, when the investigation ends.
       recordHistory({ kind: "run", title: event.title || "Investigation opened", detail: event.summary || "", href: "/inbox" });
     }
     await persistRun(run.run_id);
   }
-  void followRemediation(run.run_id, system);
+  // The backend also reports the end of a loop this console already saw end. Following it again would tell people twice.
+  if (!LOOP_ENDED.has(run.state)) void followRemediation(run.run_id, system);
   return { ok: true, run_id: run.run_id };
 }
 
@@ -3345,6 +3364,13 @@ function isReadBy(note: OpsNotification, userId: string) {
   return Boolean(note.readBy?.includes(userId) || (note.read && !note.readBy));
 }
 
+/** The line under the title. It never repeats the title when the body says more. */
+function noticeSummary(note: OpsNotification) {
+  if (note.summary && note.summary !== note.title) return note.summary;
+  const body = (note.body || "").replace(/\s+/g, " ").trim();
+  return body ? body.slice(0, 300) : note.title;
+}
+
 /** Approvals first, then activity, so the inbox and bell stay in sync with Home. */
 export function listInbox(principal: Principal) {
   // Approval cards are for the admin account. Members still see their own finished runs.
@@ -3365,11 +3391,13 @@ export function listInbox(principal: Principal) {
   const notes = globalStore.notifications
     .filter((note) => withinThreeDays(note.ts))
     .filter((note) => note.audience !== "admin" || principal.role === "admin")
+    // Earlier versions also sent a notice when an investigation started. The one about its end says more.
+    .filter((note) => note.title !== "Investigation opened on its own")
     .map((note) => ({
       ...note,
       read: isReadBy(note, principal.userId),
       href: note.href || (/source/i.test(note.title) ? "/settings?tab=integration" : /health|degraded|down/i.test(note.title) ? "/health" : "/inbox"),
-      summary: note.summary || note.title,
+      summary: noticeSummary(note),
     }));
   const history = historyFor(principal);
   return {

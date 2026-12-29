@@ -494,3 +494,86 @@ def test_loop_aws_reads_run_in_the_backend(store, monkeypatch):
     doc = fixes.start_investigation({"kind": "alert", "alertname": "EC2Status", "service": ""}, "Alert EC2Status")
     assert doc["status"] == "investigated" and seen == [("ec2", "describe_instances", True)]
     assert not any(s.get("tool") == "aws.call" for s, _ in console.calls)
+
+
+# An alert that keeps firing is one problem ---------------------------------------------------------------------
+
+
+def _alert(instance="vm1", started="2026-12-29T08:00:00Z", severity="warning"):
+    return {"status": "firing", "labels": {"alertname": "HighCPU", "service": "api", "instance": instance, "severity": severity}, "startsAt": started}
+
+
+def _opener(store):
+    opened = []
+
+    def fire(*alerts):
+        incidents = triggers.from_alertmanager({"alerts": list(alerts)})
+        return [o["action"] for o in triggers.handle(incidents, store=store, starter=lambda i, t, f: opened.append(t) or {"id": f"IN-{len(opened)}"}, notify=lambda e: None)]
+
+    return fire
+
+
+def _age(store, minutes, seen=False):
+    """Move the last investigation, and with seen the last sighting of the alert too, into the past."""
+    from datetime import datetime, timedelta, timezone
+
+    past = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+    for row in store.find("agent_triggers", {}):
+        firing = [{**item, "seen_at": past} for item in row["firing"]] if seen else row["firing"]
+        store.put("agent_triggers", row["id"], {**row, "last_opened_at": past, "firing": firing})
+
+
+def test_an_alert_that_keeps_firing_is_not_investigated_again(store):
+    fire = _opener(store)
+    assert fire(_alert()) == ["opened"]
+    for _ in range(5):
+        _age(store, 45)
+        assert fire(_alert()) == ["deduplicated"]
+    # Still the same firing after the agent was away for hours.
+    _age(store, 600, seen=True)
+    assert fire(_alert()) == ["deduplicated"]
+
+
+def test_an_alert_that_ended_and_fires_anew_is_investigated(store):
+    fire = _opener(store)
+    fire(_alert())
+    _age(store, 120, seen=True)
+    assert fire(_alert(started="2026-12-29T14:00:00Z")) == ["opened"]
+
+
+def test_a_flapping_alert_is_not_investigated_every_cooldown(store):
+    fire = _opener(store)
+    fire(_alert())
+    _age(store, 45)
+    assert fire(_alert(started="2026-12-29T08:40:00Z")) == ["deduplicated"]
+
+
+def test_another_server_or_a_higher_severity_is_still_investigated(store):
+    fire = _opener(store)
+    assert fire(_alert("vm1"), _alert("vm2")) == ["opened", "deduplicated"]
+    _age(store, 45)
+    assert fire(_alert("vm1"), _alert("vm2")) == ["deduplicated", "deduplicated"]
+    # vm3 joins during the cooldown, and is looked at once that is over.
+    _age(store, 5)
+    assert fire(_alert("vm3")) == ["deduplicated"]
+    _age(store, 45)
+    assert fire(_alert("vm1"), _alert("vm3")) == ["deduplicated", "opened"]
+    _age(store, 45)
+    assert fire(_alert("vm1", severity="critical")) == ["opened"]
+
+
+def test_an_investigation_cut_off_by_a_restart_is_opened_again(store):
+    fire = _opener(store)
+    fire(_alert())
+    store.put("remediations", "IN-1", {"status": "stopped", "interrupted": True})
+    _age(store, 45)
+    assert fire(_alert()) == ["opened"]
+
+
+def test_a_job_that_fails_again_is_investigated_after_the_cooldown(store):
+    def fail(build):
+        return triggers.handle(triggers.from_jenkins({"job": "prod/api", "build": build, "result": "FAILURE"}), store=store, starter=lambda *a: {"id": "IN-1"}, notify=lambda e: None)[0]["action"]
+
+    assert fail(1) == "opened"
+    _age(store, 45)
+    assert fail(2) == "opened"

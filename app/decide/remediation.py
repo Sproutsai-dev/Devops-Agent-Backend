@@ -282,7 +282,7 @@ class Remediations:
             if doc.get("status") not in _WORKING or str(doc.get("updated_at") or "") != updated_at:
                 continue
             reason = "The agent restarted while it was working on this. If a change was running, check its result, then ask again."
-            if self.store.claim(REMEDIATIONS, rid, {"status": doc["status"], "updated_at": doc.get("updated_at")}, {"status": "stopped", "stop_reason": reason, "finished_at": now_iso(), "pending_steps": []}):
+            if self.store.claim(REMEDIATIONS, rid, {"status": doc["status"], "updated_at": doc.get("updated_at")}, {"status": "stopped", "interrupted": True, "stop_reason": reason, "finished_at": now_iso(), "pending_steps": []}):
                 grant_store.revoke_loop(self.store, rid)
                 closed.append(rid)
                 if self.on_finish is not None:

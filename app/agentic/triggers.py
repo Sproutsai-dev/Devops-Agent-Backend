@@ -9,7 +9,8 @@ Sources:
     the console every AGENT_POLL_SECONDS (default 300) with read-only tools.
 
 Every trigger is deduplicated by a fingerprint (alert name + service, or the job) with a cooldown
-(AGENT_TRIGGER_COOLDOWN_MINUTES, default 30), so a flapping alert opens one investigation, not fifty. An
+(AGENT_TRIGGER_COOLDOWN_MINUTES, default 30), so a flapping alert opens one investigation, not fifty. An alert that
+keeps firing is one problem: it is not investigated again until it has been quiet for the cooldown and fires anew. An
 investigation runs reads at once; any change it proposes waits for an admin's approval like every other change
 (and is reviewed first below 90% confidence). AGENT_PROACTIVE=off, or the kill switch, turns all of this off.
 """
@@ -147,6 +148,47 @@ def from_failed_run(body: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+# An alert that keeps firing ---------------------------------------------------------------------------------
+
+
+def _member(incident: dict[str, Any]) -> str:
+    """What exactly fires. Another server, or a higher severity, under the same alert name is a new problem."""
+    return "|".join(str(incident.get(k) or "").lower() for k in ("instance", "machine", "severity"))
+
+
+def _still_firing(prior: dict[str, Any], incident: dict[str, Any], now: datetime) -> bool:
+    """Whether this alert was investigated already and has not been quiet since."""
+    if incident.get("kind") != "alert":
+        return False
+    # At least three polls, so one missed poll does not look like an alert that ended.
+    quiet = timedelta(minutes=max(cooldown_minutes(), 3 * poll_seconds() / 60))
+    for item in prior.get("firing") or []:
+        if item.get("member") != _member(incident):
+            continue
+        if item.get("started_at") and item["started_at"] == incident.get("started_at"):
+            return True
+        try:
+            return datetime.fromisoformat(str(item.get("seen_at") or "")) > now - quiet
+        except ValueError:
+            return False
+    return False
+
+
+def _mark_firing(prior: dict[str, Any], incidents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The alerts already investigated under this fingerprint, with these ones seen just now."""
+    rows = {str(item.get("member")): item for item in prior.get("firing") or []}
+    for incident in incidents:
+        # Popped first, so the newest stay when the list is cut.
+        rows.pop(_member(incident), None)
+        rows[_member(incident)] = {"member": _member(incident), "started_at": incident.get("started_at", ""), "seen_at": now_iso()}
+    return list(rows.values())[-100:]
+
+
+def _interrupted(db: DocStore, remediation_id: Any) -> bool:
+    """A restart cut the investigation off, so the problem was never explained and may be looked at again."""
+    return bool(remediation_id) and bool((db.get("remediations", str(remediation_id)) or {}).get("interrupted"))
+
+
 # Opening investigations -------------------------------------------------------------------------------------
 
 
@@ -191,7 +233,8 @@ def handle(incidents: list[dict[str, Any]], store: Optional[DocStore] = None, st
         starter = get_remediations().start_investigation
     if notify is None:
         notify = notify_console
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=cooldown_minutes())
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=cooldown_minutes())
     for incident in incidents:
         fp = incident["fingerprint"]
         prior = db.get(COLLECTION, fp) or {}
@@ -200,8 +243,10 @@ def handle(incidents: list[dict[str, Any]], store: Optional[DocStore] = None, st
             recent = bool(last) and datetime.fromisoformat(last) > cutoff
         except ValueError:
             recent = False
-        if recent and prior.get("remediation_id"):
-            db.put(COLLECTION, fp, {**{k: v for k, v in prior.items() if k not in {"_id", "version", "created_at", "updated_at"}}, "repeats": int(prior.get("repeats") or 0) + 1, "last_seen_at": now_iso()})
+        ongoing = _still_firing(prior, incident, now) and not _interrupted(db, prior.get("remediation_id"))
+        if (recent or ongoing) and prior.get("remediation_id"):
+            firing = {"firing": _mark_firing(prior, [incident])} if ongoing else {}
+            db.put(COLLECTION, fp, {**{k: v for k, v in prior.items() if k not in {"_id", "version", "created_at", "updated_at"}}, "repeats": int(prior.get("repeats") or 0) + 1, "last_seen_at": now_iso(), **firing})
             outcomes.append({"fingerprint": fp, "action": "deduplicated", "remediation_id": prior.get("remediation_id")})
             continue
         title = _title(incident)
@@ -211,7 +256,9 @@ def handle(incidents: list[dict[str, Any]], store: Optional[DocStore] = None, st
             logger.warning("investigation not opened fingerprint=%s error=%s", fp, type(exc).__name__)
             outcomes.append({"fingerprint": fp, "action": "failed", "reason": f"{type(exc).__name__}: {exc}"[:300]})
             continue
-        db.put(COLLECTION, fp, {"fingerprint": fp, "incident": incident, "title": title, "remediation_id": loop.get("id", ""), "last_opened_at": now_iso(), "last_seen_at": now_iso(), "repeats": 0, "opened": int(prior.get("opened") or 0) + 1})
+        # The investigation covers every server this alert fires for right now.
+        together = [i for i in incidents if i["fingerprint"] == fp and i.get("kind") == "alert"]
+        db.put(COLLECTION, fp, {"fingerprint": fp, "firing": _mark_firing(prior, together), "incident": incident, "title": title, "remediation_id": loop.get("id", ""), "last_opened_at": now_iso(), "last_seen_at": now_iso(), "repeats": 0, "opened": int(prior.get("opened") or 0) + 1})
         event = {"kind": "investigation", "remediation_id": loop.get("id", ""), "title": title, "service": incident.get("service", ""), "source": incident.get("source", ""), "summary": incident.get("summary", "")}
         try:
             notify(event)
