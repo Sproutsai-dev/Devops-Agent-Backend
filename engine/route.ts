@@ -220,8 +220,13 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     const { timingSafeEqual } = await import("node:crypto");
     const same = expected.length > 0 && given.length === expected.length && timingSafeEqual(Buffer.from(given), Buffer.from(expected));
     if (!same) return jsonError("not found", 404);
-    const event = (await request.json().catch(() => ({}))) as Record<string, string>;
+    const event = (await request.json().catch(() => ({}))) as Record<string, string> & { alerts?: import("./lib/problems").FiringAlert[] };
     await ensureReady();
+    if (event.kind === "alerts") {
+      const { alertsReceived } = await import("./lib/health-watch");
+      await alertsReceived(Array.isArray(event.alerts) ? event.alerts : []);
+      return Response.json({ ok: true });
+    }
     const { agentEvent } = await import("./lib/engine/runtime");
     return Response.json(await agentEvent(event));
   }

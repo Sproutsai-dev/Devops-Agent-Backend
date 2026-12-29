@@ -92,10 +92,10 @@ export async function putSecret(name, value) {
 }
 
 /** Ask the backend to send mail. SMTP credentials never enter this process. */
-export async function sendMail(to, subject, text) {
+export async function sendMail(to, subject, text, html = "") {
   const res = await backendApi("internal/mail", {
     method: "POST",
-    body: JSON.stringify({ to, subject, text }),
+    body: JSON.stringify({ to, subject, text, ...(html ? { html } : {}) }),
   });
   if (!res.ok) throw new Error("Amazon SES is not configured");
 }

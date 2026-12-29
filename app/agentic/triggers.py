@@ -1,4 +1,5 @@
-"""Proactive triggers: alerts and failed builds open an investigation on their own, without anyone asking.
+"""Automatic investigations of alerts and failed builds. They are off: alerts are sent as notices, and an investigation
+runs when a person asks for one. AGENT_AUTO_INVESTIGATE=on turns on what is described here.
 
 Sources:
   * Alertmanager webhook (POST /webhooks/alertmanager): every firing alert at or above AGENT_TRIGGER_MIN_SEVERITY;
@@ -12,7 +13,7 @@ Every trigger is deduplicated by a fingerprint (alert name + service, or the job
 (AGENT_TRIGGER_COOLDOWN_MINUTES, default 30), so a flapping alert opens one investigation, not fifty. An alert that
 keeps firing is one problem: it is not investigated again until it has been quiet for the cooldown and fires anew. An
 investigation runs reads at once; any change it proposes waits for an admin's approval like every other change
-(and is reviewed first below 90% confidence). AGENT_PROACTIVE=off, or the kill switch, turns all of this off.
+(and is reviewed first below 90% confidence). The kill switch turns all of this off too.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ _SEVERITY = {"none": 0, "info": 1, "warning": 2, "high": 3, "error": 3, "critica
 
 
 def enabled() -> bool:
-    if os.environ.get("AGENT_PROACTIVE", "on").strip().lower() in {"0", "off", "false", "no"}:
+    if os.environ.get("AGENT_AUTO_INVESTIGATE", "off").strip().lower() not in {"1", "on", "true", "yes"}:
         return False
     try:
         from app.decide.gates import system_state
@@ -226,7 +227,7 @@ def handle(incidents: list[dict[str, Any]], store: Optional[DocStore] = None, st
     db = store or default_store()
     outcomes = []
     if not enabled():
-        return [{"fingerprint": i.get("fingerprint"), "action": "ignored", "reason": "proactive triggers are off"} for i in incidents]
+        return [{"fingerprint": i.get("fingerprint"), "action": "ignored", "reason": "automatic investigations are off"} for i in incidents]
     if starter is None:
         from app.decide.remediation import get_remediations
 
@@ -282,6 +283,18 @@ def notify_console(event: dict[str, Any]) -> None:
         client.post(f"{base}/api/v1/internal/agent-event", headers={"x-ops-token": token, "content-type": "application/json"}, content=json.dumps(event))
 
 
+def tell_alerts(payload: dict[str, Any]) -> None:
+    """Hand the alerts of a webhook to the console, which tells people once about each. Best effort."""
+    keep = ("status", "labels", "annotations")
+    alerts = [{k: a.get(k) or payload.get(k) for k in keep} for a in (payload or {}).get("alerts") or [] if isinstance(a, dict)]
+    if not alerts:
+        return
+    try:
+        notify_console({"kind": "alerts", "alerts": alerts[:200]})
+    except Exception as exc:
+        logger.warning("console not told about alerts error=%s", type(exc).__name__)
+
+
 # Pollers ---------------------------------------------------------------------------------------------------
 
 
@@ -324,7 +337,7 @@ _poller: Optional[threading.Thread] = None
 
 
 def start_poller() -> bool:
-    """Start the background poller once. Off in tests, with AGENT_PROACTIVE=off, or AGENT_POLL=off."""
+    """Start the background poller once. Off unless AGENT_AUTO_INVESTIGATE=on; AGENT_POLL=off keeps only the webhooks."""
     global _poller
     if _poller is not None or not enabled() or os.environ.get("AGENT_POLL", "on").lower() in {"0", "off", "false", "no"}:
         return False

@@ -76,7 +76,7 @@ CODE_ROLES = {
     "Devops-Agent-Backend/app/agentic/loop.py": "LIVE agent loop: act, observe, re-plan for fixes, investigations and deploy watches",
     "Devops-Agent-Backend/app/agentic/selfcheck.py": "LIVE self-checks run after every change the loop makes",
     "Devops-Agent-Backend/app/agentic/watch.py": "LIVE post-deploy watch rules (when errors count as a regression)",
-    "Devops-Agent-Backend/app/agentic/triggers.py": "LIVE proactive triggers: alerts and failed builds open investigations",
+    "Devops-Agent-Backend/app/agentic/triggers.py": "automatic investigations of alerts and failed builds (off unless AGENT_AUTO_INVESTIGATE=on)",
     "Devops-Agent-Backend/app/agentic/learning.py": "LIVE lessons from past runs, per incident type",
     "Devops-Agent-Backend/engine/lib/engine/runtime.ts": "LIVE executor: the console plans, approves and runs every chat step here",
     "Devops-Agent-Backend/engine/lib/connectors/live.ts": "LIVE connectors: how the console calls Jenkins, ACR, Grafana and VMs",

@@ -7,7 +7,6 @@ import assert from "node:assert/strict";
 
 const { errorKinds, focusLog, linesSince, findRootCause, diagnoseJenkins } = await import("../lib/error-cause.ts");
 const { judgeContainer, pickPreviousVersion, imageRepo, isFixedTag, releaseReport, releaseLead } = await import("../lib/release-monitor.ts");
-const { healthNews } = await import("../lib/health-classify.ts");
 const { default: http } = await import("node:http");
 const { callFixAgent, fixRequest, handOffReport, needsFix } = await import("../lib/fix-agent.ts");
 const { prepareWatch, runWatch, watchSeconds } = await import("../lib/engine/release-watch.ts");
@@ -460,18 +459,6 @@ await check("a restart of the console in the middle of a rollback finishes that 
   const [outcome] = await runWatch(w.io, JSON.parse(JSON.stringify(watch)), ok(units));
   assert.equal(outcome.state, "rolled_back");
   assert.equal(outcome.error, "boom");
-});
-
-await check("health mail: once per problem, again after a recovery, and not for the restart a release causes", () => {
-  const mailed = {};
-  const pass = (status, reason = "", deployed = []) => healthNews([{ name: "api", status, reason }], mailed, new Set(deployed)).length;
-  assert.equal(pass("degraded", "restarted 2 min ago", ["api"]), 0);
-  assert.equal(pass("degraded", "restarted 5 min ago; killed for memory 1× in the last hour", ["api"]), 1);
-  assert.equal(pass("degraded", "memory at 95% of its limit"), 0);
-  assert.equal(pass("down"), 1);
-  assert.equal(pass("healthy"), 0);
-  assert.equal(pass("degraded", "restarted 2 min ago"), 1);
-  assert.equal(pass("unmonitored"), 0);
 });
 
 await check("the monitoring time cannot be set below two minutes", () => {

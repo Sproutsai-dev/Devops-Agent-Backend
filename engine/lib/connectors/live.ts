@@ -2766,6 +2766,8 @@ export type HealthTile = {
   full_release: boolean;
   /** Why it is degraded or down, in words. Empty when healthy. */
   reason?: string;
+  /** Restarts in the last 30 minutes. */
+  restarts?: number;
   /** Error-looking log lines per minute over the last hour, from Loki. -1 when unknown. */
   errors_per_min?: number;
   /** The same, averaged over the 23 hours before. -1 when unknown. */
@@ -3537,6 +3539,7 @@ type Signals = {
   mem: Map<string, number>;
   memLimit: Map<string, number>;
   oom: Map<string, number>;
+  restarts: Map<string, number>;
   cpuTrace: Map<string, number[]>;
   hosts: Map<string, string>;
 };
@@ -3544,7 +3547,7 @@ type Signals = {
 /** cAdvisor readings per container name for one Prometheus selector. Up or down is decided from these alone. */
 async function promSignals(selector: string): Promise<Signals> {
   const sel = `{${selector}}`;
-  const [seen, first, start, cpu, cpuLimit, mem, memLimit, oom, cpuTrace, hosts] = await Promise.all([
+  const [seen, first, start, cpu, cpuLimit, mem, memLimit, oom, cpuTrace, hosts, resets, recreated] = await Promise.all([
     promRows(`max by (name) (max_over_time(container_last_seen${sel}[24h]))`, 15000),
     promRows(`min by (name) (min_over_time(container_last_seen${sel}[24h]))`, 15000),
     promRows(`max by (name) (container_start_time_seconds${sel})`),
@@ -3555,7 +3558,12 @@ async function promSignals(selector: string): Promise<Signals> {
     promRows(`sum by (name) (increase(container_oom_events_total${sel}[1h]))`),
     promRows(`sum by (name) (rate(container_cpu_usage_seconds_total${sel}[5m]))[1h:5m]`, 15000),
     promRows(`max by (name, instance) (container_last_seen${sel})`),
+    // Docker restarting a container keeps its id, and its CPU counter starts again at zero. A new container has a new id.
+    promRows(`max by (name) (resets(container_cpu_usage_seconds_total${sel}[30m]))`),
+    promRows(`max by (name) (count by (name, instance) (count by (name, instance, id) (count_over_time(container_last_seen${sel}[30m]))) - 1)`),
   ]);
+  const restarts = byName(resets);
+  for (const [name, count] of byName(recreated)) restarts.set(name, (restarts.get(name) || 0) + count);
   const hostOf = new Map<string, string>();
   for (const row of hosts || []) if (row.metric.name && row.metric.instance) hostOf.set(row.metric.name, row.metric.instance);
   const running = byName(seen);
@@ -3573,6 +3581,7 @@ async function promSignals(selector: string): Promise<Signals> {
     mem: byName(mem),
     memLimit: byName(memLimit),
     oom: byName(oom),
+    restarts,
     cpuTrace: seriesByName(cpuTrace),
     hosts: hostOf,
   };
@@ -3599,6 +3608,7 @@ function boardTile(
     promAnswered: prom.promAnswered,
     lastSeenAgeSec: lastSeen === undefined ? undefined : Math.max(0, now - lastSeen),
     uptimeSec: started === undefined || started <= 0 ? undefined : now - started,
+    restarts30m: prom.restarts.get(name),
     oomKills1h: prom.oom.get(name),
     cpuOfLimitPct: cpuCores !== undefined && cpuLimit && cpuLimit > 0 ? (cpuCores / cpuLimit) * 100 : undefined,
     memOfLimitPct: mem !== undefined && memLimit ? (mem / memLimit) * 100 : undefined,
@@ -3615,6 +3625,7 @@ function boardTile(
     tag: prom.promAnswered ? `Prometheus · cAdvisor on ${displayServerName(host)}` : "Prometheus did not answer",
     full_release: known.get(name) || known.get(RELEASE_ALIAS[name] || "") || false,
     reason: verdict.reason,
+    restarts: prom.restarts.get(name) || 0,
     // No log lines at all is not "zero errors": the row then shows CPU instead.
     errors_per_min: errors1h === undefined || !hasLogs ? -1 : errors1h / 60,
     baseline_per_min: baselinePerHour === undefined ? -1 : baselinePerHour / 60,
@@ -4022,13 +4033,19 @@ export async function jenkinsRecentFailures(minutes = 15) {
 
 /** Firing Prometheus alerts, one JSON object per line, for the backend's poller. */
 export async function prometheusAlerts() {
+  const firing = await firingAlerts().catch((err: Error) => err.message);
+  if (typeof firing === "string") return { ok: false, summary: firing };
+  return { ok: true, summary: `Firing alerts: ${firing.length}\n${firing.map((alert) => JSON.stringify(alert)).join("\n")}` };
+}
+
+/** Every alert that fires in Prometheus now. Throws when that cannot be read, which is not the same as no alerts. */
+export async function firingAlerts() {
   const url = (await envOrVault("PROMETHEUS_URL")).replace(/\/$/, "");
-  if (!url) return { ok: false, summary: "Prometheus is not connected." };
+  if (!url) throw new Error("Prometheus is not connected.");
   const res = await fetch(`${url}/api/v1/alerts`, { signal: AbortSignal.timeout(8000) }).catch(() => null);
-  if (!res?.ok) return { ok: false, summary: `Prometheus answered ${res?.status || "nothing"}.` };
+  if (!res?.ok) throw new Error(`Prometheus answered ${res?.status || "nothing"}.`);
   const body = (await res.json()) as { data?: { alerts?: { state?: string; labels?: Record<string, string>; annotations?: Record<string, string>; activeAt?: string }[] } };
-  const firing = (body.data?.alerts || []).filter((alert) => alert.state === "firing");
-  return { ok: true, summary: `Firing alerts: ${firing.length}\n${firing.map((alert) => JSON.stringify({ labels: alert.labels, annotations: alert.annotations, activeAt: alert.activeAt })).join("\n")}` };
+  return (body.data?.alerts || []).filter((alert) => alert.state === "firing").map((alert) => ({ labels: alert.labels, annotations: alert.annotations, activeAt: alert.activeAt }));
 }
 
 /**

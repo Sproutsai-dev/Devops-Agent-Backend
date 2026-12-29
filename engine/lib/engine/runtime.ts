@@ -130,6 +130,8 @@ export type Run = {
   /** The failed step in detail. The fix loop starts from this record. */
   failure?: import("../decide").FailureRecord;
   remediation_id?: string;
+  /** The exact steps an admin was last asked about. A mailed link works for these only. */
+  approval_of?: string;
   remediation?: import("../decide").Remediation;
   /** A deploy's prepared rollback: the release that ran before, shown at approval. Runs on its own only if the approving admin opted in. */
   rollback?: { steps: Step[]; summary: string; tag: string; digest: string; unavailable?: string } | null;
@@ -2001,17 +2003,19 @@ function teamLine(line: TeamLine) {
 
 /**
  * The one notice about a loop that ended: it names the problem and says what was found. Null when there is nothing to
- * tell: a person stopped it, or a restart cut it off and the alert, if it still fires, opens it again.
+ * tell: a person stopped it, a restart cut it off, or a watched deploy is fine.
  */
 export function loopNotice(remediation: Pick<import("../decide").Remediation, "mode" | "title" | "service" | "status" | "stop_reason" | "incident" | "interrupted">) {
   if (remediation.mode !== "investigate" && remediation.mode !== "watch") return null;
   if (remediation.status === "aborted") return null;
   const summary = (remediation.stop_reason || "").replace(/\s+/g, " ").trim().slice(0, 300);
   if (remediation.mode === "watch") {
+    if (remediation.status === "healthy" || remediation.status === "unverified") return null;
     const ended = remediation.status.replace("_", " ");
     return { title: `Deploy watch${remediation.service ? ` of ${remediation.service}` : ""}: ${ended}`, summary, kind: undefined };
   }
-  if (remediation.interrupted && remediation.incident?.kind === "alert") return null;
+  // Only an investigation that opened on its own has this mode, so nobody waits for one that was cut off.
+  if (remediation.interrupted) return null;
   const problem = (remediation.title || "Investigation").replace(/: investigating$/, "");
   const ended = remediation.status === "stopped" ? "needs a person" : remediation.status;
   return { title: `${problem}: ${ended}`, summary, kind: "investigation" };
@@ -2101,7 +2105,24 @@ async function followLoop(runId: string, principal: Principal) {
       if (notified !== asked) {
         notified = asked;
         globalStore.approvals[runId] = [{ status: "pending", plan_hash: "", gate: "admin" }];
-        notify(remediation.mode === "watch" ? "Errors rose after a deploy: approve the rollback" : "Fix steps need approval", run.report, runId, relatedFromRun(run), { audience: "admin" });
+        const title = remediation.mode === "watch" ? "Errors rose after a deploy: approve the rollback" : `Approval needed: a change for ${run.services[0] || "a service"}`;
+        notify(title, run.report, runId, relatedFromRun(run), { audience: "admin", kind: "approval", href: "/inbox" });
+        // The link in the mail is good for exactly these steps, not for a change the loop proposes later.
+        run.approval_of = createHash("sha256").update(asked).digest("hex");
+        void import("../mail")
+          .then((mod) =>
+            mod.notifyAdminsOfChange({
+              run_id: runId,
+              title,
+              service: run.services.join(", "),
+              requester: run.requested_by_name || run.requested_by,
+              prompt: run.prompt.split("\nAttached file:")[0],
+              cause: remediation.rounds.at(-1)?.cause || "",
+              steps: pending.map((step) => `${stepTitle(step)}: ${step.command}`),
+              fingerprint: run.approval_of || "",
+            }),
+          )
+          .catch(() => undefined);
         emit(runId, "approval.requested", { gate: "admin", steps: remediation.pending_steps });
       }
     } else if (remediation.status === "running" || remediation.status === "stopping" || remediation.status === "watching") {
@@ -2224,12 +2245,13 @@ async function prepareRollback(run: Run) {
 /** After a run: lessons for the next plan, an investigation for a failure, and a watch for a deploy. Never throws. */
 async function afterRun(run: Run) {
   const owner: Principal = { userId: run.requested_by, role: run.requester_role, name: run.requested_by_name || "", email: "" };
+  // Nothing here starts an investigation unless that was turned on in the backend (AGENT_AUTO_INVESTIGATE).
   const steps = (run.plan?.steps || []).map((step) => ({ tool: step.tool, job: step.job || "", tier: step.tier, args: Object.fromEntries(Object.entries(step.args || {}).filter(([key]) => !key.startsWith("_"))), status: step.status, summary: (step.summary || "").slice(0, 300) }));
   await learnFromRun(owner, { run_id: run.run_id, service: run.services[0] || "", workflow: run.workflow, state: run.state, steps, failure_system: run.failure?.system || "", failure_class: run.failure?.error_class || "" });
   // A crash that was rolled back is already explained and undone, so it needs no investigation of its own.
   const settled = Boolean(run.release?.units.length && run.release.units.every((unit) => ["running", "rolled_back"].includes(unit.outcome?.state || "")));
   if (run.state === "failed" && run.failure && !run.abort && !settled) {
-    // A failed run opens an investigation on its own; the backend dedupes repeats of the same failure.
+    // The backend opens an investigation for it only when automatic investigations are on.
     await reportFailedRun(owner, { run_id: run.run_id, service: run.services[0] || "", failure: run.failure });
   }
   const deploys = (run.plan?.steps || []).filter((step) => step.tool === "jenkins.build" && step.tier !== "T0" && step.status === "succeeded");
@@ -3164,6 +3186,8 @@ export async function approve(runId: string, principal: Principal, planHash: str
     run.state = "running";
     const pendingFix = (globalStore.approvals[runId] || []).find((a) => a.status === "pending");
     if (pendingFix) pendingFix.status = "decided";
+    const { markRunTokensUsed } = await import("../mail");
+    await markRunTokensUsed(runId).catch(() => undefined);
     emit(runId, "approval.decided", { decision: "approved", by: principal.name || principal.userId, role_at_time: principal.role });
     void followRemediation(runId, principal);
     return pack(runId);
@@ -3248,7 +3272,7 @@ export async function approveByToken(token: string, principal: Principal, decisi
   if (!peek) throw new Error("missing token");
   const run = globalStore.runs[peek.run_id];
   if (!run) throw new Error("missing run");
-  if (run.state !== "awaiting_approval" || peek.used_at) {
+  if (run.state !== "awaiting_approval" || peek.used_at || (run.remediation_id && peek.plan_hash !== run.approval_of)) {
     return { already: true, ...pack(peek.run_id) };
   }
   const claimed = await consumeApprovalToken(token);
@@ -3391,8 +3415,8 @@ export function listInbox(principal: Principal) {
   const notes = globalStore.notifications
     .filter((note) => withinThreeDays(note.ts))
     .filter((note) => note.audience !== "admin" || principal.role === "admin")
-    // Earlier versions also sent a notice when an investigation started. The one about its end says more.
-    .filter((note) => note.title !== "Investigation opened on its own")
+    // Notices about investigations that earlier versions opened on their own.
+    .filter((note) => !/^Investigation(: | opened on its own$)/.test(note.title))
     .map((note) => ({
       ...note,
       read: isReadBy(note, principal.userId),
@@ -3419,6 +3443,8 @@ function withinThreeDays(ts: number) {
 /** Runs already stored, plus source and key changes recorded after this process started. */
 function historyFor(principal: Principal): HistoryEvent[] {
   const runs = listRuns(principal)
+    // Investigations nobody asked for are not anybody's activity.
+    .filter((run) => !(run.requested_by === "agent" && run.workflow === "investigation"))
     .map((run) => ({
       id: `run-${run.run_id}`,
       kind: "run" as const,

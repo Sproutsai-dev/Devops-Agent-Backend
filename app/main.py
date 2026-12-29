@@ -113,8 +113,8 @@ async def lifespan(_app: FastAPI):
             from app.decide.knowledge import start_refresher
 
             start_refresher()
-        # The agent loop tells the console when an investigation or a deploy watch ends; pollers open investigations
-        # for failed builds and firing alerts when no webhook is configured.
+        # The agent loop tells the console when an investigation or a deploy watch ends. The poller, which opens
+        # investigations on its own, starts only with AGENT_AUTO_INVESTIGATE=on.
         from app.agentic.triggers import start_poller
         from app.agentic.service import install_finish_hook
 
@@ -324,6 +324,7 @@ class MailIn(BaseModel):
     to: str
     subject: str
     text: str
+    html: str | None = None
 
 
 def _known_collection(name: str) -> None:
@@ -383,7 +384,7 @@ def internal_mail(body: MailIn, principal: Principal = Depends(current_principal
     if principal.role != "admin":
         raise HTTPException(403)
     try:
-        send_mail(body.to, body.subject, body.text)
+        send_mail(body.to, body.subject, body.text, body.html)
     except RuntimeError as exc:
         raise HTTPException(502, str(exc))
     except Exception as exc:
@@ -933,23 +934,25 @@ def _require_webhook_token(request: Request) -> None:
 
 @app.post("/webhooks/alertmanager")
 async def alertmanager_webhook(request: Request):
-    """Firing alerts open an investigation on their own (deduplicated, reads only until an admin approves a change)."""
+    """Every alert becomes one notice and one mail. It opens an investigation only with AGENT_AUTO_INVESTIGATE=on."""
     _require_webhook_token(request)
     payload = await request.json()
     from starlette.concurrency import run_in_threadpool
 
-    from app.agentic.triggers import from_alertmanager, handle, link_alert, record_alert
+    from app.agentic.triggers import from_alertmanager, handle, link_alert, record_alert, tell_alerts
 
     alert_id = await run_in_threadpool(record_alert, mask_text(json.dumps(payload))[:2000])
 
-    outcomes = await run_in_threadpool(handle, from_alertmanager(payload if isinstance(payload, dict) else {}))
+    payload = payload if isinstance(payload, dict) else {}
+    await run_in_threadpool(tell_alerts, payload)
+    outcomes = await run_in_threadpool(handle, from_alertmanager(payload))
     await run_in_threadpool(link_alert, alert_id, outcomes)
     return {"ok": True, "investigations": outcomes}
 
 
 @app.post("/webhooks/jenkins")
 async def jenkins_webhook(request: Request):
-    """A failed build opens an investigation on its own."""
+    """A failed build. It opens an investigation only with AGENT_AUTO_INVESTIGATE=on."""
     _require_webhook_token(request)
     payload = await request.json()
     from starlette.concurrency import run_in_threadpool

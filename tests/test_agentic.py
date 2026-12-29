@@ -66,6 +66,8 @@ class Console:
 @pytest.fixture(params=["one agent", "team"])
 def store(monkeypatch, request):
     monkeypatch.setenv("AGENT_TEAM", "on" if request.param == "team" else "off")
+    # Off in production; what it does when it is on is still tested here.
+    monkeypatch.setenv("AGENT_AUTO_INVESTIGATE", "on")
     db = MemoryDocStore()
     set_default_store(db)
     monkeypatch.setenv("AGENT_WATCH_INTERVAL_SECONDS", "0")
@@ -360,7 +362,7 @@ def test_triggers_open_one_investigation_per_cooldown(store):
 
 
 def test_triggers_can_be_turned_off(store, monkeypatch):
-    monkeypatch.setenv("AGENT_PROACTIVE", "off")
+    monkeypatch.delenv("AGENT_AUTO_INVESTIGATE")
     out = triggers.handle(triggers.from_jenkins({"job": "a", "build": 1, "result": "FAILURE"}), store=store, starter=lambda *a: {"id": "x"}, notify=lambda e: None)
     assert out[0]["action"] == "ignored"
 
@@ -577,3 +579,21 @@ def test_a_job_that_fails_again_is_investigated_after_the_cooldown(store):
     assert fail(1) == "opened"
     _age(store, 45)
     assert fail(2) == "opened"
+
+
+def test_alerts_are_told_and_nothing_is_investigated_unless_it_is_turned_on(store, monkeypatch):
+    monkeypatch.delenv("AGENT_AUTO_INVESTIGATE")
+    monkeypatch.setenv("OPS_WEBHOOK_TOKEN", "hook")
+    monkeypatch.setenv("AGENT_PROACTIVE", "on")  # the old switch, still set where the Jenkins job was not updated
+    told = []
+    monkeypatch.setattr(triggers, "notify_console", told.append)
+    from app.main import app
+
+    client = TestClient(app)
+    alert = {"status": "firing", "labels": {"alertname": "HostDiskSpaceLow", "instance": "vm1", "severity": "info"}, "annotations": {"summary": "8% left"}, "startsAt": "x"}
+    res = client.post("/webhooks/alertmanager", json={"status": "firing", "alerts": [alert]}, headers={"x-webhook-token": "hook"})
+    assert res.status_code == 200 and [o["action"] for o in res.json()["investigations"]] in ([], ["ignored"])
+    build = client.post("/webhooks/jenkins", json={"job": "prod/api", "build": 4, "result": "FAILURE"}, headers={"x-webhook-token": "hook"})
+    assert build.json()["investigations"][0]["action"] == "ignored"
+    assert told == [{"kind": "alerts", "alerts": [{k: alert[k] for k in ("status", "labels", "annotations")}]}]
+    assert store.find("remediations", {}) == [] and triggers.start_poller() is False
