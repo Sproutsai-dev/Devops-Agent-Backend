@@ -31,6 +31,8 @@ export type HealthVerdict = { status: HealthStatus; reason: string };
 
 /** A container not seen for two minutes is gone: cAdvisor scrapes every 15 to 30 seconds. */
 export const DOWN_AFTER_SEC = 120;
+/** A gone container that ran for less than this was a one-off job, when Docker also made up its name. */
+export const ONE_OFF_MAX_SEC = 60 * 60;
 /** A restart this recent marks the service degraded. */
 export const RECENT_RESTART_SEC = 30 * 60;
 /** Fewer error lines than this in an hour is never degraded, whatever the ratio. */
@@ -40,6 +42,11 @@ export const ERROR_RATIO = 3;
 /** Without a baseline, only a clearly high rate counts (5 a minute). */
 export const ERROR_NO_BASELINE_PER_HOUR = 300;
 export const SATURATION_PCT = 90;
+
+/** `docker run` without --name (a build, a test): a made-up name such as pensive_payne, a short life, and gone. It is not a service that is down. */
+export function isFinishedOneOff(name: string, lastSeenAgeSec?: number, seenForSec?: number) {
+  return /^[a-z]+_[a-z]+\d?$/.test(name) && lastSeenAgeSec !== undefined && lastSeenAgeSec > DOWN_AFTER_SEC && seenForSec !== undefined && seenForSec < ONE_OFF_MAX_SEC;
+}
 
 function minutes(sec: number) {
   const m = Math.round(sec / 60);

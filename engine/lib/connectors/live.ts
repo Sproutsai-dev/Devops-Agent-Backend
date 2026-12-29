@@ -20,7 +20,7 @@ import { machinePhrase } from "../labels";
 import { isLive, lineReader, quietly, say, sshStory, stage } from "../live";
 import { redactSecrets } from "../redact";
 import { logEnvNamed, logNeedles, logStageNamed, logWindowOrDefault } from "../log-window";
-import { classifyHealth, DOWN_AFTER_SEC } from "../health-classify";
+import { classifyHealth, DOWN_AFTER_SEC, isFinishedOneOff } from "../health-classify";
 import { diagnoseJenkins, focusLog, type JenkinsDiagnosis } from "../error-cause";
 import { imageRepo, type ContainerState } from "../release-monitor";
 import type { Listed, Target } from "../engine/release-watch";
@@ -3472,8 +3472,9 @@ type Signals = {
 /** cAdvisor readings per container name for one Prometheus selector. Up or down is decided from these alone. */
 async function promSignals(selector: string): Promise<Signals> {
   const sel = `{${selector}}`;
-  const [seen, start, cpu, cpuLimit, mem, memLimit, oom, cpuTrace, hosts] = await Promise.all([
+  const [seen, first, start, cpu, cpuLimit, mem, memLimit, oom, cpuTrace, hosts] = await Promise.all([
     promRows(`max by (name) (max_over_time(container_last_seen${sel}[24h]))`, 15000),
+    promRows(`min by (name) (min_over_time(container_last_seen${sel}[24h]))`, 15000),
     promRows(`max by (name) (container_start_time_seconds${sel})`),
     promRows(`sum by (name) (rate(container_cpu_usage_seconds_total${sel}[5m]))`),
     promRows(`max by (name) (container_spec_cpu_quota${sel} / container_spec_cpu_period${sel})`),
@@ -3485,9 +3486,15 @@ async function promSignals(selector: string): Promise<Signals> {
   ]);
   const hostOf = new Map<string, string>();
   for (const row of hosts || []) if (row.metric.name && row.metric.instance) hostOf.set(row.metric.name, row.metric.instance);
+  const running = byName(seen);
+  const now = Date.now() / 1000;
+  for (const [name, since] of byName(first)) {
+    const last = running.get(name);
+    if (last !== undefined && isFinishedOneOff(name, now - last, last - since)) running.delete(name);
+  }
   return {
     promAnswered: seen !== null,
-    seen: byName(seen),
+    seen: running,
     start: byName(start),
     cpu: byName(cpu),
     cpuLimit: byName(cpuLimit),

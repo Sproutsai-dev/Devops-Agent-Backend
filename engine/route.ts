@@ -101,6 +101,8 @@ function answeredHere(joined: string): boolean {
     head === "integrations" ||
     // The header's "N of M sources answering" must reflect this process's live probes, not the API's unprobed seed list.
     head === "connectors" ||
+    // The API's board lists Prometheus scrape jobs and ignores the chosen server. This one lists that server's containers.
+    head === "health" ||
     head === "files" ||
     head === "approvals" ||
     head === "fleet" ||
