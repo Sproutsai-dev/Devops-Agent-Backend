@@ -45,3 +45,13 @@ Live probes use the URLs in `.env` (or Key Vault). `MOCK_CONNECTORS=true` is for
 The `x-ops-*` headers are for the engine only and need `OPS_INTERNAL_TOKEN`.
 
 Tests: `python3 -m pytest -q`, `cd engine && npm test`, and the whole system with `python3 scripts/e2e_console.py`.
+
+## How records are connected
+
+Every record in MongoDB has a field `links` with the records it belongs to, as `collection:id` (for example
+`chats:chat-1a2b`). It is filled in when a record is saved (`app/store/links.py`). Records saved before that get their links
+when the API starts; `LINK_RECORDS=off` turns that off.
+
+- `GET /api/v1/records/{id}` (admins) returns the record and everything connected to it: chat, messages, runs, decisions,
+  approvals, deployments, mails, notices and reports. Any of their ids works. `?brief=1` returns only the ids, links and dates.
+- `python scripts/link_records.py` shows how many links are missing and which lead to nothing. It writes only with `--apply`.

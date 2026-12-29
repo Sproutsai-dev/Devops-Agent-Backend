@@ -81,6 +81,7 @@ def record(
     outcome: str,
     cause: str = "",
     source: str = "agent",
+    remediation_id: str = "",
 ) -> Optional[dict[str, Any]]:
     """Write one finished run into the lesson for its incident type.
 
@@ -133,6 +134,8 @@ def record(
         body["actions"] = dict(sorted(table.items(), key=lambda kv: -(int(kv[1].get("worked", 0)) + int(kv[1].get("failed", 0))))[:MAX_ACTIONS])
         body["last_outcome"] = outcome
         body["last_source"] = source
+        if remediation_id:
+            body["last_remediation_id"] = remediation_id
         body["last_at"] = now_iso()
         return db.put(COLLECTION, key, body)
     except Exception as exc:  # lessons are a hint; a store error never blocks a run

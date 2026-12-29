@@ -17,8 +17,9 @@ type DataBody = {
   limit?: number;
 };
 
-async function data(body: DataBody): Promise<Row> {
-  const base = (process.env.OPS_AGENT_API_URL || "http://127.0.0.1:8847").replace(/\/$/, "");
+const base = () => (process.env.OPS_AGENT_API_URL || "http://127.0.0.1:8847").replace(/\/$/, "");
+
+function adminHeaders() {
   const headers: Record<string, string> = {
     "content-type": "application/json",
     "x-ops-role": "admin",
@@ -27,9 +28,13 @@ async function data(body: DataBody): Promise<Row> {
     "x-ops-name": "Console",
   };
   if (process.env.OPS_INTERNAL_TOKEN) headers["x-ops-token"] = process.env.OPS_INTERNAL_TOKEN;
-  const res = await fetch(`${base}/api/v1/internal/data`, {
+  return headers;
+}
+
+async function data(body: DataBody): Promise<Row> {
+  const res = await fetch(`${base()}/api/v1/internal/data`, {
     method: "POST",
-    headers,
+    headers: adminHeaders(),
     body: JSON.stringify(body),
     cache: "no-store",
   });
@@ -44,6 +49,12 @@ export async function find(collection: string, filter: Row = {}, sort?: Record<s
 
 export async function insert(collection: string, doc: Row): Promise<void> {
   await data({ op: "insert", collection, doc });
+}
+
+/** One record and every record connected to it, as the operations API answers it. */
+export async function relatedRecords(id: string, collection: string, brief: boolean): Promise<Response> {
+  const query = new URLSearchParams({ collection, brief: String(brief) });
+  return fetch(`${base()}/api/v1/records/${encodeURIComponent(id)}?${query}`, { headers: adminHeaders(), cache: "no-store" });
 }
 
 /** Insert the row, or change it when it is there. Safe to repeat after an answer that never arrived. */

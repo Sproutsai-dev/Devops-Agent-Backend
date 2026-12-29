@@ -140,13 +140,13 @@ function optionsFor(query: string, choice: NonNullable<Decision["choice"]>): Opt
 async function begin(row: Deployment, principal: Principal, origin: string) {
   const chat = await createChat(principal, row.query);
   row.chat_id = chat.id;
-  await addMessage(chat.id, "user", row.query);
+  const questionId = await addMessage(chat.id, "user", row.query);
   await withTurn({ chat_id: chat.id, user_id: principal.userId }, async () => {
     const decision = await decide(principal, chat.id, row.query, row.id, { deploy_only: true, approve_production: (process.env.SDLC_PROD_DEPLOYS || "approval").trim().toLowerCase() !== "direct" });
     const outcome = notADeploy(decision);
     if (outcome) {
       row.outcome = outcome;
-      await addMessage(chat.id, "assistant", outcome.message).catch(() => undefined);
+      await addMessage(chat.id, "assistant", outcome.message, { question_id: questionId }).catch(() => undefined);
       return;
     }
     // Written down first, so that after a restart it is known whether something can have started.
@@ -157,7 +157,7 @@ async function begin(row: Deployment, principal: Principal, origin: string) {
     row.phase = "run";
     await save(row).catch(() => undefined);
     if (decision.choice) row.outcome = { status: "needs_input", type: "needs_choice", message: [decision.choice.question, decision.choice.reason].filter(Boolean).join(" "), options: optionsFor(row.query, decision.choice) };
-    await finishChatTurn(principal, chat, "", packed).catch(() => undefined);
+    await finishChatTurn(principal, chat, "", packed, questionId).catch(() => undefined);
   });
   if (row.outcome) Object.assign(row, { phase: "ended", finished_at: Date.now() });
   await save(row);

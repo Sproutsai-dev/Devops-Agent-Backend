@@ -7,6 +7,8 @@ import os
 import re
 from typing import Any, Optional
 
+from app.store.links import links_of, with_links
+
 logger = logging.getLogger(__name__)
 
 COLLECTIONS = {
@@ -137,7 +139,7 @@ def upsert(collection: str, doc_id: str, doc: dict[str, Any]) -> bool:
     if db is None or collection not in COLLECTIONS:
         return False
     payload = {**doc, "id": doc_id}
-    db[collection].update_one({"id": doc_id}, {"$set": payload}, upsert=True)
+    db[collection].update_one({"id": doc_id}, with_links(collection, {"$set": payload}), upsert=True)
     return True
 
 
@@ -249,6 +251,9 @@ def insert_doc(collection: str, doc: dict[str, Any]) -> None:
     body = {**doc, "created_at": doc.get("created_at") or now, "updated_at": doc.get("updated_at") or now}
     if doc.get("id"):
         body["_id"] = doc["id"]
+    links = links_of(collection, body)
+    if links:
+        body["links"] = links
     db[collection].insert_one(body)
 
 
@@ -259,7 +264,7 @@ def patch_docs(collection: str, filt: dict[str, Any], fields: dict[str, Any]) ->
     if db is None:
         raise RuntimeError("mongo down")
     fields = {**fields, "updated_at": datetime.now(timezone.utc).isoformat()}
-    result = db[collection].update_many(filt, {"$set": fields})
+    result = db[collection].update_many(filt, with_links(collection, {"$set": fields}))
     return int(result.matched_count)
 
 

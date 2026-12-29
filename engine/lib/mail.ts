@@ -65,7 +65,7 @@ async function sendSes(to: string, subject: string, text: string) {
   await sendMail(to, subject, text);
 }
 
-async function deliver(recipients: string[], subject: string, body: string, relatedId: string) {
+async function deliver(recipients: string[], subject: string, body: string, relatedId: string, noticeIds: string[] = []) {
   for (const to of recipients) {
     const id = `mail-${randomBytes(6).toString("hex")}`;
     let status = "queued";
@@ -76,7 +76,7 @@ async function deliver(recipients: string[], subject: string, body: string, rela
       status = "failed";
     }
     // The record is only history. A database that is away must not stop the mail to the next person.
-    await saveDurably(`emails:${id}`, () => put("emails", { id }, { id, to_email: to, subject, body, related_run_id: relatedId, status }));
+    await saveDurably(`emails:${id}`, () => put("emails", { id }, { id, to_email: to, subject, body, related_run_id: relatedId, notification_ids: noticeIds, status }));
   }
 }
 
@@ -115,7 +115,7 @@ export async function notifyAdminsOfUserChange(
 }
 
 /** Mail every operator when sources drop. This is not an approval. */
-export async function notifyAdminsOfSources(down: { name: string; status: string; detail: string }[], total: number) {
+export async function notifyAdminsOfSources(down: { name: string; status: string; detail: string }[], total: number, noticeId = "") {
   const rendered = renderEmail("sources", {
     count: String(down.length),
     total: String(total),
@@ -123,17 +123,17 @@ export async function notifyAdminsOfSources(down: { name: string; status: string
   });
   const subject = rendered.subject;
   const body = rendered.body;
-  await deliver(await operatorEmails(), subject, body, "sources");
+  await deliver(await operatorEmails(), subject, body, "sources", noticeId ? [noticeId] : []);
 }
 
 /** Mail the team when measured services go down or degrade. One mail per check, however many services changed. */
-export async function notifyTeamOfUnhealthy(services: { name: string; status: string; reason?: string }[]) {
+export async function notifyTeamOfUnhealthy(services: { name: string; status: string; reason?: string }[], noticeIds: string[] = []) {
   if (!services.length) return;
   const { subject, body } = renderEmail("health", {
     headline: services.length === 1 ? `${services[0].name} is ${services[0].status}` : `${services.length} services are down or degraded`,
     lines: services.map((item) => `${item.name} is ${item.status}${item.reason ? `: ${item.reason}` : ""}`).join("\n"),
   });
-  await deliver(await teamEmails(), subject, body, services.length === 1 ? `health-${services[0].name}` : "health");
+  await deliver(await teamEmails(), subject, body, services.length === 1 ? `health-${services[0].name}` : "health", noticeIds);
 }
 
 /** Mail the team when a release left a service failing, rolled back, or not deployed. */

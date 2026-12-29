@@ -947,7 +947,7 @@ def build_agent_graph(execute: Executor, model: Any, record: Record, checkpointe
             if round_.get("cause"):
                 cause = str(round_["cause"])
                 break
-        learning.record(store, incident, actions, str(state.get("status") or "stopped"), cause=cause, source=f"loop:{state.get('mode') or 'fix'}")
+        learning.record(store, incident, actions, str(state.get("status") or "stopped"), cause=cause, source=f"loop:{state.get('mode') or 'fix'}", remediation_id=str(state.get("remediation_id") or ""))
         return {}
 
     graph = StateGraph(AgentState)

@@ -12,6 +12,8 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Optional, Protocol
 
+from app.store.links import RULES, links_of, with_links
+
 logger = logging.getLogger(__name__)
 
 # Collections owned by the decision service. They are not reachable through the generic /store routes.
@@ -145,6 +147,10 @@ INDEX_SPECS: list[tuple[str, list[tuple[str, int]], dict[str, Any]]] = [
     ("remediations", [("status", 1)], {"name": "status_1"}),
     ("deploy_watches", [("id", 1)], {"name": "id_1"}),
 ]
+# From any record to the records that name it (app/store/links.py).
+_WITH_ID = {collection for collection, _, options in INDEX_SPECS if options["name"] == "id_1"}
+INDEX_SPECS += [(collection, [("links", 1)], {"name": "links_1"}) for collection in RULES]
+INDEX_SPECS += [(collection, [("id", 1)], {"name": "id_1"}) for collection in RULES if collection not in _WITH_ID]
 
 
 def ensure_indexes(db: Any) -> dict[str, str]:
@@ -184,7 +190,7 @@ class MongoDocStore:
         if expected_version is None:
             result = self.db[collection].find_one_and_update(
                 {"id": doc_id},
-                {"$set": body, "$inc": {"version": 1}, "$setOnInsert": {"created_at": body["updated_at"]}},
+                with_links(collection, {"$set": body, "$inc": {"version": 1}, "$setOnInsert": {"created_at": body["updated_at"]}}, doc_id),
                 upsert=True,
                 return_document=True,
             )
@@ -195,12 +201,12 @@ class MongoDocStore:
                 existing = self.db[collection].find_one({"id": doc_id})
                 if existing is not None:
                     raise VersionConflict(f"{collection}/{doc_id} already exists")
-                self.db[collection].insert_one({**body, "version": 1, "created_at": body["updated_at"]})
+                self.db[collection].insert_one({**body, **({"links": links_of(collection, body)} if collection in RULES else {}), "version": 1, "created_at": body["updated_at"]})
                 result = self.db[collection].find_one({"id": doc_id})
             else:
                 query["version"] = expected_version
                 result = self.db[collection].find_one_and_update(
-                    query, {"$set": body, "$inc": {"version": 1}}, return_document=True
+                    query, with_links(collection, {"$set": body, "$inc": {"version": 1}}, doc_id), return_document=True
                 )
                 if result is None:
                     raise VersionConflict(f"{collection}/{doc_id} changed")
@@ -222,7 +228,7 @@ class MongoDocStore:
 
     def claim(self, collection: str, doc_id: str, expect: dict[str, Any], fields: dict[str, Any]) -> bool:
         result = self.db[collection].update_one(
-            {"id": doc_id, **expect}, {"$set": {**fields, "updated_at": now_iso()}, "$inc": {"version": 1}}
+            {"id": doc_id, **expect}, with_links(collection, {"$set": {**fields, "updated_at": now_iso()}, "$inc": {"version": 1}})
         )
         return bool(result.modified_count)
 
