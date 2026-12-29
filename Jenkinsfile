@@ -44,15 +44,16 @@ pipeline {
         IMAGE_TAG        = 'latest'
         DEPLOY_ENV       = 'staging'
 
-        // App settings. Empty APP_PUBLIC_URL is filled on the server from its Tailscale address.
+        // Public console URL. Create this DNS name and point it at the staging server.
         OPS_ENV_FILE     = ''
         AUTH_MODE        = 'dev'
         MOCK_CONNECTORS  = 'false'
         SHADOW_MODE      = 'false'
         LLM_MODE         = 'hosted'
         OPS_ENV          = 'staging'
-        APP_PUBLIC_URL   = ''
-        CONSOLE_URL      = ''
+        APP_PUBLIC_URL   = 'https://devops.sproutsai.com'
+        CONSOLE_URL      = 'https://devops.sproutsai.com'
+        API_PUBLIC_URL   = 'https://devops-api.sproutsai.com'
         CONSOLE_INTERNAL_URL = 'http://devops-ui:3847'
         MONGO_URI        = ''
         MONGO_DB         = 'ops_agent'
@@ -62,7 +63,7 @@ pipeline {
         AZURE_KEY_VAULT_URL = 'https://sprouts-test-1.vault.azure.net/'
         AZURE_SUBSCRIPTION_ID = '72bc6024-831a-4099-be81-b2078f00dd12'
         AZURE_ACR_NAME   = 'sproutsai1'
-        AZURE_KEYFILE_PATH = '/secrets/keyfile.json'
+        AZURE_KEYFILE_PATH = '/home/azureuser/sprouts-staging-keyfile-21-03-2025.json'
         LLM_HOSTED_BASE_URL = 'https://qwen2.aiflow.net.in/v1'
         LLM_HOSTED_MODEL = '/models/model'
         LLM_HOSTED_CHAT_URL = 'https://qwen2.aiflow.net.in/v1/chat/completions'
@@ -78,8 +79,8 @@ pipeline {
         GRAFANA_METRICS_USER = 'sandeep'
         GRAFANA_LOGS_URL = 'http://98.70.43.175:3200'
         GRAFANA_LOGS_USER = 'admin'
-        CREDS_DIR        = '/creds'
-        VM_PEM_DIR       = '/creds'
+        CREDS_DIR        = '/home/azureuser/creds'
+        VM_PEM_DIR       = '/home/azureuser/creds'
         VM_SSH_USER      = 'azureuser'
         VM_TEST_USER     = 'azureuser'
         VM_TEST_PORT     = '22'
@@ -389,6 +390,8 @@ ssh \
      HEALTH_URL='$HEALTH_URL' \
      CONTAINER_PORT='$CONTAINER_PORT' \
      API_MEMORY='$API_MEMORY' \
+     CREDS_DIR='$CREDS_DIR' \
+     AZURE_KEYFILE_PATH='$AZURE_KEYFILE_PATH' \
      ENV_B64='$ENV_B64' \
      bash -s" <<'REMOTE_SCRIPT'
 
@@ -401,14 +404,14 @@ echo "======================================"
 echo "Starting Devops Agent backend deployment"
 echo "======================================"
 
-# Logic block: mounts still come from the staging folder. Runtime env comes from Jenkins only.
-if [ ! -d "$DEPLOY_DIR/creds" ]; then
-    echo "ERROR: $DEPLOY_DIR/creds is missing."
+# Logic block: the agent reads the same creds folder and keyfile the other staging pipelines use.
+if [ ! -d "$CREDS_DIR" ]; then
+    echo "ERROR: $CREDS_DIR is missing."
     exit 1
 fi
 
-if [ ! -f "$DEPLOY_DIR/Devops-Agent-Backend/keyfile.json" ]; then
-    echo "ERROR: Azure keyfile is missing on the server."
+if [ ! -f "$AZURE_KEYFILE_PATH" ]; then
+    echo "ERROR: Azure keyfile is missing: $AZURE_KEYFILE_PATH"
     exit 1
 fi
 
@@ -438,14 +441,6 @@ done
 umask 077
 printf '%s' "$ENV_B64" | base64 -d > "$ENV_FILE"
 
-# Logic block: approval links use the server Tailscale address when the pipeline leaves APP_PUBLIC_URL empty.
-if ! grep -q '^APP_PUBLIC_URL=.\+' "$ENV_FILE"; then
-    PUBLIC_URL="http://$(tailscale ip -4):3847"
-    grep -v '^APP_PUBLIC_URL=' "$ENV_FILE" | grep -v '^CONSOLE_URL=' > "${ENV_FILE}.next"
-    printf 'APP_PUBLIC_URL=%s\nCONSOLE_URL=%s\n' "$PUBLIC_URL" "$PUBLIC_URL" >> "${ENV_FILE}.next"
-    mv "${ENV_FILE}.next" "$ENV_FILE"
-fi
-
 echo "Starting backend container from Jenkins variables..."
 
 docker run -d \
@@ -460,8 +455,8 @@ docker run -d \
     -v "$DEPLOY_DIR/Devops-Agent-Backend/config:/srv/Devops-Agent-Backend/config:ro" \
     -v "$DEPLOY_DIR/Devops-Agent-Ui/lib:/srv/Devops-Agent-Ui/lib:ro" \
     -v "$DEPLOY_DIR/Devops-Agent-Ui/README.md:/srv/Devops-Agent-Ui/README.md:ro" \
-    -v "$DEPLOY_DIR/creds:/creds:ro" \
-    -v "$DEPLOY_DIR/Devops-Agent-Backend/keyfile.json:/secrets/keyfile.json:ro" \
+    -v "$CREDS_DIR:$CREDS_DIR:ro" \
+    -v "$AZURE_KEYFILE_PATH:$AZURE_KEYFILE_PATH:ro" \
     -v /var/run/tailscale:/var/run/tailscale:ro \
     "$IMAGE"
 
