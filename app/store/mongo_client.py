@@ -47,7 +47,7 @@ def _redact(text: str) -> str:
 def connect_from_keyvault() -> dict[str, Any]:
     """Open the Key Vault Mongo URI and remember the client. The URI is never logged."""
     global _client, _status
-    from app.secrets.vault import vault
+    from app.secrets.vault import refusal, vault
 
     # Console rows use MONGO_DB. The URI's own database name is reported separately.
     database = os.environ.get("MONGO_DB") or "ops_agent"
@@ -72,8 +72,12 @@ def connect_from_keyvault() -> dict[str, Any]:
             )
             return status()
         logger.info("database keyvault mongo unreachable vault_secret=%s", secret_name)
+        problem = "The MONGODB secret in Key Vault did not connect"
     else:
-        logger.info("database missing mongo reason=MONGODB is not in Key Vault")
+        # A vault that refused the read says nothing about the secret, so the two are told apart.
+        refused = refusal()
+        problem = f"Key Vault could not be read ({refused})" if refused else "MONGODB is not in Key Vault"
+        logger.info("database missing mongo reason=%s", problem)
     # Logic block: one console database. When the vault secret is missing, use MONGO_URI.
     from app.config import get_settings
 
@@ -83,7 +87,7 @@ def connect_from_keyvault() -> dict[str, Any]:
         _client = None
         _status = {
             "connected": False,
-            "detail": "MONGODB is not in Key Vault and MONGO_URI did not connect.",
+            "detail": f"{problem} and MONGO_URI " + ("did not connect." if fallback else "is empty."),
             "vault_secret": secret_name or "",
             "database": database,
             "product": "",

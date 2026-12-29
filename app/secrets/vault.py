@@ -9,8 +9,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from app.config import ROOT, get_settings
 
@@ -44,25 +45,10 @@ def load_azure_credentials() -> None:
     if all(os.environ.get(name) for name in needed):
         logger.info("keyvault credentials ready source=environment")
         return
-    path = _keyfile_path()
-    if path is None:
+    if _keyfile_path() is None:
         logger.info("keyvault credentials missing reason=azure env is incomplete and keyfile.json was not found")
         return
-    try:
-        data = json.loads(path.read_text())
-    except Exception as exc:
-        logger.info("keyvault keyfile unreadable error=%s", type(exc).__name__)
-        return
-    if not isinstance(data, dict):
-        logger.info("keyvault keyfile unreadable error=not-an-object")
-        return
-    mapping = {
-        "AZURE_CLIENT_ID": data.get("appId") or data.get("clientId") or "",
-        "AZURE_CLIENT_SECRET": data.get("password") or data.get("clientSecret") or "",
-        "AZURE_TENANT_ID": data.get("tenant") or data.get("tenantId") or "",
-    }
-    for key, value in mapping.items():
-        text = str(value or "").strip()
+    for key, text in _keyfile_identity().items():
         if not os.environ.get(key) and text:
             os.environ[key] = text
     if all(os.environ.get(name) for name in needed):
@@ -84,6 +70,118 @@ def _keyfile_path() -> Optional[Path]:
     return None
 
 
+def _keyfile_identity() -> dict[str, str]:
+    """The app registration in the keyfile, or empty. Values are not logged."""
+    path = _keyfile_path()
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except Exception as exc:
+        logger.info("keyvault keyfile unreadable error=%s", type(exc).__name__)
+        return {}
+    if not isinstance(data, dict):
+        logger.info("keyvault keyfile unreadable error=not-an-object")
+        return {}
+    return {
+        "AZURE_CLIENT_ID": str(data.get("appId") or data.get("clientId") or data.get("client_id") or "").strip(),
+        "AZURE_CLIENT_SECRET": str(data.get("password") or data.get("clientSecret") or data.get("client_secret") or "").strip(),
+        "AZURE_TENANT_ID": str(data.get("tenant") or data.get("tenantId") or data.get("tenant_id") or "").strip(),
+    }
+
+
+def _vault_url() -> str:
+    return os.environ.get("AZURE_KEY_VAULT_URL") or get_settings().azure_key_vault_url or DEFAULT_VAULT_URL
+
+
+def _identities() -> list[tuple[str, Any]]:
+    """The logins that may read the vault, in order: the environment, then the keyfile when it holds another app."""
+    from azure.identity import ClientSecretCredential, DefaultAzureCredential
+
+    found: list[tuple[str, Any]] = [("environment", DefaultAzureCredential())]
+    keyfile = _keyfile_identity()
+    if all(keyfile.values()) and keyfile and keyfile["AZURE_CLIENT_ID"] != (os.environ.get("AZURE_CLIENT_ID") or "").strip():
+        found.append(("keyfile", ClientSecretCredential(keyfile["AZURE_TENANT_ID"], keyfile["AZURE_CLIENT_ID"], keyfile["AZURE_CLIENT_SECRET"])))
+    return found
+
+
+# One client for each login, kept for the process. The login that worked last goes first.
+_clients: list[tuple[str, Any]] = []
+_clients_for = ""
+# Why Azure last refused every login, in words for the log. Empty after an answer.
+_refusal = ""
+
+
+def _ask_vault(call: Callable[[Any], Any]) -> Any:
+    """Run one Key Vault call with the first login Azure accepts. A secret that does not exist is an answer, not a refusal."""
+    global _clients, _clients_for, _refusal
+    from azure.core.exceptions import AzureError, ResourceNotFoundError
+    from azure.keyvault.secrets import SecretClient
+
+    url = _vault_url()
+    if not _clients or _clients_for != url:
+        _clients = [(source, SecretClient(vault_url=url, credential=credential)) for source, credential in _identities()]
+        _clients_for = url
+    refusals: list[str] = []
+    last: Exception | None = None
+    for entry in list(_clients):
+        source, client = entry
+        try:
+            answer = call(client)
+        except ResourceNotFoundError:
+            _refusal = ""
+            _prefer(entry)
+            raise
+        except AzureError as exc:
+            refusals.append(f"login from the {source}: {_why(exc)}")
+            last = exc
+            continue
+        _refusal = ""
+        _prefer(entry)
+        return answer
+    text = "; ".join(refusals)
+    if text != _refusal:
+        logger.info("keyvault refused url=%s %s", url, text)
+    _refusal = text
+    raise last or RuntimeError("Key Vault has no login")
+
+
+def _prefer(entry: tuple[str, Any]) -> None:
+    global _clients
+    if _clients and _clients[0] is not entry and entry in _clients:
+        logger.info("keyvault login source=%s", entry[0])
+        _clients = [entry, *[item for item in _clients if item is not entry]]
+
+
+def refusal() -> str:
+    """Why Key Vault could not be read, or empty when it answered."""
+    return _refusal
+
+
+_REASONS = {
+    "ServiceRequestError": "the vault could not be reached from this server",
+    "ForbiddenByFirewall": "the vault's network rules do not allow this server's address",
+    "ForbiddenByConnection": "the vault does not accept connections from public networks",
+    "ForbiddenByRbac": "this app has no role to read secrets (Key Vault Secrets User)",
+    "ForbiddenByPolicy": "this app has no Get and List permission in the vault's access policies",
+}
+
+
+def _why(exc: Exception) -> str:
+    """Azure's status, its reason code and the address it saw. The full message is left out."""
+    status = getattr(exc, "status_code", None)
+    error = getattr(exc, "error", None)
+    inner = getattr(error, "innererror", None) or {}
+    code = str((inner.get("code") if isinstance(inner, dict) else "") or getattr(error, "code", "") or "")
+    message = str(getattr(exc, "message", "") or exc)
+    if not code:
+        hit = re.search(r"AADSTS\d+|ForbiddenBy\w+", message)
+        code = hit.group(0) if hit else type(exc).__name__
+    address = re.search(r"[Cc]lient address:?\s*([0-9a-fA-F.:]*[0-9a-fA-F])", message)
+    parts = [f"HTTP {status}" if status else "", code, _REASONS.get(code, ""), f"address {address.group(1)}" if address else ""]
+    return ", ".join(part for part in parts if part)
+
+
 def get_cred_from_voult(secret_name: str) -> str:
     """Fetch a secret by name from Azure Key Vault.
 
@@ -93,16 +191,8 @@ def get_cred_from_voult(secret_name: str) -> str:
     if not secret_name:
         raise ValueError("secret_name is required")
 
-    # DefaultAzureCredential walks managed identity, then service principal env vars.
-    from azure.identity import DefaultAzureCredential
-    from azure.keyvault.secrets import SecretClient
-
-    settings = get_settings()
-    vault_url = os.environ.get("AZURE_KEY_VAULT_URL") or settings.azure_key_vault_url or DEFAULT_VAULT_URL
-    credential = DefaultAzureCredential()
-    secret_client = SecretClient(vault_url=vault_url, credential=credential)
     # Retrieve the value; callers must never log it.
-    return secret_client.get_secret(secret_name).value
+    return _ask_vault(lambda client: client.get_secret(secret_name).value)
 
 
 class SecretVault:
@@ -116,14 +206,8 @@ class SecretVault:
         self._memory[name] = value
         # Try Azure Key Vault when credentials exist; keep the local copy as fallback.
         try:
-            from azure.identity import DefaultAzureCredential
-            from azure.keyvault.secrets import SecretClient
-
-            settings = get_settings()
-            vault_url = os.environ.get("AZURE_KEY_VAULT_URL") or settings.azure_key_vault_url
-            if vault_url and os.environ.get("AZURE_CLIENT_ID"):
-                client = SecretClient(vault_url=vault_url, credential=DefaultAzureCredential())
-                client.set_secret(name, value)
+            if (os.environ.get("AZURE_KEY_VAULT_URL") or get_settings().azure_key_vault_url) and os.environ.get("AZURE_CLIENT_ID"):
+                _ask_vault(lambda client: client.set_secret(name, value))
         except Exception:
             logger.info("key_vault_write_skipped ref=%s", name)
         return f"kv:{name}"
@@ -234,22 +318,17 @@ def log_keyvault_inventory() -> None:
     reported as missing from Key Vault, with a note that an env fallback is set.
     """
     load_azure_credentials()
-    settings = get_settings()
-    vault_url = os.environ.get("AZURE_KEY_VAULT_URL") or settings.azure_key_vault_url or DEFAULT_VAULT_URL
+    vault_url = _vault_url()
     # No service principal means the vault cannot be listed. Say so and stop.
     if not (os.environ.get("AZURE_CLIENT_ID") and os.environ.get("AZURE_TENANT_ID") and os.environ.get("AZURE_CLIENT_SECRET")):
         logger.info("keyvault unavailable url=%s reason=azure credentials are not in the environment", vault_url)
         return
 
     try:
-        from azure.identity import DefaultAzureCredential
-        from azure.keyvault.secrets import SecretClient
-
-        client = SecretClient(vault_url=vault_url, credential=DefaultAzureCredential())
         # list_properties_of_secrets returns names and metadata, never the secret value.
         present: dict[str, str] = {}
         disabled: list[str] = []
-        for item in client.list_properties_of_secrets():
+        for item in _ask_vault(lambda client: list(client.list_properties_of_secrets())):
             if not item.name:
                 continue
             if item.enabled is False:
@@ -257,7 +336,7 @@ def log_keyvault_inventory() -> None:
                 continue
             present[item.name] = item.name.lower()
     except Exception as exc:
-        logger.info("keyvault list failed url=%s error=%s", vault_url, type(exc).__name__)
+        logger.info("keyvault list failed url=%s error=%s. Secrets are still read one by one.", vault_url, type(exc).__name__)
         return
 
     # Count only. The vault holds unrelated product secrets, so their names are not printed.
