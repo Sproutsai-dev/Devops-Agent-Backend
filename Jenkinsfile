@@ -392,7 +392,8 @@ keys = [
     "TEAM_ALERT_EMAIL", "RELEASE_MONITOR_SECONDS", "FIX_AGENT_URL", "FIX_AGENT_TOKEN", "DECIDE_MODE", "FOLLOWUP_MODE",
 ]
 lines = [f"{key}={os.environ.get(key, '')}" for key in keys]
-print(base64.b64encode("\n".join(lines).encode()).decode())
+# chr(10) is a line break. A backslash here would be changed by Jenkins before Python sees it.
+print(base64.b64encode(chr(10).join(lines).encode()).decode())
 PY
 )
 
@@ -461,6 +462,16 @@ for ui in devops-ui sprouts-ops-devops-ui-1; do
     fi
 done
 
+# Logic block: use the server's own config and sub-agent folders only when they have files. An empty folder would hide the config in the image.
+MOUNTS=()
+for folder in Devops-Agent-Backend/config Devops-Sub-Agent; do
+    if [ -n "$(ls -A "$DEPLOY_DIR/$folder" 2>/dev/null)" ]; then
+        MOUNTS+=(-v "$DEPLOY_DIR/$folder:/srv/$folder:ro")
+    else
+        echo "Not mounted, no files in it: $DEPLOY_DIR/$folder"
+    fi
+done
+
 umask 077
 printf '%s' "$ENV_B64" | base64 -d > "$ENV_FILE"
 
@@ -476,8 +487,7 @@ docker run -d \
     --env-file "$ENV_FILE" \
     --add-host=host.docker.internal:host-gateway \
     -p "127.0.0.1:${CONTAINER_PORT}:${CONTAINER_PORT}" \
-    -v "$DEPLOY_DIR/Devops-Agent-Backend/config:/srv/Devops-Agent-Backend/config:ro" \
-    -v "$DEPLOY_DIR/Devops-Sub-Agent:/srv/Devops-Sub-Agent:ro" \
+    ${MOUNTS[@]+"${MOUNTS[@]}"} \
     -v "$CREDS_DIR:$CREDS_DIR:ro" \
     -v "$AZURE_KEYFILE_PATH:$AZURE_KEYFILE_PATH:ro" \
     -v /var/run/tailscale:/var/run/tailscale:ro \
@@ -488,7 +498,8 @@ rm -f "$ENV_FILE" "${ENV_FILE}.next"
 echo "Verifying backend health at $HEALTH_URL ..."
 
 ok=0
-for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+# Up to two minutes: at the start the backend reads Key Vault and connects to the database.
+for attempt in $(seq 1 24); do
     if curl -fsS "$HEALTH_URL" >/dev/null; then
         ok=1
         break
