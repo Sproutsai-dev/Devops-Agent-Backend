@@ -13,6 +13,7 @@ const id = (type, name) => `/subscriptions/sub1/resourceGroups/Prod/providers/${
 const item = (type, name) => ({ id: id(type, name), name, type, location: "centralindia" });
 const VM = id("Microsoft.Compute/virtualMachines", "app-1");
 const full = {
+  actions: ["*/read"],
   resources: [item("Microsoft.KeyVault/vaults", "kv"), item("Microsoft.ContainerRegistry/registries", "acr"), item("Microsoft.Storage/storageAccounts", "st"), item("Microsoft.Compute/virtualMachines", "app-1"), item("Microsoft.Network/virtualNetworks", "net")],
   resourcegroups: [{ id: "/subscriptions/sub1/resourceGroups/Prod", name: "Prod" }],
   virtualMachines: [{ id: VM, name: "app-1", location: "centralindia", properties: { hardwareProfile: { vmSize: "D2" }, storageProfile: { osDisk: { osType: "Linux" } }, osProfile: { adminUsername: "azureuser", linuxConfiguration: { ssh: { publicKeys: [{ keyData: "ssh-rsa A" }] } } }, networkProfile: { networkInterfaces: [{ id: id("Microsoft.Network/networkInterfaces", "nic") }] } } }],
@@ -32,6 +33,10 @@ globalThis.fetch = async (input, init = {}) => {
   const mine = world[init.headers.authorization.replace("Bearer ", "")];
   if (typeof mine === "number") return new Response("{}", { status: mine });
   const last = url.pathname.split("/").pop();
+  if (last === "permissions") {
+    const group = url.pathname.match(/resourcegroups\/([^/]+)/i)?.[1];
+    return Response.json({ value: [{ actions: mine[group ? "groupActions" : "actions"] || ["Microsoft.KeyVault/vaults/read"] }] });
+  }
   if (last === "sub1") return Response.json({ displayName: "Azure subscription 1" });
   return Response.json({ value: mine[url.searchParams.has("statusOnly") ? "status" : last] || [] });
 };
@@ -53,6 +58,8 @@ await check("the keyfile's login is used when the environment's sees nothing", a
   assert.equal(seen.subscription, "Azure subscription 1");
   assert.deepEqual([seen.vaults, seen.registries, seen.storage, seen.machines].map((rows) => rows.map((row) => row.name)), [["kv"], ["acr"], ["st"], ["app-1"]]);
   assert.equal(seen.other, 1);
+  assert.deepEqual(seen.types.map((row) => [row.type, row.items.map((item) => item.name)]), [["microsoft.network/virtualnetworks", ["net"]]]);
+  assert.equal(seen.partial, false);
   assert.deepEqual(seen.groups, ["Prod"]);
 });
 await check("VMs come from Azure Resource Manager with addresses, power and keys", async () => {
@@ -62,6 +69,21 @@ await check("the environment's login stays first when both see the same", async 
   set({ "env-app": full, "file-app": full });
   assert.equal((await azureReadLogin()).app, "env-app");
   assert.equal((await listAzureInventory()).machines.length, 1);
+});
+const { resources, resourcegroups } = full;
+await check("a login that reads only some resources is told as partial", async () => {
+  set({ "env-app": {}, "file-app": { resources: resources.slice(0, 1), resourcegroups } });
+  const seen = await listAzureInventory();
+  assert.deepEqual([seen.connected, seen.partial, seen.vaults.length, seen.machines.length], [true, true, 1, 0]);
+  assert.match(seen.detail, /only part.*env-app or file-app needs the Reader role/);
+});
+await check("Reader on every resource group is not partial, unless the deploy registry is missing", async () => {
+  set({ "env-app": {}, "file-app": { resources, resourcegroups, groupActions: ["*/read"] } });
+  process.env.AZURE_ACR_NAME = "acr";
+  assert.equal((await listAzureInventory()).partial, false);
+  process.env.AZURE_ACR_NAME = "elsewhere";
+  assert.equal((await listAzureInventory()).partial, true);
+  delete process.env.AZURE_ACR_NAME;
 });
 await check("no access is told as missing access, not as an empty subscription", async () => {
   set({ "env-app": {}, "file-app": {} });

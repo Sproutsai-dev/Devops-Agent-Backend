@@ -1,4 +1,4 @@
-import { consoleReader, type ArmReader } from "./arm";
+import { consoleReader, pool, type ArmReader } from "./arm";
 import { noAccess } from "./logins";
 
 export type AzureResource = { name: string; type: string; group: string; location: string };
@@ -12,6 +12,10 @@ export type AzureInventory = {
   storage: AzureResource[];
   machines: AzureResource[];
   other: number;
+  /** Every other resource type in the subscription, largest first. */
+  types: { type: string; items: AzureResource[] }[];
+  /** True when the server's logins cannot read the whole subscription, so a missing resource may only be hidden. */
+  partial: boolean;
 };
 
 const EMPTY: AzureInventory = {
@@ -24,6 +28,8 @@ const EMPTY: AzureInventory = {
   storage: [],
   machines: [],
   other: 0,
+  types: [],
+  partial: false,
 };
 
 function groupOf(id: string) {
@@ -43,6 +49,23 @@ export async function registryNames() {
   const names = inventory.registries.map((item) => item.name).filter(Boolean);
   if (names.length) registryCache = { at: Date.now(), names };
   return names;
+}
+
+type Permissions = { value?: { actions?: string[] }[] };
+const readsAll = (data: Permissions) => (data.value || []).some((item) => (item.actions || []).some((action) => /^\*(\/read)?$/i.test(action)));
+
+/**
+ * Whether the logins miss something. Azure leaves out what a login may not read without saying so, so the login's own
+ * permissions are read: on the subscription, and otherwise on each resource group it can see. The registry that
+ * deployments use must be in the list as well.
+ */
+async function sawOnlyPart(arm: ArmReader, root: string, groups: string[], registries: string[], registry: string) {
+  const path = "/providers/Microsoft.Authorization/permissions?api-version=2022-04-01";
+  const whole = await arm.get<Permissions>(`${root}${path}`, readsAll);
+  if (whole.ok && readsAll(whole.data)) return false;
+  const each = await pool(groups.slice(0, 40), 6, (name) => arm.get<Permissions>(`${root}/resourcegroups/${encodeURIComponent(name)}${path}`, readsAll));
+  if (each.some((read) => read.ok && !readsAll(read.data))) return true;
+  return Boolean(registry) && !registries.some((name) => name.toLowerCase() === registry.toLowerCase());
 }
 
 /** Every resource the server's Azure logins can see in the configured subscription. Names only. */
@@ -69,15 +92,27 @@ export async function listAzureInventory(open: () => Promise<ArmReader> = consol
   }));
   const pick = (type: string) => typed.filter((item) => item.type.toLowerCase() === type);
   const known = new Set(["microsoft.keyvault/vaults", "microsoft.containerregistry/registries", "microsoft.storage/storageaccounts", "microsoft.compute/virtualmachines"]);
+  const groups = groupList.ok ? groupList.data.map((item) => item.name || "").filter(Boolean) : [];
+  const registries = pick("microsoft.containerregistry/registries");
+  const partial = await sawOnlyPart(arm, root, groups, registries.map((item) => item.name), (process.env.AZURE_ACR_NAME || "").trim().split(".")[0]);
+  const rest = new Map<string, AzureResource[]>();
+  for (const item of typed) {
+    const type = item.type.toLowerCase();
+    if (!known.has(type)) rest.set(type, [...(rest.get(type) || []), item]);
+  }
   return {
     connected: true,
-    detail: "Listed from the Azure subscription.",
+    detail: partial
+      ? `The server's Azure login can read only part of this subscription, so resources are missing here. ${arm.apps.length > 1 ? "One of the apps" : "The app"} ${arm.apps.join(" or ")} needs the Reader role on the subscription.`
+      : "Listed from the Azure subscription.",
     subscription,
-    groups: groupList.ok ? groupList.data.map((item) => item.name || "").filter(Boolean) : [],
+    groups,
     vaults: pick("microsoft.keyvault/vaults"),
-    registries: pick("microsoft.containerregistry/registries"),
+    registries,
     storage: pick("microsoft.storage/storageaccounts"),
     machines: pick("microsoft.compute/virtualmachines"),
-    other: typed.filter((item) => !known.has(item.type.toLowerCase())).length,
+    other: [...rest.values()].flat().length,
+    types: [...rest].map(([type, items]) => ({ type, items })).sort((a, b) => b.items.length - a.items.length || a.type.localeCompare(b.type)),
+    partial,
   };
 }
