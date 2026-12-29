@@ -32,3 +32,20 @@ jobs:
         run: python -m pytest -q tests
       - name: Grader dry run (fixtures only, no model)
         run: python scripts/grade_questions.py --dry-run --out grade-results
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+      - run: npm test

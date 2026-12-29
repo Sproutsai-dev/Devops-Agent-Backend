@@ -7,6 +7,7 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.decide.claude_planner import Arg, Cite, PlanOut, Step, check_plan
+from app.decide.pipeline_pick import PipelinePick
 from app.decide.providers import mock_providers, set_providers
 from app.decide.service import DecisionService, set_service
 from app.decide.snapshot import set_console_inventory
@@ -93,10 +94,11 @@ def test_invalid_target_is_reasked_once_then_planned(make):
     assert any(r["rule"] == "claude_cited" and r["chosen"]["name"] == "dgx-1" for r in d["resolutions"])
 
 
-def test_fast_path_skips_the_model(make):
-    model = FakeModel([])
+def test_fast_path_asks_claude_only_which_pipeline(make):
+    model = FakeModel([PipelinePick(decision="pick", jobs=["software-stack-pipelines/SproutsFrontend-Dev-Deploy"], confidence=99, reason="its name")])
     d = make(model).decide("c2", "deploy sprouts frontend to staging", ADMIN)
-    assert model.calls == []
+    assert ["You choose the Jenkins pipeline" in str(call[0].content) for call in model.calls[:1]] == [True]
+    assert not any("snapshot" in str(call[0].content).lower() and "PlanOut" in str(call[0].content) for call in model.calls)
     assert d["planner"] in {"fast_path", "rules"}
 
 

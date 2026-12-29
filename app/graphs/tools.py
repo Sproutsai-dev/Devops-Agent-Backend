@@ -13,6 +13,8 @@ from typing import Any, Callable, Optional, Protocol
 import httpx
 from langchain_core.tools import BaseTool, tool
 
+from app.engine_process import engine_url
+
 
 class Executor(Protocol):
     def __call__(self, step: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]: ...
@@ -22,7 +24,7 @@ class ConsoleExecutor:
     """Runs one step through the console's internal execute route, which holds the connectors."""
 
     def __init__(self, base: Optional[str] = None, token: Optional[str] = None, timeout: float = 300.0) -> None:
-        self.base = (base or os.environ.get("CONSOLE_INTERNAL_URL") or os.environ.get("CONSOLE_URL") or "http://127.0.0.1:3847").rstrip("/")
+        self.base = (base or engine_url()).rstrip("/")
         self.token = token if token is not None else os.environ.get("OPS_INTERNAL_TOKEN", "")
         self.timeout = timeout
 

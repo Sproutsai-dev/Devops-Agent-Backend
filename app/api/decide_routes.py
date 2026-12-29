@@ -66,6 +66,9 @@ class DecideIn(BaseModel):
     chat_id: str
     question: str = Field(max_length=20000)
     client_turn_id: str = ""
+    # The question came from another agent through the deploy API: it may start a deploy and nothing else.
+    deploy_only: bool = False
+    approve_production: bool = True
 
 
 class ChooseIn(BaseModel):
@@ -264,6 +267,9 @@ def build_router(prefix: str, current_principal: Callable[..., Principal]) -> AP
             decision = get_service().decide(body.chat_id, body.question, _who(principal), body.client_turn_id)
         except DecisionError as exc:
             raise _fail(exc)
+        if body.deploy_only:
+            # No fix loop starts from here, whatever was asked.
+            return get_service().hold_for_approval(decision["id"]) if body.approve_production else decision
         return _with_remediation(decision, principal)
 
     @router.get("/decisions/{decision_id}")

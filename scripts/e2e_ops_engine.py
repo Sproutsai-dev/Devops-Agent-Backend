@@ -1,6 +1,6 @@
 """End-to-end check of the operation engine: the real console runtime against this backend, with a fake planner and
 live writes off. Nothing reaches a server, Azure, AWS or Jenkins. Starts a backend on 127.0.0.1:8848 (memory store,
-no .env read), runs Devops-Agent-Ui/tests/ops-engine.mjs against it, and stops it.
+no .env read), runs engine/tests/ops-engine.mjs against it, and stops it.
 Run: .venv/bin/python scripts/e2e_ops_engine.py"""
 import os
 import subprocess
@@ -95,10 +95,10 @@ def main():
             break
         except Exception:
             time.sleep(0.2)
-    ui = os.path.join(os.path.dirname(ROOT), "Devops-Agent-Ui")
+    engine = os.path.join(ROOT, "engine")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("MONGO", "AZURE_", "AWS_", "JENKINS", "OPS_INTERNAL"))}
     env["OPS_AGENT_API_URL"] = f"http://127.0.0.1:{PORT}"
-    code = subprocess.call(["node", "--no-warnings", "--import", "./tests/support/resolve-ts.mjs", "tests/ops-engine.mjs"], cwd=ui, env=env, timeout=600)
+    code = subprocess.call(["node", "--no-warnings", "--import", "./tests/support/resolve-ts.mjs", "tests/ops-engine.mjs"], cwd=engine, env=env, timeout=600)
     server.should_exit = True
     thread.join(timeout=10)
     sys.exit(code)

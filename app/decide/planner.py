@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -176,7 +178,9 @@ class Planner:
         context: dict[str, Any],
         pinned: Optional[dict[str, dict[str, Any]]] = None,
         memory: Any = None,
+        model: Any = None,
     ) -> None:
+        self.model = model  # reads the similar pipelines of a deploy with their scripts, or None
         self.memory = memory  # a DocStore holding earlier choice-card answers, or None
         self.slots = slots
         self.registry = registry
@@ -351,7 +355,7 @@ class Planner:
             # "sprouts backend, not sprouts frontend": one target is left, read from its own part of the sentence.
             slots = self.slots = named[0].slots
         if len(named) > 1 and not pinned_job:
-            found = self._settle_targets(named, jobs, intent)
+            found = self._settle_targets(named, jobs, intent, read_scripts=order != "stop")
             return self._stop_steps(found) if order == "stop" else self._deploy_steps(intent, found, named)
         bound_job = self._bound("job")
         if bound_job and not pinned_job and not slots.job_mention and (slots.refers_job or slots.refers_service) and not name_words(slots.question):
@@ -361,15 +365,17 @@ class Planner:
             if carried:
                 slots = self.slots = carried[0].slots
         res = resolve_job(replace(slots), jobs, self.registry, bound_job, listing.error)
+        read = res if pinned_job or order == "stop" else self._claude_reads(slots, jobs, res)
         service: Optional[Service] = None
         # A pipeline the words name needs no service first: services.yaml does not list all of them.
-        if not (slots.job_mention or pinned_job or res.candidates or res.certain or (slots.refers_job and bound_job)) and not (
+        if not (slots.job_mention or pinned_job or read.candidates or read.certain or (slots.refers_job and bound_job)) and not (
             slots.service in self.registry.services or name_words(slots.question)
         ):
             service = self._service(intent)
         elif slots.service:
             service = self.registry.services.get(slots.service)
-        res = resolve_job(slots, jobs, self.registry, bound_job, listing.error)
+        # Claude's answer about the scripts stands. Without one, the service that is settled now can say more than the words.
+        res = resolve_job(slots, jobs, self.registry, bound_job, listing.error) if read is res else read
         chosen = self._settle(res, intent)
         targets = list(chosen.extra.get("jobs") or [chosen.name])
         if self.resolutions[-1].rule == "bound" and bound_job and bound_job.get("jobs"):
@@ -463,12 +469,23 @@ class Planner:
             also[targets[0][0]] = [c.name for c in live.candidates if c.score >= 50 and c.name in jobs and not never_touch(c.name)]
         return [{"tool": "jenkins.stop_build", "tier": "T1", "job": job, "args": {"job": job, "service": owner, "running": "yes", **({"also": "||".join(also[job])} if also.get(job) else {})}} for job, owner in dict(targets).items()]
 
-    def _settle_targets(self, named: list[Target], jobs: list[str], intent: str) -> list[tuple[str, str]]:
+    def _claude_reads(self, slots: Slots, jobs: list[str], ruled: Resolution, several: bool = True) -> Resolution:
+        from app.decide.pipeline_pick import choose
+
+        return choose(self.model, self.memory, slots, jobs, self.registry, self.providers, ruled, self.slots.question, several)
+
+    def _settle_targets(self, named: list[Target], jobs: list[str], intent: str, read_scripts: bool = True) -> list[tuple[str, str]]:
         """One pipeline for each target the order names. When any of them is unsure, one card lists them all, with
         the sure ones already ticked."""
         from app.decide.memory import apply as remember
 
-        found = [(t, remember(self.memory, resolve_job(t.slots, jobs, self.registry), t.slots.question)) for t in named]
+        ruled = [resolve_job(t.slots, jobs, self.registry) for t in named]
+        if read_scripts and self.model is not None:
+            # One question for each target, at the same time. The progress lines need this call's context.
+            with ThreadPoolExecutor(max_workers=min(4, len(named))) as pool:
+                asked = [pool.submit(copy_context().run, self._claude_reads, t.slots, jobs, res, False) for t, res in zip(named, ruled)]
+                ruled = [future.result() for future in asked]
+        found = [(t, remember(self.memory, res, t.slots.question)) for t, res in zip(named, ruled)]
         if all(res.certain for _, res in found):
             self.resolutions += [res for _, res in found]
             return [(res.chosen.name, _owner(self.registry, res.chosen.name, self.registry.services.get(t.slots.service), res.chosen.extra)) for t, res in found]  # type: ignore[union-attr]

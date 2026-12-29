@@ -63,13 +63,11 @@ CODE_FILES = [
     "Devops-Agent-Backend/scripts/gold_single.sh",
     "Devops-Agent-Backend/scripts/release_branch.sh",
     "Devops-Agent-Backend/scripts/azure-release.sh",
-    "Devops-Agent-Ui/README.md",
-    "Devops-Agent-Ui/AGENTS.md",
-    "Devops-Agent-Ui/lib/service-catalog.ts",
-    "Devops-Agent-Ui/lib/standards.ts",
-    "Devops-Agent-Ui/lib/engine/runtime.ts",
-    "Devops-Agent-Ui/lib/health-classify.ts",
-    "Devops-Agent-Ui/lib/connectors/live.ts",
+    "Devops-Agent-Backend/engine/lib/service-catalog.ts",
+    "Devops-Agent-Backend/engine/lib/standards.ts",
+    "Devops-Agent-Backend/engine/lib/engine/runtime.ts",
+    "Devops-Agent-Backend/engine/lib/health-classify.ts",
+    "Devops-Agent-Backend/engine/lib/connectors/live.ts",
     "Devops-Sub-Agent/README.md",
 ]
 # What each file is for. The title travels with every chunk, so an answer can tell what the console really runs
@@ -80,8 +78,8 @@ CODE_ROLES = {
     "Devops-Agent-Backend/app/agentic/watch.py": "LIVE post-deploy watch rules (when errors count as a regression)",
     "Devops-Agent-Backend/app/agentic/triggers.py": "LIVE proactive triggers: alerts and failed builds open investigations",
     "Devops-Agent-Backend/app/agentic/learning.py": "LIVE lessons from past runs, per incident type",
-    "Devops-Agent-Ui/lib/engine/runtime.ts": "LIVE executor: the console plans, approves and runs every chat step here",
-    "Devops-Agent-Ui/lib/connectors/live.ts": "LIVE connectors: how the console calls Jenkins, ACR, Grafana and VMs",
+    "Devops-Agent-Backend/engine/lib/engine/runtime.ts": "LIVE executor: the console plans, approves and runs every chat step here",
+    "Devops-Agent-Backend/engine/lib/connectors/live.ts": "LIVE connectors: how the console calls Jenkins, ACR, Grafana and VMs",
     "Devops-Agent-Backend/app/agents/release/graphs.py": "Backend reference release engine (FastAPI Runtime); console chats do not run these plans",
     "Devops-Agent-Backend/scripts/gold_single.sh": "Script used only by the backend reference engine's single_service_release",
     "Devops-Agent-Backend/scripts/azure-release.sh": "Template of the script the full production release runs on sprouts-test-db in ~/release; the server has the real one",
@@ -91,10 +89,10 @@ CODE_ROLES = {
 }
 # Functions worth their own chunk, so retrieval finds the exact code that builds a flow.
 CODE_FOCUS = [
-    ("Devops-Agent-Ui/lib/engine/runtime.ts", "function releaseParameterSteps", "LIVE release steps: what the console runs for patch, single-service and full production releases"),
-    ("Devops-Agent-Ui/lib/engine/runtime.ts", "async function fullReleaseSteps", "LIVE full production release: next release number, the two release scripts, then every production pipeline with GOLD"),
-    ("Devops-Agent-Ui/lib/engine/runtime.ts", "const RELEASE_WORKFLOWS", "LIVE release dispatch: which workflows use the console's fixed release steps"),
-    ("Devops-Agent-Ui/lib/connectors/live.ts", "async function writeReleaseParameters", "LIVE jenkins.set_tag: how the console writes TAG and BRANCH on a Jenkins job"),
+    ("Devops-Agent-Backend/engine/lib/engine/runtime.ts", "function releaseParameterSteps", "LIVE release steps: what the console runs for patch, single-service and full production releases"),
+    ("Devops-Agent-Backend/engine/lib/engine/runtime.ts", "async function fullReleaseSteps", "LIVE full production release: next release number, the two release scripts, then every production pipeline with GOLD"),
+    ("Devops-Agent-Backend/engine/lib/engine/runtime.ts", "const RELEASE_WORKFLOWS", "LIVE release dispatch: which workflows use the console's fixed release steps"),
+    ("Devops-Agent-Backend/engine/lib/connectors/live.ts", "async function writeReleaseParameters", "LIVE jenkins.set_tag: how the console writes TAG and BRANCH on a Jenkins job"),
     ("Devops-Agent-Backend/app/agents/release/graphs.py", "def _single", "Backend reference engine single_service_release: pins the :latest digest and retags it GOLD"),
 ]
 

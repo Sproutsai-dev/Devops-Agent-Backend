@@ -1,0 +1,27 @@
+#!/usr/bin/env node
+// Fake Azure CLI for tests/single-service-release.mjs. Reads FAKE_ACR_STATE (JSON) and answers the few acr calls the release uses.
+const fs = require("node:fs");
+const file = process.env.FAKE_ACR_STATE;
+const state = JSON.parse(fs.readFileSync(file, "utf8"));
+const args = process.argv.slice(2);
+const opt = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : ""; };
+const out = (v) => { process.stdout.write(JSON.stringify(v)); process.exit(0); };
+if (args[0] === "acr" && args[1] === "manifest" && args[2] === "list-metadata") {
+  out(state.manifests.map((m) => ({ digest: m.digest, tags: Object.entries(state.tags).filter(([, d]) => d === m.digest).map(([t]) => t), createdTime: m.created, lastUpdateTime: m.updated || m.created })));
+}
+if (args[0] === "acr" && args[1] === "repository" && args[2] === "show-tags") {
+  out(Object.keys(state.tags).filter((tag) => !(state.missing || []).includes(`${opt("--repository")}:${tag}`)));
+}
+if (args[0] === "acr" && args[1] === "repository" && args[2] === "show") {
+  const tag = opt("--image").split(":").pop();
+  const digest = (state.missing || []).includes(opt("--image")) ? "" : state.tags[tag];
+  if (!digest) { process.stderr.write("not found"); process.exit(1); }
+  out({ digest, lastUpdateTime: state.manifests.find((m) => m.digest === digest)?.created || "" });
+}
+if (args[0] === "acr" && args[1] === "import") {
+  const digest = opt("--source").split("@").pop();
+  state.tags[opt("--image").split(":").pop()] = digest;
+  fs.writeFileSync(file, JSON.stringify(state));
+  out({});
+}
+process.stderr.write("unsupported " + args.join(" ")); process.exit(2);

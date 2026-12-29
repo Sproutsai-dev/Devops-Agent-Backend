@@ -1,6 +1,6 @@
 """End-to-end check of the agentic layer: the real console runtime against this backend, whose agent loop reads from
 a simulated console (error counts, health, image digests). Nothing reaches a server, Jenkins, Azure or AWS.
-Starts a backend on 127.0.0.1:8849 (memory store, no .env read), runs Devops-Agent-Ui/tests/agentic.mjs against it,
+Starts a backend on 127.0.0.1:8849 (memory store, no .env read), runs engine/tests/agentic.mjs against it,
 and stops it. Run: .venv/bin/python scripts/e2e_agentic.py"""
 import os
 import subprocess
@@ -115,10 +115,10 @@ def main():
             break
         except Exception:
             time.sleep(0.2)
-    ui = os.path.join(os.path.dirname(ROOT), "Devops-Agent-Ui")
+    engine = os.path.join(ROOT, "engine")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("MONGO", "AZURE_", "AWS_", "JENKINS", "OPS_INTERNAL"))}
     env["OPS_AGENT_API_URL"] = f"http://127.0.0.1:{PORT}"
-    code = subprocess.call(["node", "--no-warnings", "--import", "./tests/support/resolve-ts.mjs", "tests/agentic.mjs"], cwd=ui, env=env, timeout=600)
+    code = subprocess.call(["node", "--no-warnings", "--import", "./tests/support/resolve-ts.mjs", "tests/agentic.mjs"], cwd=engine, env=env, timeout=600)
     server.should_exit = True
     thread.join(timeout=10)
     sys.exit(code)

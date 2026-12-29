@@ -1,0 +1,62 @@
+{
+ "azure-release.sh": [
+  {
+   "find": "# Remove argument check if using hard-coded tag\nRELEASE_TAG=\"release-0.01.28\"\n",
+   "replace": "# The release is the first argument, e.g. release/0.01.29. An image tag cannot hold a slash.\nif [[ ! \"$1\" =~ ^release/[0-9]+\\.[0-9]+\\.[0-9]+$ ]]; then\n    echo \"Usage: $0 release/X.YY.ZZ\" >&2\n    exit 1\nfi\nRELEASE_TAG=\"release-${1#release/}\"\nFAILED=()\n"
+  },
+  {
+   "find": "    # Pull the latest image\n    docker pull \"$ACR_LOGIN_SERVER/$repo:latest\"\n\n    # Tag locally as GOLD and release\n    docker tag \"$ACR_LOGIN_SERVER/$repo:latest\" \"$ACR_LOGIN_SERVER/$repo:GOLD\"\n    docker tag \"$ACR_LOGIN_SERVER/$repo:latest\" \"$ACR_LOGIN_SERVER/$repo:${RELEASE_TAG}\"\n\n    # Push the new tags\n    docker push \"$ACR_LOGIN_SERVER/$repo:GOLD\"\n    docker push \"$ACR_LOGIN_SERVER/$repo:${RELEASE_TAG}\"\n",
+   "replace": "    # Tag locally as GOLD and release, then push the new tags\n    if ! { docker tag \"$ACR_LOGIN_SERVER/$repo:latest\" \"$ACR_LOGIN_SERVER/$repo:GOLD\" \\\n        && docker tag \"$ACR_LOGIN_SERVER/$repo:latest\" \"$ACR_LOGIN_SERVER/$repo:${RELEASE_TAG}\" \\\n        && docker push \"$ACR_LOGIN_SERVER/$repo:${RELEASE_TAG}\" \\\n        && docker push \"$ACR_LOGIN_SERVER/$repo:GOLD\"; }; then\n        echo \"Failed to tag or push $repo\"\n        FAILED+=(\"$repo\")\n        return 1\n    fi\n"
+  },
+  {
+   "find": "${RELEASE_TAG#release-}",
+   "replace": "${RELEASE_TAG}"
+  },
+  {
+   "find": "for image in \"${IMAGES[@]}\"; do\n    process_image \"$image\"\ndone\n",
+   "replace": "# Pull every latest image before any tag moves\nfor image in \"${IMAGES[@]}\"; do\n    docker pull \"$ACR_LOGIN_SERVER/$image:latest\" || FAILED+=(\"$image\")\ndone\nif [ ${#FAILED[@]} -gt 0 ]; then\n    echo \"Failed to pull: ${FAILED[*]}. Nothing was tagged.\" >&2\n    exit 1\nfi\n\nfor image in \"${IMAGES[@]}\"; do\n    process_image \"$image\"\ndone\n"
+  },
+  {
+   "find": "echo \"📄 Release JSON written to $RELEASE_FILE\"\n",
+   "replace": "echo \"📄 Release JSON written to $RELEASE_FILE\"\n\nif [ ${#FAILED[@]} -gt 0 ]; then\n    echo \"These images failed: ${FAILED[*]}\" >&2\n    exit 1\nfi\n"
+  }
+ ],
+ "release_branch.sh": [
+  {
+   "find": "RELEASE_BRANCH=\"release/0.01.28\"\n",
+   "replace": "# The release is the first argument, e.g. release/0.01.29\nif [[ ! \"$1\" =~ ^release/[0-9]+\\.[0-9]+\\.[0-9]+$ ]]; then\n    echo \"Usage: $0 release/X.YY.ZZ\" >&2\n    exit 1\nfi\nRELEASE_BRANCH=\"$1\"\nFAILED=()\n"
+  },
+  {
+   "find": "git@github.com/sproutsai-engg",
+   "replace": "git@github.com:sproutsai-engg"
+  },
+  {
+   "find": "# Create the workspace directory\n",
+   "replace": "# Create an empty workspace directory\nrm -rf \"$WORKSPACE_DIR\"\n"
+  },
+  {
+   "find": "    # Clone the repository\n",
+   "replace": "    # A rerun finds the branches it already made\n    if git ls-remote --exit-code --heads \"$REPO\" \"$RELEASE_BRANCH\" >/dev/null; then\n        echo \"$RELEASE_BRANCH already exists in $REPO.\"\n        continue\n    fi\n\n    # Clone the repository\n"
+  },
+  {
+   "find": "        echo \"Failed to clone $REPO. Skipping.\"\n",
+   "replace": "        echo \"Failed to clone $REPO. Skipping.\"\n        FAILED+=(\"$REPO\")\n"
+  },
+  {
+   "find": "        echo \"Failed to checkout $BASE_BRANCH in $REPO. Skipping.\"\n",
+   "replace": "        echo \"Failed to checkout $BASE_BRANCH in $REPO. Skipping.\"\n        FAILED+=(\"$REPO\")\n"
+  },
+  {
+   "find": "        echo \"Failed to create branch $RELEASE_BRANCH in $REPO. Skipping.\"\n",
+   "replace": "        echo \"Failed to create branch $RELEASE_BRANCH in $REPO. Skipping.\"\n        FAILED+=(\"$REPO\")\n"
+  },
+  {
+   "find": "        echo \"Failed to push branch $RELEASE_BRANCH to $REPO.\"\n",
+   "replace": "        echo \"Failed to push branch $RELEASE_BRANCH to $REPO.\"\n        FAILED+=(\"$REPO\")\n"
+  },
+  {
+   "find": "echo \"Branch creation process completed.\"\n",
+   "replace": "echo \"Branch creation process completed.\"\n\nif [ ${#FAILED[@]} -gt 0 ]; then\n    echo \"These repositories failed: ${FAILED[*]}\" >&2\n    exit 1\nfi\n"
+  }
+ ]
+}

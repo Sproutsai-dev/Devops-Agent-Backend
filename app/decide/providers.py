@@ -312,20 +312,23 @@ def _live_services() -> list[dict[str, Any]]:
     url = _secret("PROMETHEUS_URL").rstrip("/")
     if not url:
         raise RuntimeError("Prometheus is not connected")
-    query = 'max by (name, instance) (container_last_seen{name!="",name!="/",name!="POD"})'
+    query = 'max by (name, instance, image) (container_last_seen{name!="",name!="/",name!="POD"})'
     with httpx.Client(timeout=TIMEOUT) as client:
         res = client.get(f"{url}/api/v1/query", params={"query": query})
         res.raise_for_status()
         rows = ((res.json() or {}).get("data") or {}).get("result") or []
         logged = _loki_containers(client)
     hosts: dict[str, set[str]] = {}
+    images: dict[str, str] = {}
     for row in rows:
         metric = row.get("metric") or {}
         name, instance = str(metric.get("name") or ""), str(metric.get("instance") or "")
         if not _CONTAINER_NAME.match(name) or name in _SKIP_CONTAINERS:
             continue
         hosts.setdefault(name, set()).add(instance)
-    return [{"name": name, "hosts": sorted(h for h in found if h), "logs": name in logged} for name, found in sorted(hosts.items())]
+        if metric.get("image"):
+            images[name] = str(metric["image"])
+    return [{"name": name, "hosts": sorted(h for h in found if h), "logs": name in logged, **({"image": images[name]} if name in images else {})} for name, found in sorted(hosts.items())]
 
 
 def _machines() -> list[dict[str, Any]]:

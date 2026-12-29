@@ -2,6 +2,10 @@
 
 FastAPI backend for the operations console: release graphs, operations graphs, policy engine, live Jenkins / Azure / Prometheus / Grafana / GitHub connectors, Key Vault, and the hosted LLM gateway.
 
+Two processes run here. FastAPI (`app/`) holds the data, decisions, mail and Key Vault. The engine (`engine/`, TypeScript) runs chats, releases and every connector. FastAPI starts the engine, keeps it running and passes it the calls of the frontend, the SDLC agent and the sub-agents, so port 8847 is the only address.
+
+Every password, token and service address is here. People sign in with `POST /api/v1/login` and send the JWT they get as `Authorization: Bearer`.
+
 This repo is the **backend**. Clone it next to `Devops-Agent-Ui` and point the UI at this process.
 
 ## Clone locally
@@ -20,6 +24,7 @@ cd Devops-Agent-Backend
 python3 -m pip install -e ".[dev]"
 python3 -m pytest -q
 docker compose up -d mongo redis
+(cd engine && npm ci && npm run build)   # Node.js 22 or newer; again after a change in engine/
 uvicorn app.main:app --host 127.0.0.1 --port 8847
 ```
 
@@ -37,4 +42,6 @@ OPS_AGENT_API_URL=http://127.0.0.1:8847
 
 Live probes use the URLs in `.env` (or Key Vault). `MOCK_CONNECTORS=true` is for pytest only.
 
-Header `x-ops-role: member|admin` selects the role when `AUTH_MODE=dev`.
+The `x-ops-*` headers are for the engine only and need `OPS_INTERNAL_TOKEN`.
+
+Tests: `python3 -m pytest -q`, `cd engine && npm test`, and the whole system with `python3 scripts/e2e_console.py`.

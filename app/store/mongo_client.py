@@ -180,6 +180,7 @@ CONSOLE_COLLECTIONS = {
     "emails",
     "approval_tokens",
     "reports",
+    "deployments",
 }
 
 

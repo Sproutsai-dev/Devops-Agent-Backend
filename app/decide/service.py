@@ -200,7 +200,7 @@ class DecisionService:
         planner_kind, note = "rules", ""
         if not self._claude_plans(slots):
             doing("Matching the pipelines, tags and servers for this order", 30)
-            outcome = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store).plan()
+            outcome = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store, model=self.model()).plan()
             if outcome.kind == "reply" and _DEAD_END.search(outcome.reply or "") and self.model() is not None:
                 # The rules found no target or job ("could not find a service", "no job fits"). Claude answers
                 # instead, with the registry and live inventory in context, so an order never ends in a dead end.
@@ -273,7 +273,7 @@ class DecisionService:
             else:
                 planner_kind, note = "rules_fallback", "no planning model is configured"
             if outcome is None:
-                outcome = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store).plan()
+                outcome = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store, model=self.model()).plan()
                 if (
                     self.model() is not None
                     and "did not answer" in (note or "")
@@ -315,7 +315,7 @@ class DecisionService:
                 # Claude read an order to deploy or release through Jenkins. Jobs, tags and the never-touch list come
                 # from the rules planner, exactly as for a sentence that took the fast path.
                 slots.intent, slots.intent_confidence = outcome.intent, 100
-                ruled = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store).plan()
+                ruled = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store, model=self.model()).plan()
                 planner_kind, note = "claude+rules", f"Claude read a Jenkins {outcome.intent}; jobs and tags come from the rules"
                 outcome = ruled
             else:
@@ -471,6 +471,16 @@ class DecisionService:
         self.graph.invoke(Command(resume=answer), config_for(decision["id"]))
         answered = list(decision.get("answers") or []) + [{"choice_id": choice_id, "kind": choice.get("kind"), "option": name, "by": principal.get("user_id", ""), "at": now_iso()}]
         return self._finish(decision["id"], chat_id, decision.get("question", ""), principal, decision.get("client_turn_id", ""), created=False, answers=answered, requested_by=decision.get("requested_by"))
+
+    def hold_for_approval(self, decision_id: str) -> dict[str, Any]:
+        """A deploy ordered by another agent: staging starts at once, and any other pipeline waits for an admin."""
+        from app.decide.jenkins import env_of
+
+        decision = self.get(decision_id) or {}
+        outside = [s for s in decision.get("steps") or [] if s.get("job") and env_of(str(s["job"])) not in {"dev", "staging"}]
+        if not outside or decision.get("requester_role") == "member" or decision.get("status") not in {"planned", "needs_review"}:
+            return decision
+        return self.store.put(DECISIONS, decision_id, {**_strip(decision), "requester_role": "member", "needs_approval": True})
 
     def cancel_choice(self, chat_id: str, choice_id: str, principal: dict[str, Any]) -> dict[str, Any]:
         found = self.store.find(DECISIONS, {"chat_id": chat_id, "choice.choice_id": choice_id}, limit=1)

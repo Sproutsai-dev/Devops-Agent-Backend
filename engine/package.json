@@ -1,0 +1,22 @@
+{
+  "name": "sprouts-ops-engine",
+  "version": "0.1.0",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "esbuild server.ts --bundle --platform=node --target=node22 --format=esm --sourcemap --outfile=dist/server.mjs --external:cpu-features --external:*.node --banner:js=\"import{createRequire}from'node:module';import{fileURLToPath as __f}from'node:url';import{dirname as __d}from'node:path';const require=createRequire(import.meta.url),__filename=__f(import.meta.url),__dirname=__d(__filename);\"",
+    "test": "node tests/run.mjs"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "ssh2": "^1.17.0",
+    "unpdf": "^3.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/ssh2": "^1.15.6",
+    "esbuild": "^0.25.0",
+    "typescript": "^5"
+  }
+}

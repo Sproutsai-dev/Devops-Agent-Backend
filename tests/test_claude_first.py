@@ -8,6 +8,7 @@ import pytest
 from app.decide.claude_planner import Arg, Cite, PlanOut, Step
 from app.decide.explain import asks_to_run, explain_only
 from app.decide.knowledge import chunk, redact, refresh, retrieve, save_chunks, sources_summary
+from app.decide.pipeline_pick import PipelinePick
 from app.decide.store import MemoryDocStore
 
 from tests.test_claude_planner import ADMIN, FakeModel, make  # noqa: F401  (fixture)
@@ -83,9 +84,10 @@ def test_question_naming_no_known_service_is_still_answered(make):
 
 
 def test_explicit_deploy_keeps_the_fast_path(make):
-    model = FakeModel([])
+    model = FakeModel([PipelinePick(decision="pick", jobs=["software-stack-pipelines/SproutsFrontend-Dev-Deploy"], confidence=99, reason="its name")])
     d = make(model).decide("k5", "deploy sprouts frontend to staging", ADMIN)
-    assert model.calls == []
+    assert d["planner"] == "fast_path"  # Claude only picks the pipeline; it does not plan the order
+    assert "You choose the Jenkins pipeline" in str(model.calls[0][0].content)
 
 
 def test_release_question_without_run_verb_is_claudes(make):

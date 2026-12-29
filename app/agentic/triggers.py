@@ -216,7 +216,9 @@ def notify_console(event: dict[str, Any]) -> None:
         return
     import httpx
 
-    base = (os.environ.get("CONSOLE_INTERNAL_URL") or os.environ.get("CONSOLE_URL") or "http://127.0.0.1:3847").rstrip("/")
+    from app.engine_process import engine_url
+
+    base = engine_url()
     with httpx.Client(timeout=10) as client:
         client.post(f"{base}/api/v1/internal/agent-event", headers={"x-ops-token": token, "content-type": "application/json"}, content=json.dumps(event))
 

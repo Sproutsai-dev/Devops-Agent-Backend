@@ -17,6 +17,7 @@ from typing import Any, Optional
 import httpx
 
 from app.decide.providers import Providers
+from app.engine_process import engine_url
 from app.registry.schema import ServiceRegistry
 
 SNAPSHOT_SECONDS = 90.0
@@ -29,7 +30,7 @@ def _read_console() -> Optional[dict[str, Any]]:
     token = os.environ.get("OPS_INTERNAL_TOKEN", "")
     if not token:
         return None
-    base = (os.environ.get("CONSOLE_INTERNAL_URL") or os.environ.get("CONSOLE_URL") or "http://127.0.0.1:3847").rstrip("/")
+    base = engine_url()
     try:
         with httpx.Client(timeout=25.0) as client:
             res = client.get(f"{base}/api/v1/internal/snapshot", headers={"x-ops-token": token})

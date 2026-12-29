@@ -1,6 +1,6 @@
 """End-to-end check of the release monitor: the real console runtime against this backend, with a fake Jenkins,
 registry and server. Nothing real is reached. Starts a backend on 127.0.0.1:8849 (memory store, no .env read), runs
-Devops-Agent-Ui/tests/release-e2e.mjs against it, and stops it. Needs node and bash.
+engine/tests/release-e2e.mjs against it, and stops it. Needs node and bash.
 Run: .venv/bin/python scripts/e2e_release_monitor.py"""
 import json
 import os
@@ -81,11 +81,11 @@ def main():
             break
         except Exception:
             time.sleep(0.2)
-    ui = os.path.join(os.path.dirname(ROOT), "Devops-Agent-Ui")
+    engine = os.path.join(ROOT, "engine")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("MONGO", "AZURE_", "AWS_", "JENKINS", "OPS_INTERNAL"))}
     env |= {"MAIL_LOG": log, "TEAM_ALERT_EMAIL": "team@example.dev", "ADMIN_NOTIFY_EMAIL": "admin-notify@example.dev"}
     env["OPS_AGENT_API_URL"] = f"http://127.0.0.1:{PORT}"
-    code = subprocess.call(["node", "--no-warnings", "--import", "./tests/support/resolve-ts.mjs", "tests/release-e2e.mjs"], cwd=ui, env=env, timeout=600)
+    code = subprocess.call(["node", "--no-warnings", "--import", "./tests/support/resolve-ts.mjs", "tests/release-e2e.mjs"], cwd=engine, env=env, timeout=600)
     server.should_exit = True
     thread.join(timeout=10)
     sys.exit(code)

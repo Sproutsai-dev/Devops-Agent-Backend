@@ -32,9 +32,10 @@ pipeline {
         COMPOSE_CONTAINER = 'sprouts-ops-devops-api-1'
         DEPLOY_DIR       = '/opt/devops-agent'
         DOCKER_NETWORK   = 'devops-agent'
-        HEALTH_URL       = 'http://127.0.0.1:8847/health'
+        HEALTH_URL       = 'http://127.0.0.1:8847/ready'
         CONTAINER_PORT   = '8847'
-        API_MEMORY       = '2g'
+        // The API and its engine (chats, releases, connectors) run in this one container.
+        API_MEMORY       = '4g'
 
         // Same staging host and key path as the existing sprouts backend pipeline.
         SSH_KEY          = '/home/azureuser/test-app-server.pem'
@@ -44,7 +45,7 @@ pipeline {
         IMAGE_TAG        = 'latest'
         DEPLOY_ENV       = 'staging'
 
-        // Public console URL. Create this DNS name and point it at the staging server.
+        // Every setting, address and secret of the DevOps agent is in this pipeline. The frontend has only the address of this API.
         OPS_ENV_FILE     = ''
         AUTH_MODE        = 'dev'
         MOCK_CONNECTORS  = 'false'
@@ -54,7 +55,8 @@ pipeline {
         APP_PUBLIC_URL   = 'https://devops.sproutsai.com'
         CONSOLE_URL      = 'https://devops.sproutsai.com'
         API_PUBLIC_URL   = 'https://devops-api.sproutsai.com'
-        CONSOLE_INTERNAL_URL = 'http://devops-ui:3847'
+        // This API's own address inside its container.
+        OPS_AGENT_API_URL = 'http://127.0.0.1:8847'
         MONGO_URI        = ''
         MONGO_DB         = 'ops_agent'
         REDIS_URL        = 'redis://host.docker.internal:6379/0'
@@ -71,7 +73,8 @@ pipeline {
         LLM_BEDROCK_REGION = 'ap-southeast-2'
         LLM_ALLOW_FALLBACK = ''
         JENKINS_URL      = 'https://jenkins.aiflow.net.in'
-        JENKINS_USER     = 'sandeep'
+        // The one Jenkins account of the agent. JENKINS_ADMIN_TOKEN below is this user's API token.
+        JENKINS_USER     = 'niraj'
         PROMETHEUS_URL   = 'https://prometheus.aiflow.net.in'
         PROMETHEUS_USER  = ''
         PROMETHEUS_PASSWORD = ''
@@ -111,6 +114,14 @@ pipeline {
         AGENT_WATCH_CONSECUTIVE = '2'
         AGENT_WATCH_MAX_ERRORS = '50'
         RELEASE_AUTO_ROLLBACK = 'on'
+        TEAM_ALERT_EMAIL = 'dev@sproutsai.dev'
+        RELEASE_MONITOR_SECONDS = '120'
+        FIX_AGENT_URL    = ''
+        FIX_AGENT_TOKEN  = ''
+        // The deploy API for the SDLC agent. approval: its production deploys wait for an admin. direct: they start at once.
+        SDLC_PROD_DEPLOYS = 'approval'
+        DECIDE_MODE      = 'on'
+        FOLLOWUP_MODE    = 'auto'
     }
 
     stages {
@@ -173,7 +184,8 @@ python3 -m venv .ci-venv
 . .ci-venv/bin/activate
 pip install --no-cache-dir '.[dev]'
 
-pytest -q
+# A clean environment: the tests must not see the addresses and secrets of this pipeline.
+env -i PATH="$PATH" HOME="$HOME" pytest -q
 '''
             }
         }
@@ -315,7 +327,7 @@ echo "Image pulled successfully."
         // ==================================================
         // 6. RUN BACKEND CONTAINER
         // Every runtime variable is defined in this Jenkinsfile.
-        // Secrets are bound here from Jenkins credentials and sent to the container.
+        // Secret values are bound from Jenkins credentials. They are not written in this file.
         // The server .env files are not read.
         // ==================================================
 
@@ -328,14 +340,16 @@ echo "Image pulled successfully."
                     string(credentialsId: 'AZURE_CLIENT_SECRET', variable: 'AZURE_CLIENT_SECRET'),
                     string(credentialsId: 'AWS_ACCESS_KEY_ID', variable: 'AWS_ACCESS_KEY_ID'),
                     string(credentialsId: 'AWS_SECRET_ACCESS_KEY', variable: 'AWS_SECRET_ACCESS_KEY'),
-                    string(credentialsId: 'GITHUB_TOKEN', variable: 'GITHUB_TOKEN'),
                     string(credentialsId: 'AWS_BEARER_TOKEN_BEDROCK', variable: 'AWS_BEARER_TOKEN_BEDROCK'),
+                    string(credentialsId: 'GITHUB_TOKEN', variable: 'GITHUB_TOKEN'),
                     string(credentialsId: 'JENKINS_ADMIN_TOKEN', variable: 'JENKINS_ADMIN_TOKEN'),
                     string(credentialsId: 'GRAFANA_METRICS_PASSWORD', variable: 'GRAFANA_METRICS_PASSWORD'),
                     string(credentialsId: 'GRAFANA_LOGS_PASSWORD', variable: 'GRAFANA_LOGS_PASSWORD'),
                     string(credentialsId: 'WINDOWS_SSH_PASSWORD', variable: 'WINDOWS_SSH_PASSWORD'),
                     string(credentialsId: 'OPS_INTERNAL_TOKEN', variable: 'OPS_INTERNAL_TOKEN'),
-                    string(credentialsId: 'OPS_WEBHOOK_TOKEN', variable: 'OPS_WEBHOOK_TOKEN')
+                    string(credentialsId: 'OPS_WEBHOOK_TOKEN', variable: 'OPS_WEBHOOK_TOKEN'),
+                    string(credentialsId: 'OPS_JWT_SECRET', variable: 'OPS_JWT_SECRET'),
+                    string(credentialsId: 'SDLC_AGENT_TOKEN', variable: 'SDLC_AGENT_TOKEN')
                 ]) {
 
                     sh '''#!/bin/bash
@@ -349,7 +363,7 @@ import os
 
 keys = [
     "OPS_ENV_FILE", "AUTH_MODE", "MOCK_CONNECTORS", "SHADOW_MODE", "LLM_MODE", "OPS_ENV",
-    "APP_PUBLIC_URL", "CONSOLE_URL", "CONSOLE_INTERNAL_URL", "MONGO_URI", "MONGO_DB", "REDIS_URL",
+    "APP_PUBLIC_URL", "CONSOLE_URL", "API_PUBLIC_URL", "OPS_AGENT_API_URL", "MONGO_URI", "MONGO_DB", "REDIS_URL",
     "REQUIRE_MONGO", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_TENANT_ID",
     "AZURE_KEY_VAULT_URL", "AZURE_SUBSCRIPTION_ID", "AZURE_ACR_NAME", "AZURE_KEYFILE_PATH",
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
@@ -366,7 +380,8 @@ keys = [
     "AGENT_POLL_SECONDS", "AGENT_TRIGGER_COOLDOWN_MINUTES", "AGENT_TRIGGER_MIN_SEVERITY",
     "AGENT_WATCH_MINUTES", "AGENT_WATCH_INTERVAL_SECONDS", "AGENT_WATCH_FACTOR",
     "AGENT_WATCH_MIN_DELTA", "AGENT_WATCH_CONSECUTIVE", "AGENT_WATCH_MAX_ERRORS",
-    "RELEASE_AUTO_ROLLBACK",
+    "RELEASE_AUTO_ROLLBACK", "OPS_JWT_SECRET", "SDLC_AGENT_TOKEN", "SDLC_PROD_DEPLOYS",
+    "TEAM_ALERT_EMAIL", "RELEASE_MONITOR_SECONDS", "FIX_AGENT_URL", "FIX_AGENT_TOKEN", "DECIDE_MODE", "FOLLOWUP_MODE",
 ]
 lines = [f"{key}={os.environ.get(key, '')}" for key in keys]
 print(base64.b64encode("\n".join(lines).encode()).decode())
@@ -444,6 +459,7 @@ printf '%s' "$ENV_B64" | base64 -d > "$ENV_FILE"
 echo "Starting backend container from Jenkins variables..."
 
 docker run -d \
+    --init \
     --name "$CONTAINER_NAME" \
     --network "$DOCKER_NETWORK" \
     --network-alias devops-api \
@@ -453,8 +469,7 @@ docker run -d \
     --add-host=host.docker.internal:host-gateway \
     -p "127.0.0.1:${CONTAINER_PORT}:${CONTAINER_PORT}" \
     -v "$DEPLOY_DIR/Devops-Agent-Backend/config:/srv/Devops-Agent-Backend/config:ro" \
-    -v "$DEPLOY_DIR/Devops-Agent-Ui/lib:/srv/Devops-Agent-Ui/lib:ro" \
-    -v "$DEPLOY_DIR/Devops-Agent-Ui/README.md:/srv/Devops-Agent-Ui/README.md:ro" \
+    -v "$DEPLOY_DIR/Devops-Sub-Agent:/srv/Devops-Sub-Agent:ro" \
     -v "$CREDS_DIR:$CREDS_DIR:ro" \
     -v "$AZURE_KEYFILE_PATH:$AZURE_KEYFILE_PATH:ro" \
     -v /var/run/tailscale:/var/run/tailscale:ro \

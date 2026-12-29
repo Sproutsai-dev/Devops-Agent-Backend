@@ -54,7 +54,7 @@ def probe_connector(cid: str) -> dict[str, Any]:
         if cid == "jenkins":
             url, user, token = _jenkins_auth()
             if not url or not token:
-                return {"ok": False, "status": "disconnected", "detail": "Set JENKINS_URL and JENKINS_ADMIN_TOKEN in Key Vault."}
+                return {"ok": False, "status": "disconnected", "detail": "Set JENKINS_URL, JENKINS_USER and JENKINS_ADMIN_TOKEN, and check that Jenkins accepts the token."}
             with httpx.Client(timeout=TIMEOUT) as client:
                 res = client.get(f"{url}/api/json?tree=jobs[name]", headers={**_basic(user, token)})
             if res.status_code >= 400:
@@ -212,22 +212,19 @@ def _jenkins_accepts(url: str, user: str, secret: str) -> str:
 
 
 def _jenkins_auth() -> tuple[str, str, str]:
-    """API token first, then the staging token, then the password. A rejected secret is not cached. The secret is not logged."""
+    """The one Jenkins account: JENKINS_USER and its API token, from the environment only, so another account in Key Vault is never used. The token is not logged."""
     global _jenkins_session
     url = _secret("JENKINS_URL").rstrip("/")
-    user = _secret("JENKINS_USER") or "admin"
+    user = (os.environ.get("JENKINS_USER") or "").strip()
+    token = (os.environ.get("JENKINS_ADMIN_TOKEN") or "").strip()
+    if not url or not user or not token:
+        return url, user, ""
     now = time.time()
-    if _jenkins_session and now - _jenkins_session[0] < 60 and _jenkins_session[1] == url and _jenkins_session[3]:
-        return _jenkins_session[1], _jenkins_session[2], _jenkins_session[3]
-    secrets: list[str] = []
-    for name in ("JENKINS_ADMIN_TOKEN", "JENKINS_STAGING_TOKEN", "JENKINS_PASSWORD"):
-        secret = _secret(name)
-        if secret and secret not in secrets:
-            secrets.append(secret)
-    for secret in secrets:
-        if _jenkins_accepts(url, user, secret) == "ok":
-            _jenkins_session = (now, url, user, secret)
-            return url, user, secret
+    if _jenkins_session and now - _jenkins_session[0] < 60 and _jenkins_session[1:] == (url, user, token):
+        return url, user, token
+    if _jenkins_accepts(url, user, token) == "ok":
+        _jenkins_session = (now, url, user, token)
+        return url, user, token
     return url, user, ""
 
 

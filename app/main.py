@@ -15,6 +15,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app import engine_process
+from app.api import gateway
 from app.api.security import check_csrf, client_ip
 from app.config import get_settings
 from app.connectors.live import live_health, make_world, probe_connector
@@ -116,7 +118,10 @@ async def lifespan(_app: FastAPI):
 
         close_interrupted_later()
         start_poller()
+    engine_process.start()
     yield
+    await engine_process.stop()
+    await gateway.close()
 
 
 app = FastAPI(title="SproutsAI DevOps and Operations Agent", version="0.1.0", lifespan=lifespan)
@@ -192,10 +197,13 @@ async def csrf_and_mask(request: Request, call_next):
     # Scanner paths never reach the app.
     if any(path == item or path.startswith(item + "/") for item in _PROBE):
         return JSONResponse({"detail": "not found"}, status_code=404)
+    if engine_process.wanted() and gateway.for_engine(request, settings.api_prefix):
+        # The engine checks the sign-in, cross-site writes and the number of sign-in attempts itself.
+        return _hardened(await gateway.forward(request))
     if not path.startswith("/webhooks/"):
         # One IP gets 120 API calls a minute. The health check is not counted.
         # The console server calls /internal many times for one page. Those are not browser traffic.
-        if path != "/health" and not path.startswith(f"{settings.api_prefix}/internal/"):
+        if path not in {"/health", "/ready"} and not path.startswith(f"{settings.api_prefix}/internal/"):
             now = time.time()
             ip = client_ip(request) or "unknown"
             recent = [stamp for stamp in _HITS.get(ip, []) if now - stamp < 60]
@@ -207,7 +215,10 @@ async def csrf_and_mask(request: Request, call_next):
             check_csrf(request)
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
-    response = await call_next(request)
+    return _hardened(await call_next(request))
+
+
+def _hardened(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["X-Frame-Options"] = "DENY"
@@ -218,6 +229,13 @@ async def csrf_and_mask(request: Request, call_next):
 @app.get("/health")
 def health():
     return {"ok": True}
+
+
+@app.get("/ready")
+async def ready():
+    """200 once the engine answers too. Deployments wait for this."""
+    up = await gateway.ready()
+    return JSONResponse({"ok": up, "engine": up}, status_code=200 if up else 503)
 
 
 class MessageIn(BaseModel):
@@ -579,7 +597,7 @@ def get_file(file_id: str, principal: Principal = Depends(current_principal)):
 
 
 DEFAULT_CONNECTORS = [
-    {"id": "jenkins", "name": "Jenkins", "type": "jenkins", "status": "disconnected", "note": "JENKINS_URL and JENKINS_ADMIN_TOKEN from Key Vault."},
+    {"id": "jenkins", "name": "Jenkins", "type": "jenkins", "status": "disconnected", "note": "JENKINS_URL, JENKINS_USER and JENKINS_ADMIN_TOKEN from the backend settings."},
     {"id": "prometheus", "name": "Prometheus", "type": "prometheus", "status": "disconnected", "note": "Live /api/v1/query against PROMETHEUS_URL."},
     {"id": "grafana", "name": "Grafana metrics", "type": "grafana", "status": "disconnected", "note": "GRAFANA_METRICS_URL."},
     {"id": "grafana_logs", "name": "Grafana logs", "type": "grafana_logs", "status": "disconnected", "unencrypted": True, "note": "Log lines from the Grafana logs datasource."},

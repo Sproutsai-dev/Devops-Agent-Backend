@@ -279,10 +279,11 @@ def test_a_direct_deploy_is_reviewed_without_a_planner_call(chat):
     model = TeamModel(plan_review=[AGREE])
     svc = chat(model)
     d = svc.decide("t5", "deploy sprouts backend prod", ADMIN)
-    assert d["kind"] == "choice" and model.prompts == []
+    assert d["kind"] == "choice" and {who for who, _ in model.prompts} == {"PipelinePick"}
+    model.prompts.clear()
     d = svc.choose("t5", d["choice"]["choice_id"], "o1", ADMIN)
     assert d["kind"] == "plan" and d["peer_review"]["verdict"] == "approve"
-    assert [who for who, _ in model.prompts] == ["plan_review"]
+    assert [who for who, _ in model.prompts if who != "PipelinePick"] == ["plan_review"]
 
 
 def test_reads_are_not_reviewed(chat):

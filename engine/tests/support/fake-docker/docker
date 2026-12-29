@@ -1,0 +1,31 @@
+#!/usr/bin/env node
+// Fake docker CLI for tests/release-e2e.mjs. Reads FAKE_DOCKER_STATE (JSON: containers and logs) and answers the reads the monitor uses.
+const fs = require("node:fs");
+const state = JSON.parse(fs.readFileSync(process.env.FAKE_DOCKER_STATE, "utf8"));
+const args = process.argv.slice(2);
+const format = args.includes("--format") ? args[args.indexOf("--format") + 1] : "";
+const last = args[args.length - 1];
+const render = (text, c) =>
+  text
+    .replace(/\{\{if \.State\.Health\}\}.*?\{\{end\}\}/, c.health || "")
+    .replace(/\{\{\.([A-Za-z.]+)\}\}/g, (_, key) => String({ Names: c.name, ID: c.id, Id: c.id, Image: format.includes(".Names") ? c.image : `img-${c.digest}`, "Config.Image": c.image, "State.Status": c.status, RestartCount: c.restarts || 0, "State.ExitCode": c.exitCode || 0, "State.OOMKilled": Boolean(c.oomKilled), "State.StartedAt": c.startedAt, "State.Error": "" }[key]));
+const print = (text) => process.stdout.write(`${text}\n`);
+if (args[0] === "ps") {
+  if (args[1] === "-q") process.exit(0);
+  for (const c of Object.values(state.containers)) print(render(format, c));
+} else if (args[0] === "image" && args[1] === "inspect") {
+  const c = Object.values(state.containers).find((item) => `img-${item.digest}` === last);
+  if (!c) process.exit(1);
+  print(`${c.image.replace(/:[^/:]+$/, "")}@${c.digest} `);
+} else if (args[0] === "inspect") {
+  const c = state.containers[last];
+  if (!c) process.exit(1);
+  print(render(format, c));
+} else if (args[0] === "logs") {
+  // Each entry may start with its own time; the others get the container's start time, as docker --timestamps prints it.
+  const at = state.containers[last]?.startedAt || new Date().toISOString();
+  print((state.logs[last] || "started").split("\n").map((line) => (/^\d{4}-\d{2}-\d{2}T/.test(line) ? line : `${at} ${line}`)).join("\n"));
+} else {
+  process.stderr.write(`unsupported ${args.join(" ")}`);
+  process.exit(2);
+}
