@@ -129,6 +129,40 @@ def main():
 
         check("a deploy asked in the console runs in Jenkins", deploy)
 
+        def share():
+            made = web.post("/api/v1/operators", json={"name": "Reader", "username": "reader", "email": "reader@example.com", "role": "member", "password": "reader-password"})
+            same(made.status_code, 200)
+            reader = httpx.Client(base_url=UI, timeout=90, trust_env=False)
+            same(reader.post("/api/v1/login", json={"username": "reader", "password": "reader-password"}).status_code, 200)
+            chat = web.get("/api/v1/chats").json()["chats"][0]["id"]
+            for method in ("POST", "DELETE"):
+                same(reader.request(method, f"/api/v1/chats/{chat}/share").status_code, 404)
+            made = web.post(f"/api/v1/chats/{chat}/share").json()["share"]
+            link = f"/api/v1/shared/{made['token']}"
+            same(httpx.get(f"{UI}{link}", trust_env=False).status_code, 401)
+            # The reader gets the chat by its link, and still not the chat or the run itself.
+            seen = reader.get(link).json()
+            same([item["role"] for item in seen["messages"]], ["user", "assistant"])
+            run = seen["runs"][0]
+            assert run["report"] and run["plan"]["steps"] and "hash" not in run["plan"] and "chat_id" not in seen, seen
+            same(reader.get(f"/api/v1/chats/{chat}").status_code, 403)
+            same(reader.get(f"/api/v1/runs/{run['run_id']}").status_code, 404)
+            # A later message needs a new share. The address stays the same. A secret in it is not shown.
+            database.messages.insert_one({"id": "msg-late", "chat_id": chat, "role": "user", "content": "use password=hunter2", "payload": {"file": {"name": "a.log", "text": "private"}}, "created_at": "2999-01-01"})
+            same(len(reader.get(link).json()["messages"]), 2)
+            same(web.post(f"/api/v1/chats/{chat}/share").json()["share"]["token"], made["token"])
+            late = reader.get(link).json()["messages"]
+            same((len(late), late[2]["payload"]["file_name"]), (3, "a.log"))
+            assert "hunter2" not in str(late) and "private" not in str(late), late
+            database.messages.delete_one({"id": "msg-late"})
+            same(len(reader.get(link).json()["messages"]), 0)
+            same(web.delete(f"/api/v1/chats/{chat}/share").status_code, 200)
+            for gone in (link, "/api/v1/shared/null", "/api/v1/shared/undefined"):
+                same(reader.get(gone).status_code, 404)
+            assert web.post(f"/api/v1/chats/{chat}/share").json()["share"]["token"] != made["token"], "a stopped link stays stopped"
+
+        check("a shared chat is read by its link after sign-in, and by nothing else", share)
+
         def pages():
             for path in ("runs", "chats", "projects", "prompts", "notifications", "operators", "integrations", "settings/llm", "settings/standards", "documents", "connectors", "health/services"):
                 res = web.get(f"/api/v1/{path}")

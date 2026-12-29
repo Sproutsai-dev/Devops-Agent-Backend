@@ -91,6 +91,7 @@ function answeredHere(joined: string): boolean {
   const head = joined.split("/")[0];
   return (
     head === "chats" ||
+    head === "shared" ||
     head === "live" ||
     head === "projects" ||
     head === "runs" ||
@@ -467,6 +468,26 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     } catch (err) {
       return jsonError(err instanceof Error ? err.message : "refused", 400);
     }
+  }
+
+  const shareMatch = joined.match(/^chats\/([^/]+)\/share$/);
+  if (shareMatch && (request.method === "POST" || request.method === "DELETE")) {
+    const { shareChat, stopSharing } = await import("./lib/share");
+    if (request.method === "DELETE") return (await stopSharing(principal, shareMatch[1])) ? Response.json({ ok: true }) : jsonError("not found", 404);
+    try {
+      const share = await shareChat(principal, shareMatch[1]);
+      return share ? Response.json({ share }) : jsonError("not found", 404);
+    } catch (err) {
+      return jsonError(err instanceof Error ? err.message : "refused", 400);
+    }
+  }
+
+  // A shared chat, for anyone who is signed in. Reading only.
+  const sharedMatch = joined.match(/^shared\/([^/]+)$/);
+  if (sharedMatch && request.method === "GET") {
+    const { sharedChat } = await import("./lib/share");
+    const found = await sharedChat(principal, sharedMatch[1]);
+    return found ? Response.json(found, { headers: NO_STORE }) : jsonError("missing", 404);
   }
 
   const chatMatch = joined.match(/^chats\/([^/]+)$/);
