@@ -70,10 +70,14 @@ assert.equal(newReads([ssh("docker ps"), ssh("uptime")], [{ ...ssh("docker ps"),
 const { executeStep } = await import("../lib/connectors/live.ts");
 const step = { tool: "prom.query", tier: "T0", args: { service: "sproutsbackend", question: "Why is sptsbackend slow in the last 2 hours?" } };
 let result = await executeStep(step, false);
-for (const host of HOSTS) {
-  assert.equal(result.summary.split(`- ${host}, only the sproutsbackend container: CPU (share of one core) average 1.4%, peak 3.0% (before: average 1.4%)`).length, 2, result.summary);
-  assert.equal(result.summary.split(`- ${host}, the whole server: CPU average 18.3%`).length, 2, result.summary);
-}
+// One table for the container, one for the VM. Each server is in each of them once.
+const tables = (text) => text.split("#### ").slice(1).map((part) => ({ title: part.split("\n")[0], rows: part.split("\n").filter((line) => line.startsWith("|")).slice(2) }));
+let [container, vm, ...more] = tables(result.summary);
+assert.equal(more.length, 0);
+assert.equal(container.title, "Container: sproutsbackend only");
+assert.equal(vm.title, "Whole VM: everything running on it");
+assert.deepEqual(container.rows, HOSTS.map((host) => `| ${host} | 1.4% | 3.0% | 1.4% | 651 MB | 651 MB | 651 MB | 293.0 KB/s |`));
+assert.deepEqual(vm.rows, HOSTS.map((host) => `| ${host} | 18.3% | 18.3% | 18.3% | 38.9% | 38.9% | 38.9% | 62.6% |`));
 assert.match(result.summary, /during the last 2 hours .*"Before" is the same length of time/);
 assert.match(result.summary, /No sign of overload in CPU, memory or disk during that time\.$/);
 const ranges = asked.filter((item) => /avg_over_time\(\(sum by \(instance\) \(rate\(container_cpu/.test(item.query));
@@ -84,19 +88,22 @@ console.log(result.summary);
 
 hot = true;
 result = await executeStep(step, false);
-assert.match(result.summary, /Signs of overload: metantz-prod-vm reached 97\.0% CPU/);
+assert.match(result.summary, /Signs of overload: the VM metantz-prod-vm reached 97\.0% CPU/);
 hot = false;
 // History that cannot be read never fails the step, and is never called a comparison.
 history = false;
 result = await executeStep(step, false);
 assert.ok(result.ok);
 assert.match(result.summary, /Part of the history of that time could not be read/);
-assert.doesNotMatch(result.summary, /before: average/);
+assert.equal(tables(result.summary)[0].rows[0], "| metantz-prod-vm | 1.4% (latest) | n/a | n/a | 651 MB (latest) | n/a | n/a | 293.0 KB/s |");
 history = true;
 // No time named: the numbers of the moment, without a history query.
 asked.length = 0;
 result = await executeStep({ ...step, args: { service: "sproutsbackend", question: "sproutsbackend cpu" } }, false);
-assert.match(result.summary, /right now\.[\s\S]*only the sproutsbackend container: CPU \(share of one core\) 1\.4%/);
+assert.match(result.summary, /right now\./);
+[container, vm] = tables(result.summary);
+assert.equal(container.rows[0], "| metantz-prod-vm | 1.4% | 651 MB | 293.0 KB/s |");
+assert.equal(vm.rows[0], "| metantz-prod-vm | 18.3% | 38.9% | 62.6% |");
 assert.ok(!asked.some((item) => /_over_time/.test(item.query) || item.time));
 
 // Only a "why" question is answered by the model, and no answer is no failure.

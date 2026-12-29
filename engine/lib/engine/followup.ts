@@ -152,7 +152,7 @@ export async function answerFromReads(prompt: string, steps: DoneStep[], setting
     "An operator asked a question and the readings below were taken to answer it. Write the answer they read first.",
     "Use two to five plain sentences. No markdown, no headings, no lists, no backticks.",
     "The first sentence answers the question. If the readings do not show the cause, or show no sign of the problem at all, say exactly that in the first sentence.",
-    "Then give the numbers it rests on, each with its server. Keep the two kinds of CPU apart: the container's own CPU, and the CPU of the whole server.",
+    "Then give the numbers it rests on, each with its server. Never give a CPU or memory number without saying whose it is: write \"the container uses\" for the service alone and \"the whole VM uses\" for the server.",
     "Use only these readings. Something that happened in the same period is not a cause unless the readings connect the two. Do not guess.",
     "Say what was not measured when it matters. These metrics hold no response times, so they cannot prove that requests were fast or slow; only a log line that shows a duration or a timeout can.",
     "When the cause is open, end with the one most useful thing to check next.",

@@ -3261,24 +3261,28 @@ function escapeProm(value: string) {
 
 type Reading = { now?: number; average?: number; peak?: number; before?: number };
 
-/** One number over the time asked about: "average 1.4%, peak 3.0% (before: average 1.3%)". Without a time, the number now. */
-function overTime(reading: Reading, unit: "pct" | "bytes", window: boolean) {
+/** CPU and memory cells of one server: the average, the peak and the time before. Without a time, the number now. */
+function readingCells(reading: Reading, unit: "pct" | "bytes", window: boolean) {
   const show = (value?: number) => (value === undefined ? "n/a" : readingNumber(value, unit));
-  if (!window || reading.average === undefined) return show(reading.now);
-  return `average ${show(reading.average)}, peak ${show(reading.peak)}${reading.before === undefined ? "" : ` (before: average ${show(reading.before)})`}`;
+  // A history that could not be read leaves the last number, marked as such.
+  return window ? [reading.average === undefined ? `${show(reading.now)}${reading.now === undefined ? "" : " (latest)"}` : show(reading.average), show(reading.peak), show(reading.before)] : [show(reading.now)];
+}
+
+function markdownTable(head: string[], rows: string[][]) {
+  return [head, head.map((_, index) => (index ? "---:" : "---")), ...rows].map((row) => `| ${row.join(" | ")} |`).join("\n");
 }
 
 /** What in these numbers could slow a service down. Fixed limits, so the same numbers always give the same words. */
 function loadSigns(place: string, container: string, own: { cpu: Reading; memory: Reading }, host: { cpu: Reading; memory: Reading; disk: Reading }) {
   const top = (reading: Reading) => reading.peak ?? reading.now ?? 0;
   const signs: string[] = [];
-  if (top(host.cpu) >= 85) signs.push(`${place} reached ${readingNumber(top(host.cpu), "pct")} CPU`);
-  if (top(host.memory) >= 90) signs.push(`${place} reached ${readingNumber(top(host.memory), "pct")} memory`);
+  if (top(host.cpu) >= 85) signs.push(`the VM ${place} reached ${readingNumber(top(host.cpu), "pct")} CPU`);
+  if (top(host.memory) >= 90) signs.push(`the VM ${place} reached ${readingNumber(top(host.memory), "pct")} memory`);
   if ((host.disk.now ?? 0) >= 90) signs.push(`the disk of ${place} is ${readingNumber(host.disk.now!, "pct")} full`);
   const rose = (reading: Reading, least: number) => reading.average !== undefined && reading.before !== undefined && reading.average >= reading.before * 1.5 && reading.average - reading.before >= least;
-  if (rose(own.cpu, 10)) signs.push(`${container} on ${place} used more CPU than before`);
-  if (rose(own.memory, 200 * 1024 * 1024)) signs.push(`${container} on ${place} used more memory than before`);
-  if (rose(host.cpu, 15)) signs.push(`${place} as a whole used more CPU than before`);
+  if (rose(own.cpu, 10)) signs.push(`the ${container} container on ${place} used more CPU than before`);
+  if (rose(own.memory, 200 * 1024 * 1024)) signs.push(`the ${container} container on ${place} used more memory than before`);
+  if (rose(host.cpu, 15)) signs.push(`the VM ${place} as a whole used more CPU than before`);
   return signs;
 }
 
@@ -3334,30 +3338,40 @@ async function readServiceSignals(name: string, source: "prometheus" | "grafana"
   const signs: string[] = [];
   let unread = false;
   let compared = Boolean(window);
-  const rows = instances.map((instance) => {
+  const over = Boolean(window);
+  const ownRows: string[][] = [];
+  const hostRows: string[][] = [];
+  for (const instance of instances) {
     const mine = { cpu: cpu(instance), memory: memory(instance) };
     const host = { cpu: hostCpu(instance), memory: hostMemory(instance), disk: { now: hostDisk.get(instance) } };
     signs.push(...loadSigns(instance, own, mine, host));
     if ([mine.cpu, mine.memory, host.cpu, host.memory, host.disk].some((reading) => reading.now === undefined && !("average" in reading && reading.average !== undefined))) unread = true;
     if ([mine.cpu, mine.memory, host.cpu, host.memory].some((reading) => reading.average === undefined)) compared = false;
     const network = receive.get(instance);
-    const over = Boolean(window);
-    return [
-      `- ${instance}, only the ${own} container: CPU (share of one core) ${overTime(mine.cpu, "pct", over)}; memory ${overTime(mine.memory, "bytes", over)}; receiving ${network === undefined ? "n/a" : readingNumber(network, "Bps")}`,
-      `- ${instance}, the whole server: CPU ${overTime(host.cpu, "pct", over)}; memory ${overTime(host.memory, "pct", over)}; disk ${host.disk.now === undefined ? "n/a" : readingNumber(host.disk.now, "pct")} full`,
-    ].join("\n");
-  });
+    ownRows.push([instance, ...readingCells(mine.cpu, "pct", over), ...readingCells(mine.memory, "bytes", over), network === undefined ? "n/a" : readingNumber(network, "Bps")]);
+    hostRows.push([instance, ...readingCells(host.cpu, "pct", over), ...readingCells(host.memory, "pct", over), host.disk.now === undefined ? "n/a" : readingNumber(host.disk.now, "pct")]);
+  }
+  const columns = over ? ["CPU average", "CPU peak", "CPU before", "Memory average", "Memory peak", "Memory before"] : ["CPU", "Memory"];
+  // Two tables, never one line per server: the same server name with two CPU numbers reads as two readings of one thing.
+  const tables = [
+    `#### Container: ${own} only`,
+    `What ${own} alone uses on each VM. CPU is a share of one core.`,
+    markdownTable(["Container on", ...columns, "Network in"], ownRows),
+    "#### Whole VM: everything running on it",
+    `The full load of each VM, with ${own} and all its other containers. CPU is a share of all cores.`,
+    markdownTable(["VM", ...columns, "Disk used"], hostRows),
+  ].join("\n\n");
   const when = !window
     ? "right now"
     : compared
       ? `during ${window.label}. "Before" is the same length of time just before that`
-      : `during ${window.label}. Part of the history of that time could not be read; a number without an average is the last one of that time`;
+      : `during ${window.label}. Part of the history of that time could not be read; "latest" marks the last number of that time`;
   const verdict = signs.length
     ? `Signs of overload: ${signs.join("; ")}.`
     : unread
       ? "No sign of overload in the numbers that were read, but some are missing."
       : `No sign of overload in CPU, memory or disk${compared ? " during that time" : ""}.`;
-  return `${label} for ${own}, ${when}.\n\n${rows.join("\n")}\n\n${verdict}`.slice(0, 4000);
+  return `${label} for ${own}, ${when}.\n\n${tables}\n\n${verdict}`.slice(0, 4000);
 }
 
 export type Suggestion = { kind: "slow" | "errors"; service: string; host: string; prompt: string };

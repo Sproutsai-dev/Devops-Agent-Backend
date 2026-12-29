@@ -240,7 +240,7 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
   }
   if (step.tool === "prom.query") {
     return {
-      title: `Read CPU, memory and network for ${name}`,
+      title: `Read CPU and memory: the ${name} container, and the whole VMs it runs on`,
       detail: down
         ? `This step asks Prometheus for the CPU, memory and network of ${name} and its host. ${why}`
         : summary || `Prometheus returned no reading for ${name}.`,
