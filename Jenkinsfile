@@ -180,12 +180,19 @@ set -euo pipefail
 
 echo "Running backend unit tests for DEPLOY_ENV=$DEPLOY_ENV"
 
-python3 -m venv .ci-venv
-. .ci-venv/bin/activate
-pip install --no-cache-dir '.[dev]'
+# Left behind by builds that made a virtual environment on this machine.
+rm -rf .ci-venv
 
-# A clean environment: the tests must not see the addresses and secrets of this pipeline.
-env -i PATH="$PATH" HOME="$HOME" pytest -q
+# The tests run in the same Python image as the backend, so this machine needs only Docker.
+# The container gets the checked out commit and nothing else: no address and no secret of this pipeline is in its environment.
+# The folder name matters: the knowledge test looks for the code under Devops-Agent-Backend.
+git archive --format=tar HEAD | docker run --rm -i python:3.12-slim sh -ec '
+mkdir -p /srv/Devops-Agent-Backend
+cd /srv/Devops-Agent-Backend
+tar -xf -
+pip install --quiet --no-cache-dir --root-user-action=ignore --disable-pip-version-check ".[dev]"
+pytest -q
+'
 '''
             }
         }
