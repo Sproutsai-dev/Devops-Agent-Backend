@@ -29,6 +29,7 @@ from app.registry.schema import load_registry
 from app.runtime.engine import Runtime
 from app.notify.mail import log_ses_status, send_mail
 from app.fleet.machines import tagged_inventory
+from app.secrets.create import SecretRefused, create_secret, vault_name
 from app.secrets.pems import list_pem_files, log_pem_inventory
 from app.secrets.vault import log_keyvault_inventory, vault
 from app.store.links import link_existing_later, related
@@ -309,6 +310,12 @@ class SecretIn(BaseModel):
     value: str
 
 
+class NewSecretIn(BaseModel):
+    name: str
+    value: str
+    replace: bool = False
+
+
 class MailIn(BaseModel):
     to: str
     subject: str
@@ -343,6 +350,27 @@ def save_secret(body: SecretIn, principal: Principal = Depends(current_principal
         raise HTTPException(400, "name and value required")
     vault.put(body.name.strip(), body.value)
     return {"ok": True}
+
+
+@app.get(f"{settings.api_prefix}/internal/keyvault")
+def keyvault_target(principal: Principal = Depends(current_principal)):
+    """The vault that new secrets go to."""
+    if principal.role != "admin":
+        raise HTTPException(403)
+    return {"vault": vault_name()}
+
+
+@app.post(f"{settings.api_prefix}/internal/keyvault")
+def keyvault_create(body: NewSecretIn, principal: Principal = Depends(current_principal)):
+    """Create a secret under a name the admin chose. Success means that Azure stored it."""
+    if principal.role != "admin":
+        raise HTTPException(403)
+    try:
+        saved = create_secret(body.name, body.value, body.replace)
+    except SecretRefused as exc:
+        return JSONResponse({"detail": exc.detail, "exists": exc.exists}, status_code=exc.status)
+    logger.info("keyvault secret name=%s saved by user=%s", saved["name"], principal.user_id)
+    return saved
 
 
 @app.post(f"{settings.api_prefix}/internal/mail")

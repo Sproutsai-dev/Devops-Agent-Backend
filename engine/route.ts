@@ -26,7 +26,7 @@ import {
   upsertPrompt,
 } from "./lib/engine/runtime";
 import { llmComplete } from "./lib/llm/hosted";
-import { putSecret } from "./lib/core.js";
+import { backendAs, putSecret } from "./lib/core.js";
 import {
   decideOperatorRequest,
   deleteOperator,
@@ -112,6 +112,8 @@ function answeredHere(joined: string): boolean {
     head === "prompts" ||
     head === "notifications" ||
     head === "settings" ||
+    // Azure can take longer than the forwarding below waits, and a write must not be tried twice.
+    head === "keyvault" ||
     // Learning from past chats: ratings and accuracy, answered through the decision service with the console token.
     head === "learning" ||
     head === "records"
@@ -1084,6 +1086,31 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     if (!token) return jsonError("token required", 400);
     await putSecret("AZURE_OAUTH_TOKEN", token);
     return Response.json({ ok: true });
+  }
+
+  // A secret under a name of the admin's choice. The value goes to Key Vault only: no log, history or answer holds it.
+  if (joined === "keyvault/secrets" && (request.method === "GET" || request.method === "POST")) {
+    const denied = adminOnly(principal);
+    if (denied) return denied;
+    const write = request.method === "POST";
+    const body = write ? await request.json().catch(() => null) : null;
+    if (write && (typeof body?.name !== "string" || typeof body?.value !== "string")) return jsonError("Enter a name and a value.", 400);
+    const res = await backendAs(principal, "internal/keyvault", {
+      signal: AbortSignal.timeout(60_000),
+      ...(write ? { method: "POST", body: JSON.stringify({ name: body.name, value: body.value, replace: body.replace === true }) } : {}),
+    }).catch(() => null);
+    const data = res ? await res.json().catch(() => null) : null;
+    if (!res || !data) return jsonError(write ? "Key Vault did not confirm the save. Check the vault in Azure before you try again." : "The backend did not answer.", 502);
+    if (write && res.ok) {
+      const { recordHistory } = await import("./lib/engine/runtime");
+      recordHistory({
+        kind: "key",
+        title: data.replaced ? "Key Vault secret replaced" : "Key Vault secret created",
+        detail: `${data.name} in ${data.vault}, by ${principal.name || principal.email || principal.userId}. The value is not shown.`,
+        href: "/settings?tab=keyvault",
+      });
+    }
+    return Response.json(data, { status: res.status, headers: NO_STORE });
   }
 
   if (joined === "notifications/read-all" && request.method === "POST") {

@@ -112,19 +112,27 @@ _clients_for = ""
 _refusal = ""
 
 
-def _ask_vault(call: Callable[[Any], Any]) -> Any:
-    """Run one Key Vault call with the first login Azure accepts. A secret that does not exist is an answer, not a refusal."""
-    global _clients, _clients_for, _refusal
-    from azure.core.exceptions import AzureError, ResourceNotFoundError
+def vault_clients() -> list[tuple[str, Any]]:
+    """One client for each login, the login that answered last first."""
+    global _clients, _clients_for
     from azure.keyvault.secrets import SecretClient
 
     url = _vault_url()
     if not _clients or _clients_for != url:
         _clients = [(source, SecretClient(vault_url=url, credential=credential)) for source, credential in _identities()]
         _clients_for = url
+    return list(_clients)
+
+
+def _ask_vault(call: Callable[[Any], Any]) -> Any:
+    """Run one Key Vault call with the first login Azure accepts. A secret that does not exist is an answer, not a refusal."""
+    global _refusal
+    from azure.core.exceptions import AzureError, ResourceNotFoundError
+
+    url = _vault_url()
     refusals: list[str] = []
     last: Exception | None = None
-    for entry in list(_clients):
+    for entry in vault_clients():
         source, client = entry
         try:
             answer = call(client)
