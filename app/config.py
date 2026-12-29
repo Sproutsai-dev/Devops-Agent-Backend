@@ -11,6 +11,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def config_file(name: str) -> Path:
+    """A file of the config folder, or the copy in the image when a folder mounted over config lacks it."""
+    own, shipped = ROOT / "config" / name, ROOT / "config-default" / name
+    return shipped if not own.is_file() and shipped.is_file() else own
+
+
 class Settings(BaseSettings):
     """Runtime configuration. Names match section 6.8 and table 15."""
 
@@ -52,7 +58,7 @@ class Settings(BaseSettings):
     openai_compatible_api_key: str = ""
     llm_model_router: str = "hosted-small"
     llm_model_planner: str = "hosted"
-    registry_path: str = str(ROOT / "config" / "services.yaml")
+    registry_path: str = str(config_file("services.yaml"))
     # Standalone repo: scripts live next to the FastAPI package, not in a parent monorepo.
     scripts_dir: str = str(ROOT / "scripts")
     # Console that this API serves. UI clones set OPS_AGENT_API_URL to this process.

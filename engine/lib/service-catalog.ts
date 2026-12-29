@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { configFile } from "./config-file";
 
 export type CatalogService = {
   name: string;
@@ -24,8 +24,7 @@ let cached: { stamp: string; services: CatalogService[] } | null = null;
 /** Service names and Jenkins jobs from the shared registry. A missing file leaves the list empty. A saved change is read at once. */
 export function catalogServices(): CatalogService[] {
   const path =
-    process.env.OPS_REGISTRY_PATH ||
-    resolve(process.cwd(), "../config/services.yaml");
+    process.env.OPS_REGISTRY_PATH || configFile("services.yaml");
   try {
     const { mtimeMs, size } = statSync(path);
     const stamp = `${path}:${mtimeMs}:${size}`;

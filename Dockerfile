@@ -27,6 +27,8 @@ RUN useradd --create-home --uid 1000 app
 COPY --chown=app:app pyproject.toml README.md docker-entrypoint.sh ./
 COPY --chown=app:app app ./app
 COPY --chown=app:app config ./config
+# A folder mounted over config can lack these files. The apps then read this copy.
+COPY --chown=app:app config ./config-default
 COPY --chown=app:app scripts ./scripts
 # The source stays readable, so questions about how releases work are answered from the code.
 COPY --chown=app:app engine ./engine

@@ -9,10 +9,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from pathlib import Path
 from typing import Any, Callable
 
-_FILE = Path(__file__).resolve().parents[2] / "config" / "machines.json"
+from app.config import config_file
+
+_FILE = config_file("machines.json")
 
 
 def load_machines() -> list[dict[str, Any]]:

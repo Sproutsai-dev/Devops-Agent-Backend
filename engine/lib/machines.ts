@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { Client } from "ssh2";
+import { configFile } from "./config-file";
 import { sshStory } from "./live";
 import { forgetRoute, openMachine, sshPort } from "./server-address";
 import { tailscale } from "./tailscale-cli";
@@ -24,7 +25,7 @@ export type Machine = {
 
 /** The five tagged machines. A missing file leaves the list empty. */
 export function loadMachines(): Machine[] {
-  const path = resolve(process.cwd(), "../config/machines.json");
+  const path = configFile("machines.json");
   try {
     const data = JSON.parse(readFileSync(path, "utf8")) as { machines?: Machine[] };
     return data.machines || [];

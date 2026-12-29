@@ -840,13 +840,13 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
   if (joined === "fleet" && request.method === "GET") {
     const { listMachines, pemFolder } = await import("./lib/fleet");
     const { readFileSync } = await import("node:fs");
-    const { resolve } = await import("node:path");
+    const { configFile } = await import("./lib/config-file");
     const fleet = await listMachines();
     const pem = pemFolder();
     // The same tag file the backend uses to choose a PEM. File names only.
     let tagged: { id: string; pem: string; product: string; env: string; role: string; tags: string[]; pemPresent?: boolean }[] = [];
     try {
-      const file = resolve(process.cwd(), "../config/machines.json");
+      const file = configFile("machines.json");
       const data = JSON.parse(readFileSync(file, "utf8")) as { machines?: typeof tagged };
       tagged = (data.machines || []).map((machine) => ({
         id: machine.id,

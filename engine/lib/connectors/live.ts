@@ -35,6 +35,7 @@ import { catalogServices, jobsForQuestion, matchCatalog, pickJobForQuestion, pic
 import { patchReleaseBranch } from "../standards";
 import { NEEDS_INPUT, certbotScript, cronScript, jobFromTemplate, needsInput, nginxScript, writeFileScript } from "./ops-tools";
 import { azCall, azCleanup, type AzResult } from "./az-ops";
+import { configFile } from "../config-file";
 import { azureReadLogin, noAccess } from "../azure/logins";
 
 type Step = { tool: string; tier: string; job?: string; args?: Record<string, string> };
@@ -1261,7 +1262,7 @@ async function readPipelineScript(session: JenkinsSession, path: string) {
 /** Branch pattern from the registry. This does not open a pipeline. */
 function releaseNaming() {
   try {
-    const text = readFileSync(resolve(process.cwd(), "../config/services.yaml"), "utf8");
+    const text = readFileSync(configFile("services.yaml"), "utf8");
     const branch = text.match(/^ {2}branch:\s*"?([^"\n]+)"?/m)?.[1]?.trim() || "";
     const patch = text.match(/^ {2}patch_tag:\s*"?([^"\n]+)"?/m)?.[1]?.trim() || "";
     return { branch, patch };
