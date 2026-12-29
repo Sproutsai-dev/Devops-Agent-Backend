@@ -335,6 +335,7 @@ echo "Image pulled successfully."
         // 6. RUN BACKEND CONTAINER
         // Every runtime variable is defined in this Jenkinsfile.
         // Secret values are bound from Jenkins credentials. They are not written in this file.
+        // AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not here: the backend reads them from Azure Key Vault.
         // The server .env files are not read.
         // ==================================================
 
@@ -345,8 +346,6 @@ echo "Image pulled successfully."
                 withCredentials([
                     string(credentialsId: 'AZURE_CLIENT_ID', variable: 'AZURE_CLIENT_ID'),
                     string(credentialsId: 'AZURE_CLIENT_SECRET', variable: 'AZURE_CLIENT_SECRET'),
-                    string(credentialsId: 'AWS_ACCESS_KEY_ID', variable: 'AWS_ACCESS_KEY_ID'),
-                    string(credentialsId: 'AWS_SECRET_ACCESS_KEY', variable: 'AWS_SECRET_ACCESS_KEY'),
                     string(credentialsId: 'AWS_BEARER_TOKEN_BEDROCK', variable: 'AWS_BEARER_TOKEN_BEDROCK'),
                     string(credentialsId: 'GITHUB_TOKEN', variable: 'GITHUB_TOKEN'),
                     string(credentialsId: 'JENKINS_ADMIN_TOKEN', variable: 'JENKINS_ADMIN_TOKEN'),
@@ -373,7 +372,7 @@ keys = [
     "APP_PUBLIC_URL", "CONSOLE_URL", "API_PUBLIC_URL", "OPS_AGENT_API_URL", "MONGO_URI", "MONGO_DB", "REDIS_URL",
     "REQUIRE_MONGO", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_TENANT_ID",
     "AZURE_KEY_VAULT_URL", "AZURE_SUBSCRIPTION_ID", "AZURE_ACR_NAME", "AZURE_KEYFILE_PATH",
-    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
+    "GITHUB_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
     "LLM_HOSTED_BASE_URL", "LLM_HOSTED_MODEL", "LLM_HOSTED_CHAT_URL", "LLM_BEDROCK_MODEL",
     "LLM_BEDROCK_REGION", "LLM_ALLOW_FALLBACK", "JENKINS_URL", "JENKINS_USER", "JENKINS_ADMIN_TOKEN",
     "PROMETHEUS_URL", "PROMETHEUS_USER", "PROMETHEUS_PASSWORD", "GRAFANA_METRICS_URL",

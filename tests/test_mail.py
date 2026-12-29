@@ -5,9 +5,80 @@ import pytest
 from app.notify.mail import send_mail
 
 
+def _vault(monkeypatch, stored):
+    """Key Vault with these secrets. The environment holds other logins, which must never be used."""
+    def read(name):
+        if name not in stored:
+            raise KeyError(name)
+        return stored[name]
+
+    monkeypatch.setenv("AZURE_CLIENT_ID", "app")
+    for name in ("SES_SMTP_USER", "SES_SMTP_PASSWORD", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.setenv(name, "from-the-environment")
+    monkeypatch.setattr("app.notify.mail.load_azure_credentials", lambda: None)
+    monkeypatch.setattr("app.secrets.vault.load_azure_credentials", lambda: None)
+    monkeypatch.setattr("app.notify.mail.get_cred_from_voult", read)
+    monkeypatch.setattr("app.secrets.vault.get_cred_from_voult", read)
+
+
+def _ses(monkeypatch, error=""):
+    calls = []
+
+    class Client:
+        def send_email(self, **message):
+            if error:
+                from botocore.exceptions import ClientError
+
+                raise ClientError({"Error": {"Code": error}}, "SendEmail")
+            calls[-1]["to"] = message["Destination"]["ToAddresses"]
+
+    monkeypatch.setattr("boto3.client", lambda name, **kw: calls.append({"service": name, **kw}) or Client())
+    return calls
+
+
+AWS_PAIR = {"AWS-ACCESS-KEY-ID": "vault-key", "AWS-SECRET-ACCESS-KEY": "vault-secret"}
+
+
+def test_without_an_smtp_login_the_aws_pair_from_key_vault_sends(monkeypatch):
+    _vault(monkeypatch, AWS_PAIR)
+    calls = _ses(monkeypatch)
+    send_mail("dev@sproutsai.dev", "Hello", "Text")
+    assert calls[0]["service"] == "ses" and calls[0]["to"] == ["dev@sproutsai.dev"]
+    assert (calls[0]["aws_access_key_id"], calls[0]["aws_secret_access_key"]) == ("vault-key", "vault-secret")
+
+
+def test_logins_in_the_environment_are_not_used(monkeypatch):
+    _vault(monkeypatch, {})
+    calls = _ses(monkeypatch)
+    with pytest.raises(RuntimeError, match="not configured"):
+        send_mail("dev@sproutsai.dev", "Hello", "Text")
+    assert calls == []
+
+
+def test_a_refused_smtp_login_falls_back_to_the_aws_pair(monkeypatch):
+    _vault(monkeypatch, {**AWS_PAIR, "SES-SMTP-USER-NAME": "u", "SES-SMTP-PASSWORD": "p"})
+    calls = _ses(monkeypatch)
+
+    def refuse(*_args):
+        from app.notify.mail import SmtpLoginRefused
+
+        raise SmtpLoginRefused("no")
+
+    monkeypatch.setattr("app.notify.mail._send_smtp", refuse)
+    send_mail("dev@sproutsai.dev", "Hello", "Text")
+    assert calls[0]["to"] == ["dev@sproutsai.dev"]
+
+
+def test_the_reason_of_a_refusal_is_told_without_the_key(monkeypatch):
+    _vault(monkeypatch, AWS_PAIR)
+    _ses(monkeypatch, "AccessDenied")
+    with pytest.raises(RuntimeError, match="AccessDenied") as caught:
+        send_mail("dev@sproutsai.dev", "Hello", "Text")
+    assert "vault-secret" not in str(caught.value)
+
+
 def test_given_smtp_credentials_when_send_mail_then_uses_smtp(monkeypatch):
-    monkeypatch.setenv("SES_SMTP_USER", "smtp-user")
-    monkeypatch.setenv("SES_SMTP_PASSWORD", "smtp-pass")
+    _vault(monkeypatch, {"SES-SMTP-USER-NAME": "smtp-user", "SES-SMTP-PASSWORD": "smtp-pass"})
     sent: dict[str, object] = {}
 
     class FakeSmtp:
@@ -56,8 +127,7 @@ def test_given_no_mail_credentials_when_send_mail_then_raises(monkeypatch):
 def test_given_smtp_rejects_when_send_mail_then_raises_without_the_password(monkeypatch):
     import smtplib
 
-    monkeypatch.setenv("SES_SMTP_USER", "smtp-user")
-    monkeypatch.setenv("SES_SMTP_PASSWORD", "smtp-pass")
+    _vault(monkeypatch, {"SES-SMTP-USER-NAME": "smtp-user", "SES-SMTP-PASSWORD": "smtp-pass"})
 
     class Rejected:
         def __init__(self, *_args, **_kwargs):

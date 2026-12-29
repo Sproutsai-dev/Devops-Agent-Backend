@@ -3,7 +3,7 @@
 Credentials are never read from a file here. boto3 takes them, in order, from:
   1. AWS_OPS_PROFILE (or AWS_PROFILE): a named profile the AWS CLI already set up on this machine;
   2. Azure Key Vault secrets named by AWS_ACCESS_KEY_SECRET_NAME and AWS_SECRET_KEY_SECRET_NAME
-     (defaults "aws-access-key-id" and "aws-secret-access-key"), read the same way as the Mongo password;
+     (defaults AWS-ACCESS-KEY-ID and AWS-SECRET-ACCESS-KEY; Key Vault ignores upper and lower case), read the same way as the Mongo password;
   3. AWS_OPS_ACCESS_KEY_ID / AWS_OPS_SECRET_ACCESS_KEY: the agent's own user, separate from Bedrock's keys;
   4. the standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY variables in the backend's environment (.env),
      unless AWS_OPS_USE_ENV=off (for a machine where those keys are meant for Bedrock only).
