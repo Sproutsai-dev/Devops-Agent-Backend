@@ -59,11 +59,15 @@ export const STEP_LABELS: Record<string, string> = {
   "jenkins.stop_build": "Stop the Jenkins build",
 };
 
-export function stepLabel(tool: string, args?: { find?: string }) {
+export function stepLabel(tool: string, args?: { find?: string; query?: string }) {
   // The log step is named by what Claude said to identify, not by a fixed error search.
   if (tool === "logs.search" && args?.find?.trim()) {
     const find = args.find.trim();
     return find.length > 90 ? `${find.slice(0, 87)}…` : find;
+  }
+  if (tool === "logs.search" && args?.query?.trim()) {
+    const query = args.query.trim();
+    return `Look in the logs for ${query.length > 60 ? `${query.slice(0, 57)}…` : query}`;
   }
   return STEP_LABELS[tool] || tool.replaceAll(".", " · ").replaceAll("_", " ");
 }

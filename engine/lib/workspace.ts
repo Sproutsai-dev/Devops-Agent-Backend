@@ -261,12 +261,14 @@ export async function storeReportByRun(runId: string, report: string) {
 }
 
 /** Write this run's answer onto its own message, so a later question cannot replace it. */
-export async function saveTurnAnswer(runId: string, content: string, report: string, state: string) {
+export async function saveTurnAnswer(runId: string, content: string, report: string, state: string, steps = 0) {
   await saveDurably(`turn-answer:${runId}`, async () => {
     const rows = await find("messages", { role: "assistant", "payload.run_id": runId }, { created_at: -1 }, 1);
     const target = rows[0];
     if (!target) return;
-    const payload = { ...((target.payload as Record<string, unknown>) || {}), report, state };
+    const payload: Record<string, unknown> = { ...((target.payload as Record<string, unknown>) || {}), report, state };
+    // The plan may have grown while it ran.
+    if (steps && Array.isArray(payload.chips)) payload.chips = payload.chips.map((chip) => (/^Plan: \d+ steps?$/.test(String(chip)) ? `Plan: ${steps} step${steps === 1 ? "" : "s"}` : chip));
     await patch("messages", { id: target.id }, { content, payload });
   });
 }

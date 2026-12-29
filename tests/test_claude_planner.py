@@ -152,3 +152,23 @@ def test_a_file_change_the_model_cannot_plan_is_never_guessed_by_the_rules(make)
         d = make(model).decide(f"edit-{n}", question, ADMIN)
         assert d["kind"] == "reply" and not d.get("steps")
         assert "Nothing was changed" in d["reply"]
+
+
+def test_an_unsure_read_of_a_settled_service_is_not_sent_back_to_ask():
+    """Asking which service is refused when the question names it. The unsure read was refused too, so no draft could pass."""
+    snap = {"machines": {}, "running_services": {"service:sproutsbackend": {}, "service:sproutsbackend-consumers": {}}, "registry_services": {"service:sptsbackend": {}}, "jenkins_jobs": []}
+
+    def read(service):
+        return PlanOut(intent="metrics", kind="plan", steps=[Step(tool="prom.query", args=[Arg(name="service", value=service)], targets=[Cite(kind="service", id=f"service:{service}", confidence=70, reason="inferred")])])
+
+    assert check_plan(read("sptsbackend"), snap, "Why is sptsbackend slow since 3 pm?") == []
+    assert check_plan(read("sproutsbackend"), snap, "Why is the api slow?", chosen="sproutsbackend") == []
+    assert any("70% sure" in e for e in check_plan(read("sproutsbackend"), snap, "Why is the api slow?"))
+    assert any("70% sure" in e for e in check_plan(read("sproutsbackend-consumers"), snap, "Why is sptsbackend slow since 3 pm?"))
+
+
+def test_a_rejected_draft_says_why(make):
+    bad = _plan(machine="dgx-9", cite="machine:dgx-9")
+    d = make(FakeModel([bad, bad, bad])).decide("c9", "Why is qwen36-prod slow since 3 pm?", ADMIN)
+    assert d["planner"] == "rules_fallback"
+    assert "did not pass the checks: step 1" in d["planner_note"] and "dgx-9" in d["planner_note"]

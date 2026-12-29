@@ -97,8 +97,9 @@ export function parseApiFinding(text: string): ApiFinding | null {
   const [top, ...others] = hits;
   const lines = raw.match(/(\d+)\s+log lines/i)?.[1] || raw.match(/^Lines:\s*(\d+)/im)?.[1];
   const noteBody = raw.split(/\*\*Note:\*\*|^Note:/im)[1] || raw.match(/^Note:\s*([\s\S]+)/im)?.[1] || "";
+  const read = raw.match(/\bduring ([^\n]+?)\.(?:\s|$)/)?.[1];
   return {
-    lead: lines ? `From ${lines} recent log lines, this API appears most often.` : "This API appears most often in the logs that were read.",
+    lead: lines ? `From ${lines} log lines${read ? ` of ${read}` : ""}, this API appears most often.` : "This API appears most often in the logs that were read.",
     top,
     others,
     note: stripReportMarkup(noteBody),
@@ -210,6 +211,13 @@ function readTarget(step: ReportStep) {
   return name === "all" ? "" : name;
 }
 
+/** Two log reads of one service look for different things. The title says which. */
+function logTitle(step: ReportStep, name: string) {
+  if (/^Most: /m.test(step.summary || "")) return `Count the API calls in the logs of ${name}`;
+  const texts = (step.args?.query || "").split(/\s+OR\s+|\|/i).map((text) => text.trim()).filter(Boolean);
+  return texts.length ? `Look in the logs of ${name} for ${texts.slice(0, 6).join(", ")}${texts.length > 6 ? " and more" : ""}` : `Read the logs for ${name}`;
+}
+
 function explain(step: ReportStep, service: string): { title: string; detail: string } {
   const name = readTarget(step) || service || "the service";
   const summary = stripRichMarker(step.summary || "");
@@ -226,7 +234,7 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
   }
   if (step.tool === "logs.search") {
     return {
-      title: `Read the logs for ${name}`,
+      title: logTitle(step, name),
       detail: down ? `The log read for ${name} did not finish. ${why}` : summary || `No log lines came back for ${name}.`,
     };
   }
@@ -367,6 +375,8 @@ function editConclusion(edits: ReportStep[], all: ReportStep[]) {
 export function investigationWriteup(input: {
   service: string;
   prompt?: string;
+  /** The answer to the question, written from the readings. It comes before them. */
+  answer?: string;
   steps: ReportStep[];
 }): Writeup {
   const targets = [...new Set(input.steps.filter((step) => step.status && step.status !== "skipped").map(readTarget).filter(Boolean))];
@@ -433,6 +443,7 @@ export function investigationWriteup(input: {
   const text = [
     lead,
     "",
+    ...(input.answer ? [input.answer, ""] : []),
     // A list number would pull the code after it into the list, so each step is a heading.
     ...steps.map((step, index) => `### ${index + 1}. ${step.title}\n\n${step.detail}\n`),
     "",

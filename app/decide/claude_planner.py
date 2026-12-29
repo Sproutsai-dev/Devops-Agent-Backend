@@ -271,8 +271,9 @@ def named_by_alias(question: str, snap: dict[str, Any]) -> set[str]:
 _FILE_TOOLS = frozenset({"vm.edit_file", "vm.write_file", "nginx.site", "vm.cron", "vm.certbot", "aws.route53_record"})
 
 
-def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool = False) -> list[str]:
-    """Every reason the plan cannot run. Empty means it may run (subject to the approval gate)."""
+def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool = False, chosen: str = "") -> list[str]:
+    """Every reason the plan cannot run. Empty means it may run (subject to the approval gate).
+    `chosen` is the service the person picked on a choice card."""
     errors: list[str] = []
     ids = snapshot_ids(snap)
     machines = {i.split(":", 1)[1] for i in ids if i.startswith("machine:")}
@@ -314,6 +315,9 @@ def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool 
     # The intent is Claude's label, not a gate: any read tool may answer any question. Writes stay gated below.
     allowed = frozenset(CATALOG) if os.environ.get("DECIDE_CLAUDE_FIRST", "on").lower() != "off" else PLANNER_TOOLS_BY_INTENT.get(out.intent, frozenset())
     write_ok = asks_for_write(question) and not explain
+    # The service is settled when the person picked it or named it in full. Asking which one is refused then, so an
+    # unsure read of it must not be refused as well: no draft could pass both checks.
+    settled = {chosen} - {""} or ({*named_in_full(question, services)} | named_by_alias(question, snap))
     for n, step in enumerate(out.steps, start=1):
         args = _args(step)
         spec = CATALOG.get(step.tool)
@@ -328,7 +332,8 @@ def check_plan(out: PlanOut, snap: dict[str, Any], question: str, explain: bool 
         for cite in step.targets:
             if cite.kind != "figure" and cite.id not in ids:
                 errors.append(f"step {n}: cited {cite.id}, which is not in the snapshot")
-            if cite.confidence < 80:
+            sure = cite.kind == "service" and settled == {cite.id.split(":", 1)[-1]} and tier_of(step.tool, args, step.job) == "T0" and step.tool not in WRITE_TOOLS
+            if cite.confidence < 80 and not sure:
                 errors.append(f"step {n}: {cite.id} is only {cite.confidence}% sure; ask a choice instead of guessing")
         machine = args.get("machine") or args.get("host") or ""
         if machine and machine not in machines:
@@ -640,8 +645,10 @@ def plan_with_claude(
         *history,
         HumanMessage(content=question + picked + (f"\n\n{objections}" if objections else "")),
     ]
+    chosen = str(((pinned or {}).get("service") or {}).get("name") or "")
     messages = list(base)
     failures = 0
+    errors: list[str] = []
     for attempt in (1, 2, 3):
         doing("Claude is planning the steps" if attempt == 1 else f"Claude is planning again (try {attempt} of 3)", 25 + 8 * attempt)
         try:
@@ -670,7 +677,7 @@ def plan_with_claude(
         if pinned and out.kind == "choice" and (out.choice_kind or "") in pinned:
             errors = [f"the person already chose {out.choice_kind}; plan with it"]
         else:
-            errors = check_plan(out, snap, question, explain)
+            errors = check_plan(out, snap, question, explain, chosen)
         if not errors:
             outcome = to_outcome(out, question)
             doing("The plan passed the checks", 58, "ok")
@@ -678,7 +685,8 @@ def plan_with_claude(
         logger.warning("claude plan rejected attempt=%s errors=%s plan=%s", attempt, errors[:4], out.model_dump_json()[:700])
         doing(f"The draft did not pass {len(errors)} check{'' if len(errors) == 1 else 's'}, so it is corrected", 38, "fail")
         messages = base + [HumanMessage(content="Your plan did not pass the checks:\n- " + "\n- ".join(errors[:12]) + "\nReturn a corrected plan.")]
-    return None, "the drafted plan did not pass the checks"
+    # The reason is kept with the decision, so a plan that fell back to the rules can be explained later.
+    return None, f"the drafted plan did not pass the checks: {'; '.join(errors[:2])[:300]}"
 
 
 __all__ = ["PlanOut", "Step", "Cite", "Arg", "Option", "check_plan", "plan_with_claude", "to_outcome", "asks_for_write", "PLAN_TIMEOUT"]

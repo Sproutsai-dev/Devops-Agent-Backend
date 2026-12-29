@@ -496,7 +496,7 @@ const PLANNER_LABELS: Record<string, string> = {
   claude: "Planned by Claude from the live snapshot",
   fast_path: "Exact ask: planned by the rules (fast path)",
   rules: "Planned by the rules",
-  rules_fallback: "Planned by the rules because Claude did not answer",
+  rules_fallback: "Planned by the rules because Claude's plan could not be used",
 };
 
 export function confidenceLines(decision: Decision) {

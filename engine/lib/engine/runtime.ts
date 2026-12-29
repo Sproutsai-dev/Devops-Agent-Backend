@@ -22,7 +22,7 @@ import { containerQueries } from "../container-request";
 import { jenkinsDeployWorkflow, userSentence } from "../intent";
 import { planPrompt } from "../planner";
 import { NEEDS_INPUT, needsInput } from "../connectors/ops-tools";
-import { FOLLOWUP_BUDGET_MS, MAX_FOLLOWUP_ROUNDS, isTransient, planFollowUp, wantsFollowUp } from "./followup";
+import { FOLLOWUP_BUDGET_MS, MAX_FOLLOWUP_ROUNDS, answerFromReads, isTransient, planFollowUp, wantsFollowUp } from "./followup";
 import {
   answerRemediation,
   approvalMail,
@@ -2396,7 +2396,7 @@ async function followUpRounds(run: Run) {
   // A further log or health read keeps the time window and environment the person named. Its own are used only when they named none.
   const asked = run.prompt.split("\nAttached file:")[0].trim();
   const readArgs = (step: { tool: string; args?: Record<string, string> }) =>
-    step.tool === "logs.search" || step.tool === "obs.service_health" ? { ...step.args, question: [asked, step.args?.question].filter(Boolean).join("\n") } : step.args;
+    ["logs.search", "obs.service_health", "prom.query", "grafana.query"].includes(step.tool) ? { ...step.args, question: [asked, step.args?.question].filter(Boolean).join("\n") } : step.args;
   let failed = 0;
   for (let round = 1; round <= MAX_FOLLOWUP_ROUNDS; round += 1) {
     if (Date.now() - started > FOLLOWUP_BUDGET_MS) break;
@@ -2759,9 +2759,15 @@ async function carryOut(runId: string, resumed: boolean) {
   }
   // Plain language only. The writeup uses the step summaries and does not invent metrics.
   const { investigationWriteup } = await import("../report-text");
+  const asked = run.prompt.split("\nAttached file:")[0].trim();
+  // "Why" gets an answer, not only the readings. A run that changed something reports what it did instead.
+  const onlyReads = run.state === "succeeded" && !run.release && run.plan.steps.every((step) => step.tier === "T0");
+  if (onlyReads) say("info", "Writing the answer from the readings");
+  const answer = onlyReads ? await answerFromReads(asked, run.plan.steps, globalStore.llm) : "";
   const written = investigationWriteup({
     service: run.services[0] || "the service",
-    prompt: run.prompt.split("\nAttached file:")[0].trim(),
+    prompt: asked,
+    answer,
     steps: run.plan.steps
       .filter((step) => step.status && step.status !== "skipped")
       .map((step) => ({ tool: step.tool, status: step.status, summary: step.summary, args: step.args })),
@@ -2804,8 +2810,8 @@ async function carryOut(runId: string, resumed: boolean) {
   try {
     const { saveTurnAnswer, storeReportByRun } = await import("../workspace");
     await storeReportByRun(runId, run.report || "");
-    const lead = outcomes.length ? releaseLead(outcomes) : diagnosed && run.state === "failed" ? (alone.length ? alone : failedDeploys(run)).map((item) => `${item.service} was not deployed: ${item.error}`).join("\n\n") : written.lead;
-    await saveTurnAnswer(runId, lead, run.report || "", run.state);
+    const lead = outcomes.length ? releaseLead(outcomes) : diagnosed && run.state === "failed" ? (alone.length ? alone : failedDeploys(run)).map((item) => `${item.service} was not deployed: ${item.error}`).join("\n\n") : answer || written.lead;
+    await saveTurnAnswer(runId, lead, run.report || "", run.state, run.plan.steps.length);
   } catch {
     // Chat row may not exist for legacy runs.
   }

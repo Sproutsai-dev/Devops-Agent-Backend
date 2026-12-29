@@ -19,7 +19,7 @@ import { matchContainer } from "../container-request";
 import { machinePhrase } from "../labels";
 import { isLive, lineReader, quietly, say, sshStory, stage } from "../live";
 import { redactSecrets } from "../redact";
-import { logEnvNamed, logNeedles, logStageNamed, logWindowOrDefault } from "../log-window";
+import { logEnvNamed, logNeedles, logStageNamed, logWindow, logWindowOrDefault, type LogWindow } from "../log-window";
 import { classifyHealth, DOWN_AFTER_SEC, isFinishedOneOff } from "../health-classify";
 import { diagnoseJenkins, focusLog, type JenkinsDiagnosis } from "../error-cause";
 import { imageRepo, type ContainerState } from "../release-monitor";
@@ -294,10 +294,11 @@ export async function probeConnector(id: string): Promise<{ ok: boolean; status:
   }
 }
 
-export async function queryPrometheus(expr: string, timeoutMs = 1500) {
+/** `at` is the moment the query is evaluated for, in Unix seconds. Without it, now. */
+export async function queryPrometheus(expr: string, timeoutMs = 1500, at?: number) {
   const url = (await envOrVault("PROMETHEUS_URL")).replace(/\/$/, "");
   if (!url) throw new Error("Prometheus is not connected");
-  const res = await fetch(`${url}/api/v1/query?query=${encodeURIComponent(expr)}`, {
+  const res = await fetch(`${url}/api/v1/query?query=${encodeURIComponent(expr)}${at ? `&time=${at}` : ""}`, {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`Prometheus ${res.status}`);
@@ -2505,7 +2506,7 @@ export async function executeStep(
         const capped = found.truncated ? " More lines were still in that window." : "";
         return {
           ok: true,
-          summary: `Most: ${top.method} ${top.path}\nCount: ${top.count}\nLines: ${found.lines.length}\nOthers:\n${others}\nNote: Counted every API line during ${span}.${capped}`,
+          summary: `Most: ${top.method} ${top.path}\nCount: ${top.count}\nLines: ${found.lines.length}\nOthers:\n${others}\nNote: Counted every API line${found.sources.length ? ` from ${found.sources.join(", ")}` : ""} during ${span}.${capped}`,
         };
       }
       const picked = linesToRead([...found.lines, ...found.older]);
@@ -2563,13 +2564,13 @@ export async function executeStep(
       const named = (step.args?.service || "").trim();
       if (!named) return { ok: false, summary: "No service in that question matched the registry, so nothing was read." };
       const name = safeName(named);
-      return { ok: true, summary: await readServiceSignals(name, "prometheus", step.args?.instances || "") };
+      return { ok: true, summary: await readServiceSignals(name, "prometheus", step.args?.instances || "", logWindow(step.args?.question || "")) };
     }
     if (step.tool === "grafana.query") {
       const named = (step.args?.service || "").trim();
       if (!named) return { ok: false, summary: "No service in that question matched the registry, so nothing was read." };
       const name = safeName(named);
-      return { ok: true, summary: await readServiceSignals(name, "grafana") };
+      return { ok: true, summary: await readServiceSignals(name, "grafana", "", logWindow(step.args?.question || "")) };
     }
     if (step.tool === "azure.health") {
       return { ok: true, summary: await azureResourceHealth(step.args?.group || step.args?.resourceGroup || "") };
@@ -3220,11 +3221,11 @@ async function metricsDatasource() {
   return metricsUidCache;
 }
 
-export async function queryGrafanaSeries(expr: string, timeoutMs = 8000): Promise<SeriesBody> {
+export async function queryGrafanaSeries(expr: string, timeoutMs = 8000, at?: number): Promise<SeriesBody> {
   const target = await metricsDatasource();
   if (!target) throw new Error("Grafana metrics are not connected");
   const res = await fetch(
-    `${target.url}/api/datasources/proxy/uid/${encodeURIComponent(target.uid)}/api/v1/query?query=${encodeURIComponent(expr)}`,
+    `${target.url}/api/datasources/proxy/uid/${encodeURIComponent(target.uid)}/api/v1/query?query=${encodeURIComponent(expr)}${at ? `&time=${at}` : ""}`,
     { headers: target.headers, signal: AbortSignal.timeout(timeoutMs) },
   );
   if (res.status === 401 || res.status === 403) throw new Error("Grafana did not accept the console sign-in.");
@@ -3258,11 +3259,35 @@ function escapeProm(value: string) {
   return value.replace(/[.+*?^${}()|[\]\\]/g, "\\$&");
 }
 
+type Reading = { now?: number; average?: number; peak?: number; before?: number };
+
+/** One number over the time asked about: "average 1.4%, peak 3.0% (before: average 1.3%)". Without a time, the number now. */
+function overTime(reading: Reading, unit: "pct" | "bytes", window: boolean) {
+  const show = (value?: number) => (value === undefined ? "n/a" : readingNumber(value, unit));
+  if (!window || reading.average === undefined) return show(reading.now);
+  return `average ${show(reading.average)}, peak ${show(reading.peak)}${reading.before === undefined ? "" : ` (before: average ${show(reading.before)})`}`;
+}
+
+/** What in these numbers could slow a service down. Fixed limits, so the same numbers always give the same words. */
+function loadSigns(place: string, container: string, own: { cpu: Reading; memory: Reading }, host: { cpu: Reading; memory: Reading; disk: Reading }) {
+  const top = (reading: Reading) => reading.peak ?? reading.now ?? 0;
+  const signs: string[] = [];
+  if (top(host.cpu) >= 85) signs.push(`${place} reached ${readingNumber(top(host.cpu), "pct")} CPU`);
+  if (top(host.memory) >= 90) signs.push(`${place} reached ${readingNumber(top(host.memory), "pct")} memory`);
+  if ((host.disk.now ?? 0) >= 90) signs.push(`the disk of ${place} is ${readingNumber(host.disk.now!, "pct")} full`);
+  const rose = (reading: Reading, least: number) => reading.average !== undefined && reading.before !== undefined && reading.average >= reading.before * 1.5 && reading.average - reading.before >= least;
+  if (rose(own.cpu, 10)) signs.push(`${container} on ${place} used more CPU than before`);
+  if (rose(own.memory, 200 * 1024 * 1024)) signs.push(`${container} on ${place} used more memory than before`);
+  if (rose(host.cpu, 15)) signs.push(`${place} as a whole used more CPU than before`);
+  return signs;
+}
+
 /**
- * The same container and host charts the Grafana metrics dashboards show.
+ * The same container and host charts the Grafana metrics dashboards show, for every server the service runs on.
+ * With a window, the numbers cover that time and are compared with the same length of time before it.
  * Prometheus is queried directly, or through the Grafana metrics datasource.
  */
-async function readServiceSignals(name: string, source: "prometheus" | "grafana", onlyInstances = "") {
+async function readServiceSignals(name: string, source: "prometheus" | "grafana", onlyInstances = "", window: LogWindow | null = null) {
   const known = await knownContainers();
   const containers = containerCandidates(safeName(name), known);
   const asked = containers.length ? containers : [safeName(name)];
@@ -3273,45 +3298,66 @@ async function readServiceSignals(name: string, source: "prometheus" | "grafana"
     .filter(Boolean);
   const selector = `name=~"${asked.join("|")}"${hosts.length ? `,instance=~"${hosts.map(escapeProm).join("|")}"` : ""}`;
   const query = source === "grafana" ? queryGrafanaSeries : queryPrometheus;
+  const at = window ? Math.floor(window.end / 1000) : undefined;
+  const span = window ? Math.max(60, Math.round((window.end - window.start) / 1000)) : 0;
+  const read = async (expr: string) => new Map(seriesRows(await query(expr, 8000, at)).map((row) => [row.instance, row.value]));
+  // The history is extra. When it cannot be read, the numbers of the moment still are.
+  const past = async (expr: string, time: number) => new Map(seriesRows(await query(expr, 20_000, time).catch(() => ({}) as SeriesBody)).map((row) => [row.instance, row.value]));
+  const measure = async (expr: string) => {
+    const range = `[${span}s:${Math.max(60, Math.ceil(span / 300))}s]`;
+    const [now, average, peak, before] = await Promise.all([
+      read(expr),
+      window ? past(`avg_over_time((${expr})${range})`, at!) : null,
+      window ? past(`max_over_time((${expr})${range})`, at!) : null,
+      window ? past(`avg_over_time((${expr})${range})`, at! - span) : null,
+    ]);
+    return (instance: string): Reading => ({ now: now.get(instance), average: average?.get(instance), peak: peak?.get(instance), before: before?.get(instance) });
+  };
   const [cpu, memory, receive, seen] = await Promise.all([
-    query(`sum by (instance) (rate(container_cpu_user_seconds_total{${selector}}[5m])) * 100`, 8000),
-    query(`sum by (instance) (container_memory_working_set_bytes{${selector}})`, 8000),
-    query(`sum by (instance) (rate(container_network_receive_bytes_total{${selector}}[5m]))`, 8000),
-    query(`max by (instance) (container_last_seen{${selector}})`, 8000),
+    measure(`sum by (instance) (rate(container_cpu_user_seconds_total{${selector}}[5m])) * 100`),
+    measure(`sum by (instance) (container_memory_working_set_bytes{${selector}})`),
+    read(`sum by (instance) (rate(container_network_receive_bytes_total{${selector}}[5m]))`),
+    read(`max by (instance) (container_last_seen{${selector}})`),
   ]);
-  const instances = [...new Set(seriesRows(seen).map((row) => row.instance))];
+  const instances = [...seen.keys()].sort();
   const label = source === "grafana" ? "Grafana metrics" : "Prometheus";
   if (!instances.length) return `${label} has no container series for ${asked.join(", ")}.`;
   const pattern = instances.map(escapeProm).join("|");
   const [hostCpu, hostMemory, hostDisk] = await Promise.all([
-    query(`100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle",instance=~"${pattern}"}[5m])) * 100)`, 8000),
-    query(
-      `(1 - (node_memory_MemAvailable_bytes{instance=~"${pattern}"} / node_memory_MemTotal_bytes{instance=~"${pattern}"})) * 100`,
-      8000,
-    ),
-    query(
+    measure(`100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle",instance=~"${pattern}"}[5m])) * 100)`),
+    measure(`(1 - (node_memory_MemAvailable_bytes{instance=~"${pattern}"} / node_memory_MemTotal_bytes{instance=~"${pattern}"})) * 100`),
+    read(
       `(1 - (node_filesystem_avail_bytes{instance=~"${pattern}",fstype!="tmpfs",mountpoint="/"} / node_filesystem_size_bytes{instance=~"${pattern}",fstype!="tmpfs",mountpoint="/"})) * 100`,
-      8000,
     ),
   ]);
-  const pick = (rows: { instance: string; value: number }[], instance: string) => rows.find((row) => row.instance === instance);
-  const containerLine = instances
-    .map((instance) => {
-      const cpuRow = pick(seriesRows(cpu), instance);
-      const memoryRow = pick(seriesRows(memory), instance);
-      const receiveRow = pick(seriesRows(receive), instance);
-      return `${instance}: CPU ${cpuRow ? readingNumber(cpuRow.value, "pct") : "n/a"}, memory ${memoryRow ? readingNumber(memoryRow.value, "bytes") : "n/a"}, receive ${receiveRow ? readingNumber(receiveRow.value, "Bps") : "n/a"}`;
-    })
-    .join("; ");
-  const hostLine = instances
-    .map((instance) => {
-      const cpuRow = pick(seriesRows(hostCpu), instance);
-      const memoryRow = pick(seriesRows(hostMemory), instance);
-      const diskRow = pick(seriesRows(hostDisk), instance);
-      return `${instance} host CPU ${cpuRow ? readingNumber(cpuRow.value, "pct") : "n/a"}, memory ${memoryRow ? readingNumber(memoryRow.value, "pct") : "n/a"}, disk ${diskRow ? readingNumber(diskRow.value, "pct") : "n/a"}`;
-    })
-    .join("; ");
-  return `${label} for ${asked.join(", ")}. ${containerLine}. ${hostLine}.`.slice(0, 1200);
+  const own = asked.join(" + ");
+  const signs: string[] = [];
+  let unread = false;
+  let compared = Boolean(window);
+  const rows = instances.map((instance) => {
+    const mine = { cpu: cpu(instance), memory: memory(instance) };
+    const host = { cpu: hostCpu(instance), memory: hostMemory(instance), disk: { now: hostDisk.get(instance) } };
+    signs.push(...loadSigns(instance, own, mine, host));
+    if ([mine.cpu, mine.memory, host.cpu, host.memory, host.disk].some((reading) => reading.now === undefined && !("average" in reading && reading.average !== undefined))) unread = true;
+    if ([mine.cpu, mine.memory, host.cpu, host.memory].some((reading) => reading.average === undefined)) compared = false;
+    const network = receive.get(instance);
+    const over = Boolean(window);
+    return [
+      `- ${instance}, only the ${own} container: CPU (share of one core) ${overTime(mine.cpu, "pct", over)}; memory ${overTime(mine.memory, "bytes", over)}; receiving ${network === undefined ? "n/a" : readingNumber(network, "Bps")}`,
+      `- ${instance}, the whole server: CPU ${overTime(host.cpu, "pct", over)}; memory ${overTime(host.memory, "pct", over)}; disk ${host.disk.now === undefined ? "n/a" : readingNumber(host.disk.now, "pct")} full`,
+    ].join("\n");
+  });
+  const when = !window
+    ? "right now"
+    : compared
+      ? `during ${window.label}. "Before" is the same length of time just before that`
+      : `during ${window.label}. Part of the history of that time could not be read; a number without an average is the last one of that time`;
+  const verdict = signs.length
+    ? `Signs of overload: ${signs.join("; ")}.`
+    : unread
+      ? "No sign of overload in the numbers that were read, but some are missing."
+      : `No sign of overload in CPU, memory or disk${compared ? " during that time" : ""}.`;
+  return `${label} for ${own}, ${when}.\n\n${rows.join("\n")}\n\n${verdict}`.slice(0, 4000);
 }
 
 export type Suggestion = { kind: "slow" | "errors"; service: string; host: string; prompt: string };

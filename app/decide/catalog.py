@@ -34,7 +34,7 @@ CATALOG: dict[str, dict[str, Any]] = {
     "prom.query": {
         "args": {"service": "service name", "container": "container label", "instances": "optional comma list of Prometheus hosts"},
         "required": ["service"],
-        "returns": "Container CPU, memory and network, plus host CPU, memory and disk, per host.",
+        "returns": "CPU, memory and network of the container alone, and CPU, memory and disk of the whole server, for every server it runs on. For the time the person named, compared with the time before it; the numbers right now when they named none.",
         "use": "Slow, latency, CPU, memory, load for one service. Narrow instances to the host the person named.",
     },
     "obs.service_health": {
