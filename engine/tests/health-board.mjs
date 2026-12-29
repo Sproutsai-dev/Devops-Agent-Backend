@@ -43,7 +43,7 @@ const prometheus = await listen((url) => {
     const add = (name, value) => result.push({ metric: { name, instance }, value: [now, String(value)] });
     if (/rate\(container_cpu/.test(query) && !query.includes("[1h:5m]")) names.forEach((name) => add(name, 0.5));
     if (/last_seen/.test(query)) names.forEach((name) => add(name, query.includes("min_over_time") ? now - 86000 : now));
-    if (query.includes("_over_time")) for (const [name, lived] of gone[instance] || []) add(name, query.includes("min_over_time") ? now - 600 - lived : now - 600);
+    if (/last_seen/.test(query)) for (const [name, lived] of gone[instance] || []) add(name, query.includes("min_over_time") ? now - 600 - lived : now - 600);
   }
   return { data: { result } };
 });
@@ -73,6 +73,14 @@ assert.equal(service.cpu_pct, 50);
 const db = Object.fromEntries((await board("sprouts-test-db")).map((item) => [item.name, item.status]));
 assert.deepEqual(db, { "mongodb-exporter": "healthy", old_service: "down", "qdrant-qdrant-1": "healthy" });
 assert.ok(!asked.some((path) => path.endsWith("/health/services")), "the API's list of scrape jobs is never used");
+
+// No server selected: the board behind the "is down" mails. Only the real service is news, and only once.
+const { healthNews } = await import("../lib/health-classify.ts");
+const mailed = {};
+const everywhere = await board("");
+assert.ok(everywhere.some((item) => item.name === "sproutsbackend" && item.status === "healthy"));
+assert.deepEqual(healthNews(everywhere, mailed, new Set()).map((item) => `${item.name} ${item.status}`), ["old_service down"]);
+assert.deepEqual(healthNews(everywhere, mailed, new Set()), []);
 
 console.log("health board: ok");
 process.exit(0);

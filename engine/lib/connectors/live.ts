@@ -3355,9 +3355,9 @@ async function containersFromLogs(env: string): Promise<string[]> {
   return (data.data || []).filter((name) => SERVICE_NAME.test(name) && !SKIP_CONTAINERS.has(name));
 }
 
-/** Seconds since cAdvisor last saw each container. A small age means the container is running. */
+/** Seconds since cAdvisor last saw each container. A small age means the container is running. Finished one-off containers are left out. */
 async function containerAges(selector: string) {
-  const seen = await queryPrometheus(selector, 8000);
+  const [seen, first] = await Promise.all([queryPrometheus(selector, 8000), promRows(`min by (name) (min_over_time(${selector}[24h]))`, 15000)]);
   const now = Date.now() / 1000;
   const freshest = new Map<string, number>();
   for (const row of seen.data?.result || []) {
@@ -3366,6 +3366,11 @@ async function containerAges(selector: string) {
     const age = now - Number(row.value?.[1] || 0);
     const previous = freshest.get(container);
     if (previous === undefined || age < previous) freshest.set(container, age);
+  }
+  // This board also decides the "is down" mails: a build or test container that finished is not an outage.
+  for (const [name, since] of byName(first)) {
+    const age = freshest.get(name);
+    if (age !== undefined && isFinishedOneOff(name, age, now - age - since)) freshest.delete(name);
   }
   return freshest;
 }
