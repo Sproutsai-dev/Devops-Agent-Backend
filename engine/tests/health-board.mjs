@@ -35,6 +35,7 @@ const api = await listen((url, body) => {
   return { docs: [], matched: 0 };
 });
 const prometheus = await listen((url) => {
+  if (url.pathname.endsWith("/label/instance/values")) return { data: Object.keys(HOSTS) };
   const query = url.searchParams.get("query") || "";
   const like = query.match(/instance=~?"([^"]*)"/)?.[1];
   const result = [];
@@ -73,6 +74,12 @@ assert.equal(service.cpu_pct, 50);
 const db = Object.fromEntries((await board("sprouts-test-db")).map((item) => [item.name, item.status]));
 assert.deepEqual(db, { "mongodb-exporter": "healthy", old_service: "down", "qdrant-qdrant-1": "healthy" });
 assert.ok(!asked.some((path) => path.endsWith("/health/services")), "the API's list of scrape jobs is never used");
+
+// The dots of the Health menu: only the server with the stopped service, counted from the same board.
+const dots = await handle(new Request("http://127.0.0.1/api/v1/health/servers", { headers: { authorization: `Bearer ${token}` } }), { params: Promise.resolve({ path: ["health", "servers"] }) });
+assert.deepEqual((await dots.json()).servers, [{ id: "sprouts-test-db", down: 1, degraded: 0 }]);
+const noToken = await handle(new Request("http://127.0.0.1/api/v1/health/servers"), { params: Promise.resolve({ path: ["health", "servers"] }) });
+assert.equal(noToken.status, 401);
 
 // No server selected: the board behind the "is down" mails. Only the real service is news, and only once.
 const { healthNews } = await import("../lib/health-classify.ts");
