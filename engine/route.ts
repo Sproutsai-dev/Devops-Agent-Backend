@@ -872,6 +872,12 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     return Response.json(await healthServices(instance));
   }
 
+  if (joined === "health/servers" && request.method === "GET") {
+    // Which servers have a problem, for the dots in the Health menu.
+    const { unhealthyServers } = await import("./lib/connectors/live");
+    return Response.json(await unhealthyServers(), { headers: NO_STORE });
+  }
+
   if (joined === "aws/resources" && request.method === "GET") {
     const { awsInventory } = await import("./lib/decide");
     return Response.json(await awsInventory(principal));

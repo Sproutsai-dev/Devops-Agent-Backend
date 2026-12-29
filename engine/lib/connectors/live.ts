@@ -3632,13 +3632,42 @@ function boardTile(
 
 const boardCache = new Map<string, { at: number; body: Awaited<ReturnType<typeof liveHealthUncached>> }>();
 
+const boardReads = new Map<string, ReturnType<typeof liveHealthUncached>>();
+
 export async function liveHealth(instance = "") {
   const key = safeInstance(instance);
   const hit = boardCache.get(key);
   if (hit && Date.now() - hit.at < 60_000) return hit.body;
-  const body = await liveHealthUncached(instance);
+  // The page and the menu dots ask at the same moment. They share one read.
+  let read = boardReads.get(key);
+  if (!read) {
+    read = liveHealthUncached(instance).finally(() => boardReads.delete(key));
+    boardReads.set(key, read);
+  }
+  const body = await read;
   boardCache.set(key, { at: Date.now(), body });
   return body;
+}
+
+export type ServerHealth = { id: string; down: number; degraded: number };
+
+/** The servers with a service that is down or degraded, counted from the same boards the Health page shows. */
+export async function unhealthyServers(): Promise<{ servers: ServerHealth[]; checked_at: string }> {
+  const ids = ((await listGrafanaServers()).entries || []).filter((entry) => entry.metrics).map((entry) => entry.id);
+  const found: ServerHealth[] = [];
+  let next = 0;
+  // Three servers at a time, so Prometheus and Loki are not asked about every server at once.
+  const worker = async () => {
+    while (next < ids.length) {
+      const id = ids[next++];
+      const services = (await liveHealth(id).catch(() => null))?.services || [];
+      const count = (status: string) => services.filter((service) => service.status === status).length;
+      const row = { id, down: count("down"), degraded: count("degraded") };
+      if (row.down || row.degraded) found.push(row);
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  return { servers: found.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id)), checked_at: new Date().toISOString() };
 }
 
 async function liveHealthUncached(
