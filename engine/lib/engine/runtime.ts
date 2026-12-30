@@ -259,6 +259,7 @@ function defaultPrompts(): PromptTemplate[] {
     { id: "p-cp", title: "Candidate platform", prompt: "Deploy frauddetection-cv to candidate platform", agent: "release", enabled: true, adminOnly: false },
     { id: "p-errors", title: "Recent errors", prompt: "Show errors for sproutsbackend in the last 30 minutes", agent: "operations", enabled: true, adminOnly: false },
     { id: "p-gold", title: "Full GOLD release", prompt: "Do a full release for assessment service", agent: "release", enabled: true, adminOnly: true },
+    { id: "p-audit", title: "Security audit", prompt: "Run a full security audit of all my cloud accounts, servers, DNS and monitoring", agent: "operations", enabled: true, adminOnly: true },
     { id: "p-rollback", title: "Rollback", prompt: "Rollback assessment-service to the previous GOLD tag", agent: "release", enabled: true, adminOnly: true },
   ];
 }
@@ -1335,7 +1336,7 @@ function workflowForDecision(decision: Decision, steps: Step[]) {
   }
   if (decision.intent === "containers") return "container_control";
   if (decision.intent === "ssh") return "ssh";
-  if (["logs", "metrics", "health", "azure", "cost", "cost_review", "jenkins_read"].includes(decision.intent)) return "investigate";
+  if (["logs", "metrics", "health", "azure", "cost", "cost_review", "security", "jenkins_read"].includes(decision.intent)) return "investigate";
   return "question";
 }
 
@@ -1789,7 +1790,7 @@ async function performStep(run: Run, step: Step, onProgress?: (update: { summary
         // AWS runs in the backend, which takes the approved step from the decision itself.
         result = await executeOnBackend(principal, run.run_id, step.id, run.plan.hash, globalStore.liveWrites && !run.shadow);
       } else {
-        result = await executeStep(step, globalStore.liveWrites && !run.shadow, onProgress);
+        result = await executeStep(step, globalStore.liveWrites && !run.shadow, onProgress, { chatId: run.chat_id, runId: run.run_id });
       }
     } catch (err) {
       result = { ok: false, summary: err instanceof Error ? err.message : String(err) };

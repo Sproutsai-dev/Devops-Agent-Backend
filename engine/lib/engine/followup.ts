@@ -44,6 +44,8 @@ export function wantsFollowUp(prompt: string, workflow: string, steps: DoneStep[
   const mode = followUpMode();
   if (mode === "off") return false;
   if (!["investigate", "question", "ssh", "operation", "investigation"].includes(workflow)) return false;
+  // The audit has read everything already, and says itself what it could not read.
+  if (steps.some((step) => step.tool === "security.audit")) return false;
   if (mode === "always") return true;
   const reads = steps.filter((step) => step.status && step.status !== "skipped");
   if (reads.some((step) => step.status === "failed")) return true;

@@ -40,6 +40,7 @@ export const STEP_LABELS: Record<string, string> = {
   "git.push_release": "Push the release branch",
   "cost.query": "Query Azure cost",
   "azure.cost_review": "Review Azure cost and VM usage for savings",
+  "security.audit": "Check the clouds, servers, DNS and monitoring for security holes",
   "report.render": "Render the cost report",
   "report.answer": "Answer from the figures in this chat",
   "nginx.site": "Change the nginx server block",

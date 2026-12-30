@@ -2352,6 +2352,7 @@ export async function executeStep(
   step: Step,
   liveWrites: boolean,
   onProgress?: (update: { summary: string; percent: number }) => void,
+  about: { chatId?: string; runId?: string } = {},
 ): Promise<{ ok: boolean; summary: string; failure?: BuildFailure }> {
   const write = step.tier !== "T0";
   try {
@@ -2587,6 +2588,11 @@ export async function executeStep(
       const days = Number(step.args?.days || 90);
       const review = await azureCostReview({ days: Number.isFinite(days) ? days : 90, from: step.args?.from || "", to: step.args?.to || "", group: step.args?.group || "", pdf: step.args?.pdf !== "no", onProgress });
       return { ok: review.ok, summary: review.summary };
+    }
+    if (step.tool === "security.audit") {
+      const { consoleAudit } = await import("../audit/console");
+      const audit = await consoleAudit({ scope: step.args?.scope, target: step.args?.target, domain: step.args?.domain, only: step.args?.only, chatId: about.chatId, runId: about.runId, onProgress });
+      return { ok: audit.ok, summary: audit.summary };
     }
     if (step.tool === "cost.query") {
       const now = new Date();
@@ -2890,6 +2896,10 @@ export function commandFor(step: { tool: string; job?: string; args?: Record<str
       return `grafana metrics query container cpu, memory, network, and host cpu, memory, disk for ${service}`;
     case "azure.cost_review":
       return `azure read every resource${step.args?.group ? ` in ${step.args.group}` : ""}, its Azure Monitor usage (CPU, memory, disk, traffic, storage, calls) and its Cost Management cost per day ${step.args?.from && step.args?.to ? `from ${step.args.from} to ${step.args.to}` : `over the last ${step.args?.days || 90} days`}, then list prices. Reads only.`;
+    case "security.audit":
+      return step.args?.only
+        ? `check finding ${step.args.only} again. Reads only.`
+        : `read ${step.args?.target || (step.args?.scope && step.args.scope !== "all" ? step.args.scope : "every connected cloud account, every server, DNS and the monitoring")} and look for open ports, data leaks, weak settings and signs of an attack. Reads only.`;
     case "azure.health":
       return step.args?.group
         ? `azure GET resources and resource health for resource group ${step.args.group}`
@@ -3779,7 +3789,7 @@ async function liveHealthUncached(
 // Operation tools ---------------------------------------------------------------------------------------------
 
 /** Run a built script on a server as one bash process. The caller already checked the tier and the approval. */
-async function runServerScript(machineId: string, script: string, service: string, view: SshView) {
+export async function runServerScript(machineId: string, script: string, service: string, view: SshView) {
   const located = await addressForMachine(machineId, "");
   if (!located.host) return { ok: false, summary: located.source || `No address was found for ${machineId}, so nothing was changed.` };
   // The exit code is printed, because the session reports only the output.

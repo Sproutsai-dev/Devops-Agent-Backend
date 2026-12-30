@@ -5,6 +5,7 @@
  * DECIDE_MODE=on (default) routes every chat question through the backend.
  * DECIDE_MODE=off keeps the older in-process planner, with writes removed.
  */
+import type { CloudAnswer } from "./audit/backend-clouds";
 import { backendAs } from "./core.js";
 import type { Principal } from "./engine/runtime";
 
@@ -372,6 +373,11 @@ export type AwsInventory = {
 
 export function awsInventory(principal: Principal) {
   return call<AwsInventory>(principal, "internal/aws/inventory").catch((err) => ({ connected: false, error: err instanceof Error ? err.message : "The backend did not answer." }) as AwsInventory);
+}
+
+/** The AWS or Google Cloud part of the security audit. The backend holds those logins. */
+export function auditCloud(cloud: "aws" | "gcp") {
+  return call<CloudAnswer>({ userId: "console", role: "admin", name: "Console", email: "" } as Principal, `internal/audit/${cloud}`);
 }
 
 export function gateAction(principal: Principal, runId: string, action: "approve" | "reject") {

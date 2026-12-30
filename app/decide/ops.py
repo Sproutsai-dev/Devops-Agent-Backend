@@ -190,6 +190,11 @@ def _az_undo(args: dict[str, str]) -> tuple[str, dict[str, Any], str]:
     name = az_option(tokens, "--name", "-n")
     rg = az_option(tokens, "--resource-group", "-g")
     tag = (re.search(r"ops-op=[a-f0-9]{10}", command) or [""])[0] if "ops-op=" in command else ""
+    if tuple(words) == ("network", "nsg", "rule", "create"):
+        # A rule is part of its firewall, so it is not in Azure's list of resources and the general cleanup cannot see it.
+        sub = az_option(tokens, "--subscription")
+        undo = ["network", "nsg", "rule", "delete", "-g", rg, "--nsg-name", az_option(tokens, "--nsg-name"), "-n", name, *(["--subscription", sub] if sub else [])]
+        return REVERSIBLE, {"tool": "az.call", "args": {"command": "az " + " ".join(shlex.quote(t) for t in undo)}}, ""
     if verb == "create":
         long = group in _AZ_LONG
         waits = f"Azure to finish creating {' '.join(group)} {name}".strip() if (long or "--no-wait" in tokens) else ""

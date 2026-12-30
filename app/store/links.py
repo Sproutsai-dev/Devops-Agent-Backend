@@ -44,6 +44,7 @@ RULES: dict[str, dict[str, str]] = {
     "alerts": {"remediation_ids": "remediations"},
     "incident_lessons": {"last_remediation_id": "remediations"},
     "reports": {"run_id": "runs"},
+    "security_audits": {"run_id": "runs", "chat_id": "chats"},
     "emails": {"related_run_id": "runs", "notification_ids": "notifications"},
     "mail_outbox": {"ref": "runs"},
     "notifications": {"run_id": "runs"},
