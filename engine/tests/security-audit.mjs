@@ -560,6 +560,13 @@ await test("every check in the code has been proven above", () => {
   console.log(`   ${rules.size} checks in the engine, each found its planted problem`);
 });
 
+await test("an audit that could read nothing never says that all is well", async () => {
+  const blind = await securityAudit({ scope: "servers", runId: "R-9" }, deps({ run: async () => ({ ok: false, summary: "Could not connect" }) }));
+  assert.equal(blind.ok, blind.findings.length > 0);
+  assert.doesNotMatch(blind.summary, /no problems found\./);
+  assert.match(blind.summary, /could not read anything|could be read|problems? found/);
+});
+
 await test("the report shows coverage and the map", () => {
   const card = JSON.parse(/<!--report:security_audit ([\s\S]*?)-->/.exec(full.summary)[1]);
   assert.ok(card.coverage.some((row) => row.source === "server" && row.part === "off-1" && row.state === "not checked"));

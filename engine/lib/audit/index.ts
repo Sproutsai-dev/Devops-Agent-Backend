@@ -185,7 +185,10 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
     return { ok: true, summary: `Fixed: ${ids.join(", ")}. The same check no longer finds ${ids.length === 1 ? "it" : "them"}.${missing.length ? ` Not everything could be read this time: ${missing.slice(0, 3).join(" ")}` : ""}`, findings: [], missing };
   }
 
-  const nothing = !total.checked.length && !findings.length;
+  const covered = coverageOf(total.coverage);
+  const reached = covered.rows.filter((row) => row.state !== "not checked").length;
+  // "No problems found" is only true of what was read.
+  const nothing = !findings.length && (covered.rows.length ? !reached : !total.checked.length);
   if (nothing) return { ok: false, summary: `The audit could not read anything.\n${missing.map((line) => `- ${line}`).join("\n")}`, findings, missing };
 
   tell("Writing the report", 90);
@@ -205,7 +208,7 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
   }
 
   const lines = [
-    `Security audit of ${about}: ${problems ? `${plural(problems, "problem")} found` : "no problems found"}${problems ? ` (${(["critical", "high", "medium", "low"] as Severity[]).filter((level) => counts[level]).map((level) => `${counts[level]} ${level}`).join(", ")})` : ""}.`,
+    `Security audit of ${about}: ${problems ? `${plural(problems, "problem")} found` : reached < covered.rows.length ? `no problems found in the ${reached} of ${covered.rows.length} parts that could be read` : "no problems found"}${problems ? ` (${(["critical", "high", "medium", "low"] as Severity[]).filter((level) => counts[level]).map((level) => `${counts[level]} ${level}`).join(", ")})` : ""}.`,
     "Nothing was changed. The audit only reads.",
     ...(before ? [`Since the audit of ${before.at}: ${before.new.length} new, ${before.gone} no longer there.`] : []),
     `Checked: ${total.checked.join("; ")}.`,
@@ -218,7 +221,6 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
   lines.push(...listed);
   const fixable = findings.filter((item) => item.fix?.length).length;
   if (problems) lines.push("", `To fix one, write "fix finding ${findings[0].id}". ${fixable ? `For ${fixable} of them the exact steps are ready. ` : ""}Nothing runs before an admin approves the plan.`);
-  const covered = coverageOf(total.coverage);
   if (covered.rows.length) lines.push("", `Coverage: ${covered.text}`, ...covered.rows.filter((row) => row.state !== "checked").slice(0, 30).map((row) => `- ${AREAS[row.source]}, ${row.part}: ${row.state}${row.note ? `, ${row.note}` : ""}`));
   if (missing.length) lines.push("", "Not checked", ...missing.map((line) => `- ${line}`));
 
