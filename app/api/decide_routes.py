@@ -472,6 +472,15 @@ def build_router(prefix: str, current_principal: Callable[..., Principal]) -> AP
         scan = cached_scan() or {}
         return {"connected": True, "scanned_at": scan.get("scanned_at", ""), "matrix": scan.get("matrix") or [], **inv}
 
+    @router.get("/audit/{cloud}")
+    def audit_cloud(cloud: str, principal: Principal = Depends(current_principal)):
+        """The AWS or Google Cloud part of the security audit. Reads only."""
+        from app.connectors import aws_audit, gcp_audit
+
+        if cloud not in {"aws", "gcp"}:
+            raise HTTPException(404, "unknown cloud")
+        return (aws_audit if cloud == "aws" else gcp_audit).run()
+
     @router.post("/chats/{chat_id}/open-ask")
     def open_ask(chat_id: str, body: OpenAskIn, principal: Principal = Depends(current_principal)):
         """A run stopped for a missing value: the person's next message is read as the answer, with the progress so far."""

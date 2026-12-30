@@ -187,6 +187,7 @@ CONSOLE_COLLECTIONS = {
     "approval_tokens",
     "reports",
     "deployments",
+    "security_audits",
 }
 
 

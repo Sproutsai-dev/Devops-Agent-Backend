@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 PLAN_TIMEOUT = float(os.environ.get("DECIDE_PLAN_TIMEOUT", "75"))
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="claude-plan")
 
-PlannerIntent = Literal["cost_review", "azure", "cost", "metrics", "health", "logs", "jenkins_read", "ssh", "containers", "operate", "edge", "answer", "explain", "reply", "deploy", "release", "operation", "aws"]
+PlannerIntent = Literal["cost_review", "security", "azure", "cost", "metrics", "health", "logs", "jenkins_read", "ssh", "containers", "operate", "edge", "answer", "explain", "reply", "deploy", "release", "operation", "aws"]
 
 
 class Arg(BaseModel):

@@ -34,6 +34,7 @@ const READS = new Set([
   "grafana.query",
   "azure.health",
   "azure.cost_review",
+  "security.audit",
   "cost.query",
   "vm.status",
   "vm.ssh",
@@ -279,7 +280,7 @@ function workflowFor(prompt: string, steps: PlannedStep[]) {
   if (steps.some((item) => item.tool === "jenkins.build") && /\b(staging|dev[ -]?deploy)\b/i.test(userSentence(prompt))) return "staging";
   if (steps.some((item) => item.tool === "jenkins.build")) return "action";
   if (steps.every((item) => item.tool === "vm.ssh")) return "ssh";
-  if (steps.some((item) => ["obs.service_health", "logs.search", "prom.query", "grafana.query", "azure.health", "azure.cost_review"].includes(item.tool))) return "investigate";
+  if (steps.some((item) => ["obs.service_health", "logs.search", "prom.query", "grafana.query", "azure.health", "azure.cost_review", "security.audit"].includes(item.tool))) return "investigate";
   if (steps.some((item) => item.tool === "jenkins.query") && /\b(fail|failed|failure|console|test)\b/i.test(userSentence(prompt))) return "investigate";
   if (steps.some((item) => item.tool === "vm.ssh")) return "ssh";
   return "question";
@@ -345,7 +346,7 @@ function planningContext(prompt: string, jenkinsBrief: string, azureBrief = "", 
     "Read the person's question and the context below, then design the plan. Do not assume a fixed sequence.",
     'An explanation, a summary, or any question that should not run a tool uses {"reply":"plain sentences"} and no steps.',
     'A tool plan uses {"steps":[{"tool":"","args":{}}]}. Use at most six steps, and only steps the question needs.',
-    "Read tools: release.branch, obs.service_health, logs.search, prom.query, grafana.query, azure.health, azure.cost_review (args days; Azure inventory, cost and 90-day VM CPU and memory joined into savings with a PDF), cost.query, vm.status, vm.ssh, obs.verify_release, edge.instruct, jenkins.query, acr.name, github.reach, github.commits, approvals.list, catalog.staging, prometheus.ready, grafana.metrics_status, grafana.logs_status, plan.hold.",
+    "Read tools: release.branch, obs.service_health, logs.search, prom.query, grafana.query, azure.health, azure.cost_review (args days; Azure inventory, cost and 90-day VM CPU and memory joined into savings with a PDF), security.audit (args scope, target; a read-only security check of clouds, servers, DNS and monitoring with a solution per finding), cost.query, vm.status, vm.ssh, obs.verify_release, edge.instruct, jenkins.query, acr.name, github.reach, github.commits, approvals.list, catalog.staging, prometheus.ready, grafana.metrics_status, grafana.logs_status, plan.hold.",
     "logs.search is not an error search. args.service is the registry name. args.query is a short text filter for the lines to scrape, or empty when every recent line for that service matters. args.find is what to identify, in the person's words, such as the API that appears most often. If the person names a clock range, set args.from and args.to to those times, for example 11:42am and 12:20pm. A period such as the last 5 hours is read from the question itself, and the last 30 minutes are used when the question names no time. Leave both empty when no range was named. Use an error filter only when the person asked about errors. Do not add health or metrics to a question that only asks what the logs show.",
     "Write tools, only when the person said stop, start, or restart: vm.containers. Deploys are planned elsewhere; never return jenkins.build.",
     "A question about a server, its containers, or a shell command uses vm.ssh. args.machine is a machine id from the list. args.command is the shell that answers the question. Write that command yourself on one line. Pipes into grep, head, tail, awk, sort, uniq, wc, cut, tr, column or jq, pipes into xargs followed by a read command, and && between commands are allowed. Loops, ;, a lone &, $( ), backticks and redirection are refused, so do not use them. Do not refuse, and do not tell the person the command is outside a list.",

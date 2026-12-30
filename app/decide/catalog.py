@@ -19,6 +19,17 @@ CATALOG: dict[str, dict[str, Any]] = {
         "returns": "One deep read of every Azure resource (VMs, disks, storage accounts, key vaults, registries, IPs, everything else): usage over the days (CPU, memory, storage, traffic, calls), cost per resource, service and week, the next 30 days estimated, savings, what was missing, and a PDF.",
         "use": "Any question about Azure usage or cost over a period: a cost or usage report, an estimate or forecast, cost per VM or service, savings, right-sizing, unused resources. It already covers usage, so add no other step for it.",
     },
+    "security.audit": {
+        "args": {
+            "scope": "all | azure | aws | gcp | servers | dns | monitoring; all unless the person names one part",
+            "target": "optional: one server or resource the person names",
+            "domain": "optional: a domain the person names, for the DNS checks",
+            "only": "optional: finding ids such as A-1B2C3D, to see whether they are fixed",
+        },
+        "required": [],
+        "returns": "A read-only security check of every cloud account, the inside of every server (containers, nginx, sign-ins, updates), DNS, certificates and monitoring: open ports, data leaks, weak settings and signs of an attack, each with a severity and a solution, and a PDF.",
+        "use": "Any order for a security audit, scan or diagnostic, and questions about loopholes, leaks, attacks or what is open to the internet. It covers everything itself, so add no other step for it. It changes nothing.",
+    },
     "azure.health": {
         "args": {"group": "optional Azure resource group"},
         "required": [],
@@ -209,6 +220,7 @@ CATALOG: dict[str, dict[str, Any]] = {
 # The intent each tool belongs to, used to check a plan the planner drafted.
 PLANNER_TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
     "cost_review": frozenset({"azure.cost_review"}),
+    "security": frozenset({"security.audit"}),
     "azure": frozenset({"azure.health", "az.call"}),
     "cost": frozenset({"cost.query"}),
     "metrics": frozenset({"prom.query", "obs.service_health"}),
@@ -222,7 +234,7 @@ PLANNER_TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
     "answer": frozenset({"report.answer"}),
     "operation": frozenset(
         {"vm.ssh", "vm.status", "vm.inspect", "vm.containers", "vm.write_file", "vm.edit_file", "vm.cron", "nginx.site", "vm.certbot", "dns.check", "https.check",
-         "aws.call", "aws.route53_record", "jenkins.read_config", "jenkins.repos", "jenkins.create_job", "jenkins.query", "az.call", "jenkins.delete_job"}
+         "aws.call", "aws.route53_record", "jenkins.read_config", "jenkins.repos", "jenkins.create_job", "jenkins.query", "az.call", "jenkins.delete_job", "security.audit"}
     ),
     "aws": frozenset({"aws.call", "aws.route53_record", "dns.check"}),
 }

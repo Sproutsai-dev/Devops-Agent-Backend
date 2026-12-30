@@ -41,6 +41,7 @@ TOOLS_BY_INTENT: dict[str, frozenset[str]] = {
     "azure": frozenset({"azure.health"}),
     "cost": frozenset({"cost.query"}),
     "cost_review": frozenset({"azure.cost_review"}),
+    "security": frozenset({"security.audit"}),
     "jenkins_read": frozenset({"jenkins.query"}),
     "ssh": frozenset({"vm.ssh", "vm.status", "vm.inspect"}),
     "containers": frozenset({"vm.containers", "vm.status"}),

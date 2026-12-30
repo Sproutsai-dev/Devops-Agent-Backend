@@ -100,7 +100,7 @@ def register(run_id: str, decision: dict[str, Any], principal: dict[str, Any], s
         raise GateError(409, f"The plan is below {review_threshold()}% confidence and has not been reviewed.")
     writes = [s for s in steps if _is_write(s)]
     role = decision.get("requester_role") or principal.get("role", "member")
-    state = "approved" if (not writes or (role == "admin" and not admin_writes_need_approval())) else "awaiting_approval"
+    state = "approved" if (not writes or (role == "admin" and not admin_writes_need_approval() and not (decision.get("constraints") or {}).get("must_approve"))) else "awaiting_approval"
     st.claim("decisions", decision["id"], {"status": "planned"}, {"status": "running", "run_id": run_id})
     return st.put(
         GATES,

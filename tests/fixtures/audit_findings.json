@@ -1,0 +1,462 @@
+[
+ {
+  "rule": "root-key",
+  "severity": "critical",
+  "area": "Access",
+  "target": "AWS root user",
+  "title": "The AWS root user has access keys",
+  "evidence": "The account summary shows an active root access key.",
+  "risk": "Whoever has this key owns the whole account.",
+  "solution": [
+   "Find what uses it, and give that its own IAM role.",
+   "Delete the key."
+  ],
+  "source": "aws",
+  "id": "A-10BF0B",
+  "sure": true
+ },
+ {
+  "source": "azure",
+  "rule": "public-blobs",
+  "severity": "critical",
+  "area": "Data leak",
+  "target": "photos",
+  "title": "Anyone can read files in the storage account photos",
+  "evidence": "Public containers: public (can be listed too).",
+  "risk": "Everything in these containers can be downloaded without signing in, and search tools index such containers.",
+  "solution": [
+   "Check whether a website uses these files. If so, move only those files to their own account.",
+   "Turn off anonymous access for the whole account.",
+   "Give apps access with a managed identity or a short-lived link."
+  ],
+  "fix": [
+   {
+    "tool": "az.call",
+    "args": {
+     "command": "az storage account update -g rg -n photos --allow-blob-public-access false",
+     "undo": "az storage account update -g rg -n photos --allow-blob-public-access true"
+    }
+   }
+  ],
+  "effect": "Pages or apps that load these files without signing in stop showing them.",
+  "id": "A-6884A4",
+  "sure": true
+ },
+ {
+  "rule": "open-data",
+  "severity": "critical",
+  "source": "azure",
+  "area": "Exposure",
+  "target": "qdrant-node1",
+  "title": "MongoDB (27017) on qdrant-node1 is open to the internet",
+  "evidence": "52.10.0.1, ports open in the cloud firewall: 22, 80, 443, 27017. rule mongo in nsg1 allows any source, rule ssh in nsg1 allows any source, rule web in nsg1 allows any source. Listening on the server: 27017 mongod. Connected from outside right now: 203.0.113.9.",
+  "risk": "Anyone on the internet can try to read, change or delete this data. Bots find an open database within hours, and one without a password is copied or wiped at once.",
+  "solution": [
+   "Close port 27017 for the internet in the cloud firewall.",
+   "Let the apps that need it connect over the private network or Tailscale.",
+   "Check that the database asks for a password, and change that password, because it was reachable from anywhere."
+  ],
+  "commands": [
+   "az network nsg rule create -g rg --nsg-name nsg1 -n audit-deny-27017 --priority 299 --direction Inbound --access Deny --protocol Tcp --source-address-prefixes Internet --source-port-ranges '*' --destination-address-prefixes '*' --destination-port-ranges 27017"
+  ],
+  "fix": [
+   {
+    "tool": "az.call",
+    "args": {
+     "command": "az network nsg rule create -g rg --nsg-name nsg1 -n audit-deny-27017 --priority 299 --direction Inbound --access Deny --protocol Tcp --source-address-prefixes Internet --source-port-ranges '*' --destination-address-prefixes '*' --destination-port-ranges 27017"
+    }
+   }
+  ],
+  "keepSome": {
+   "ports": [
+    27017
+   ],
+   "seen": [
+    "203.0.113.9"
+   ],
+   "steps": [
+    {
+     "tool": "az.call",
+     "args": {
+      "command": "az network nsg rule create -g rg --nsg-name nsg1 -n audit-allow-27017 --priority 298 --direction Inbound --access Allow --protocol Tcp --source-address-prefixes __ALLOW__ --source-port-ranges '*' --destination-address-prefixes '*' --destination-port-ranges 27017"
+     }
+    },
+    {
+     "tool": "az.call",
+     "args": {
+      "command": "az network nsg rule create -g rg --nsg-name nsg1 -n audit-deny-27017 --priority 299 --direction Inbound --access Deny --protocol Tcp --source-address-prefixes Internet --source-port-ranges '*' --destination-address-prefixes '*' --destination-port-ranges 27017"
+     }
+    }
+   ]
+  },
+  "effect": "1 outside address connected right now would be cut off unless you allow it. Anything that connects from outside on this port stops working. Private network traffic is not affected.",
+  "sure": true,
+  "id": "A-42E213"
+ },
+ {
+  "source": "server",
+  "target": "qdrant-node1",
+  "rule": "privileged-container",
+  "severity": "high",
+  "area": "Configuration",
+  "title": "1 container on qdrant-node1 has full rights over the server",
+  "evidence": "Privileged, or with system rights: api.",
+  "risk": "Whoever breaks into such a container controls the whole server.",
+  "solution": [
+   "Take privileged and cap_add out of the compose file, and give back only the single right it needs.",
+   "Start the container again and test it."
+  ],
+  "effect": "The container restarts, and a feature that needed the right stops working.",
+  "id": "A-9BA2D5",
+  "sure": true
+ },
+ {
+  "source": "server",
+  "target": "qdrant-node1",
+  "rule": "docker-sock",
+  "severity": "high",
+  "area": "Configuration",
+  "title": "1 container on qdrant-node1 can control Docker",
+  "evidence": "The Docker socket is mounted in api.",
+  "risk": "This is the same as root on the server.",
+  "solution": [
+   "Remove the mount where it is not needed.",
+   "Where it is needed, put a socket proxy in between that only allows reads."
+  ],
+  "effect": "The container restarts.",
+  "id": "A-451D56",
+  "sure": true
+ },
+ {
+  "source": "monitoring",
+  "rule": "monitoring-open",
+  "severity": "high",
+  "area": "Data leak",
+  "target": "Prometheus",
+  "title": "Prometheus can be read by everybody on the internet",
+  "evidence": "A request without a login returned its details. Its address is public.",
+  "risk": "Strangers see your servers, services and errors, which is the map for an attack.",
+  "solution": [
+   "Put a login in front of it, for example basic auth in nginx.",
+   "Close its port for the internet, or allow only your addresses.",
+   "Give the login to Grafana and to this agent."
+  ],
+  "effect": "Grafana, this agent and everything else that reads it needs the login at the same moment.",
+  "id": "A-A5079A",
+  "sure": true
+ },
+ {
+  "source": "dns",
+  "rule": "dangling-cname",
+  "severity": "high",
+  "area": "DNS and mail",
+  "target": "shop.example.com",
+  "title": "A stranger could take over shop.example.com",
+  "evidence": "It is a CNAME to old-shop.azurewebsites.net, which does not exist.",
+  "risk": "Anybody can register that name again and then show their own page under your domain, and collect passwords there.",
+  "solution": [
+   "Check that nobody needs this name.",
+   "Delete the record."
+  ],
+  "commands": [
+   "dig +short shop.example.com CNAME"
+  ],
+  "effect": "The name stops existing. It does not lead anywhere today.",
+  "id": "A-877F63",
+  "sure": true
+ },
+ {
+  "source": "dns",
+  "rule": "tool-public",
+  "severity": "high",
+  "area": "Exposure",
+  "target": "jenkins.example.com",
+  "title": "Jenkins at jenkins.example.com can be reached from the whole internet",
+  "evidence": "A plain request from outside answered 403, version 2.440.1.",
+  "risk": "It has a sign-in page, so attackers can guess passwords and use every new flaw in it.",
+  "solution": [
+   "Allow only your VPN or office addresses in front of it, or serve it on Tailscale only.",
+   "Then remove the public DNS record."
+  ],
+  "effect": "People and webhooks that use jenkins.example.com from elsewhere have to come through the VPN. For Jenkins, keep GitHub's webhook addresses allowed.",
+  "id": "A-40966E",
+  "sure": true
+ },
+ {
+  "source": "server",
+  "target": "qdrant-node1",
+  "rule": "security-updates",
+  "severity": "high",
+  "area": "Updates",
+  "title": "qdrant-node1 misses 1 security update",
+  "evidence": "Among them openssl. Ubuntu 22.04 LTS, kernel 5.15.0, running for 100 days.",
+  "risk": "The flaws these updates close are public, and tools to use them exist.",
+  "solution": [
+   "Take a snapshot of the disk.",
+   "Install the security updates at a quiet moment.",
+   "Restart the server if the kernel is among them."
+  ],
+  "fix": [
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "qdrant-node1",
+     "command": "sudo apt-get update"
+    }
+   },
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "qdrant-node1",
+     "command": "sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -y --only-upgrade install openssl"
+    }
+   }
+  ],
+  "effect": "Services whose package is updated restart for a few seconds. The agent does not restart the server itself.",
+  "id": "A-55CB07",
+  "sure": true
+ },
+ {
+  "source": "server",
+  "target": "qdrant-node1",
+  "rule": "ssh-password",
+  "severity": "medium",
+  "area": "Access",
+  "title": "qdrant-node1 lets people sign in with a password",
+  "evidence": "SSH accepts passwords. 900 failed sign-ins in the last 7 days. Nobody signed in with a password in that time.",
+  "risk": "Bots try thousands of passwords a day. One weak password is enough.",
+  "solution": [
+   "Check that everybody who needs the server has a key on it.",
+   "Turn password sign-in off.",
+   "Keep one session open while you test a new sign-in."
+  ],
+  "fix": [
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "qdrant-node1",
+     "command": "sudo sed -i.bak-audit -E -e 's/^#?[[:space:]]*PasswordAuthentication .*/PasswordAuthentication no/I' -e 's/^#?[[:space:]]*KbdInteractiveAuthentication .*/KbdInteractiveAuthentication no/I' /etc/ssh/sshd_config",
+     "undo": "sudo cp /etc/ssh/sshd_config.bak-audit /etc/ssh/sshd_config"
+    }
+   },
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "qdrant-node1",
+     "command": "sudo sshd -t && sudo systemctl reload ssh"
+    }
+   }
+  ],
+  "effect": "Only sign-ins with a key work afterwards. Accounts with a key now: azureuser.",
+  "id": "A-236590",
+  "sure": true
+ },
+ {
+  "rule": "open-sign-in",
+  "severity": "medium",
+  "source": "azure",
+  "area": "Exposure",
+  "target": "qdrant-node1",
+  "title": "SSH (22) on qdrant-node1 is open to the internet",
+  "evidence": "52.10.0.1, ports open in the cloud firewall: 22, 80, 443, 27017. rule mongo in nsg1 allows any source, rule ssh in nsg1 allows any source, rule web in nsg1 allows any source. Listening on the server: 22 sshd.",
+  "risk": "Bots try passwords and stolen keys on it all day, and any new flaw in the service can be used from anywhere.",
+  "solution": [
+   "Close port 22 for the internet in the cloud firewall.",
+   "Keep access only for your office or VPN address, or use Tailscale and close it completely."
+  ],
+  "commands": [
+   "az network nsg rule create -g rg --nsg-name nsg1 -n audit-deny-22 --priority 299 --direction Inbound --access Deny --protocol Tcp --source-address-prefixes Internet --source-port-ranges '*' --destination-address-prefixes '*' --destination-port-ranges 22"
+  ],
+  "fix": [
+   {
+    "tool": "az.call",
+    "args": {
+     "command": "az network nsg rule create -g rg --nsg-name nsg1 -n audit-deny-22 --priority 299 --direction Inbound --access Deny --protocol Tcp --source-address-prefixes Internet --source-port-ranges '*' --destination-address-prefixes '*' --destination-port-ranges 22"
+    }
+   }
+  ],
+  "keepSome": {
+   "ports": [
+    22
+   ],
+   "seen": [],
+   "steps": [
+    {
+     "tool": "az.call",
+     "args": {
+      "command": "az network nsg rule create -g rg --nsg-name nsg1 -n audit-allow-22 --priority 298 --direction Inbound --access Allow --protocol Tcp --source-address-prefixes __ALLOW__ --source-port-ranges '*' --destination-address-prefixes '*' --destination-port-ranges 22"
+     }
+    },
+    {
+     "tool": "az.call",
+     "args": {
+      "command": "az network nsg rule create -g rg --nsg-name nsg1 -n audit-deny-22 --priority 299 --direction Inbound --access Deny --protocol Tcp --source-address-prefixes Internet --source-port-ranges '*' --destination-address-prefixes '*' --destination-port-ranges 22"
+     }
+    }
+   ]
+  },
+  "effect": "Anything that connects from outside on this port stops working. This agent and the Jenkins deploys use SSH too: keep their addresses, or check first that they reach the server over Tailscale. Private network traffic is not affected.",
+  "sure": true,
+  "id": "A-A5C386"
+ },
+ {
+  "rule": "open-sign-in",
+  "severity": "medium",
+  "source": "aws",
+  "area": "Exposure",
+  "target": "web-1",
+  "title": "SSH (22) on web-1 is open to the internet",
+  "evidence": "3.3.3.3, ports open in the cloud firewall: 22. security group sg allows 22 from anywhere. The server could not be opened, so what listens there is not known.",
+  "risk": "Bots try passwords and stolen keys on it all day, and any new flaw in the service can be used from anywhere.",
+  "solution": [
+   "Close port 22 for the internet in the cloud firewall.",
+   "Keep access only for your office or VPN address, or use Tailscale and close it completely."
+  ],
+  "commands": [
+   "aws ec2 revoke-security-group-ingress --region ap-south-1 --group-id sg-1 --protocol tcp --port 22 --cidr 0.0.0.0/0"
+  ],
+  "fix": [
+   {
+    "tool": "aws.call",
+    "args": {
+     "service": "ec2",
+     "operation": "revoke_security_group_ingress",
+     "params": "{\"GroupId\":\"sg-1\",\"IpPermissions\":[{\"IpProtocol\":\"tcp\",\"FromPort\":22,\"ToPort\":22,\"IpRanges\":[{\"CidrIp\":\"0.0.0.0/0\"}]}]}",
+     "region": "ap-south-1",
+     "undo": "{\"service\":\"ec2\",\"operation\":\"authorize_security_group_ingress\",\"params\":{\"GroupId\":\"sg-1\",\"IpPermissions\":[{\"IpProtocol\":\"tcp\",\"FromPort\":22,\"ToPort\":22,\"IpRanges\":[{\"CidrIp\":\"0.0.0.0/0\"}]}]}}"
+    }
+   }
+  ],
+  "keepSome": {
+   "ports": [
+    22
+   ],
+   "seen": [],
+   "steps": [
+    {
+     "tool": "aws.call",
+     "args": {
+      "service": "ec2",
+      "operation": "authorize_security_group_ingress",
+      "params": "{\"GroupId\":\"sg-1\",\"IpPermissions\":[{\"IpProtocol\":\"tcp\",\"FromPort\":22,\"ToPort\":22,\"IpRanges\":[{\"CidrIp\":\"__ALLOW__\"}]}]}",
+      "region": "ap-south-1",
+      "undo": "{\"service\":\"ec2\",\"operation\":\"revoke_security_group_ingress\",\"params\":{\"GroupId\":\"sg-1\",\"IpPermissions\":[{\"IpProtocol\":\"tcp\",\"FromPort\":22,\"ToPort\":22,\"IpRanges\":[{\"CidrIp\":\"__ALLOW__\"}]}]}}"
+     }
+    },
+    {
+     "tool": "aws.call",
+     "args": {
+      "service": "ec2",
+      "operation": "revoke_security_group_ingress",
+      "params": "{\"GroupId\":\"sg-1\",\"IpPermissions\":[{\"IpProtocol\":\"tcp\",\"FromPort\":22,\"ToPort\":22,\"IpRanges\":[{\"CidrIp\":\"0.0.0.0/0\"}]}]}",
+      "region": "ap-south-1",
+      "undo": "{\"service\":\"ec2\",\"operation\":\"authorize_security_group_ingress\",\"params\":{\"GroupId\":\"sg-1\",\"IpPermissions\":[{\"IpProtocol\":\"tcp\",\"FromPort\":22,\"ToPort\":22,\"IpRanges\":[{\"CidrIp\":\"0.0.0.0/0\"}]}]}}"
+     }
+    }
+   ]
+  },
+  "effect": "Anything that connects from outside on this port stops working. This agent and the Jenkins deploys use SSH too: keep their addresses, or check first that they reach the server over Tailscale. Private network traffic is not affected.",
+  "sure": true,
+  "id": "A-B3B6C8"
+ },
+ {
+  "source": "server",
+  "target": "qdrant-node1",
+  "rule": "no-auto-updates",
+  "severity": "medium",
+  "area": "Updates",
+  "title": "qdrant-node1 does not install security updates by itself",
+  "evidence": "The unattended-upgrades service does not run.",
+  "risk": "Every new flaw stays open until somebody thinks of it.",
+  "solution": [
+   "Turn on automatic security updates."
+  ],
+  "fix": [
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "qdrant-node1",
+     "command": "sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades"
+    }
+   },
+   {
+    "tool": "vm.write_file",
+    "args": {
+     "machine": "qdrant-node1",
+     "path": "/etc/apt/apt.conf.d/20auto-upgrades",
+     "content": "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n",
+     "mode": "0644"
+    }
+   },
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "qdrant-node1",
+     "command": "sudo systemctl enable --now unattended-upgrades"
+    }
+   }
+  ],
+  "effect": "Security updates install every night. A service can restart for a few seconds then. The server itself is not restarted.",
+  "id": "A-2F901B",
+  "sure": true
+ },
+ {
+  "source": "azure",
+  "rule": "storage-tls",
+  "severity": "low",
+  "area": "Configuration",
+  "target": "photos",
+  "title": "photos allows weak encryption",
+  "evidence": "it accepts TLS versions older than 1.2.",
+  "risk": "Files and keys can be read on the way.",
+  "solution": [
+   "Require HTTPS and TLS 1.2."
+  ],
+  "fix": [
+   {
+    "tool": "az.call",
+    "args": {
+     "command": "az storage account update -g rg -n photos --https-only true --min-tls-version TLS1_2",
+     "undo": "az storage account update -g rg -n photos --min-tls-version TLS1_0"
+    }
+   }
+  ],
+  "effect": "Very old clients that cannot use TLS 1.2 stop working.",
+  "id": "A-9BE722",
+  "sure": true
+ },
+ {
+  "source": "server",
+  "target": "qdrant-node1",
+  "rule": "nginx-version",
+  "severity": "low",
+  "area": "Data leak",
+  "title": "nginx on qdrant-node1 tells everyone its version",
+  "evidence": "nginx/1.18.0 (Ubuntu) is sent with every answer. Outside scanners match this number with known flaws.",
+  "risk": "It tells an attacker which flaw to try.",
+  "solution": [
+   "Turn server_tokens off."
+  ],
+  "fix": [
+   {
+    "tool": "vm.write_file",
+    "args": {
+     "machine": "qdrant-node1",
+     "path": "/etc/nginx/conf.d/00-audit-hardening.conf",
+     "content": "# Written by the DevOps agent after the security audit.\nserver_tokens off;\n",
+     "mode": "0644"
+    }
+   },
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "qdrant-node1",
+     "command": "sudo nginx -t && sudo systemctl reload nginx"
+    }
+   }
+  ],
+  "effect": "Nothing else changes.",
+  "id": "A-93144A",
+  "sure": true
+ }
+]

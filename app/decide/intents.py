@@ -15,7 +15,7 @@ from app.decide.orders import container_order, deploy_order
 from app.decide.period import is_month_to_date, read_period
 
 WRITE_INTENTS = frozenset({"deploy", "release", "containers", "remediate", "operate"})
-READ_INTENTS = frozenset({"logs", "metrics", "azure", "health", "jenkins_read", "cost", "cost_review", "ssh", "edge"})
+READ_INTENTS = frozenset({"logs", "metrics", "azure", "health", "jenkins_read", "cost", "cost_review", "security", "ssh", "edge"})
 
 LABELS = {
     "deploy": "Deploy",
@@ -29,6 +29,7 @@ LABELS = {
     "jenkins_read": "Read a Jenkins build",
     "cost": "Azure cost",
     "cost_review": "Review Azure cost and VM usage, and recommend savings",
+    "security": "Audit the security of the clouds, servers, DNS and monitoring",
     "ssh": "Run a command on a server",
     "edge": "Ask the sub-agent on a server",
     "operate": "Run the operation you asked for (create, change, delete, clean up)",

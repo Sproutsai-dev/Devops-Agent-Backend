@@ -334,6 +334,12 @@ function explain(step: ReportStep, service: string): { title: string; detail: st
       detail: down ? `This step reads the Azure inventory, cost and host metrics. ${why}` : summary,
     };
   }
+  if (step.tool === "security.audit") {
+    return {
+      title: step.args?.only ? `Check finding ${step.args.only} again` : "Look for security holes, data leaks and signs of an attack",
+      detail: down ? `This step reads the cloud accounts, the servers, DNS and the monitoring. ${why}` : summary,
+    };
+  }
   if (step.tool === "cost.query" || step.tool === "report.render") {
     return {
       title: step.tool === "cost.query" ? "Read this month's Azure cost" : "Write the cost report",

@@ -147,7 +147,11 @@ class DecisionService:
         if svc is not None and svc.acr_repo:
             providers.prefetch([svc.acr_repo])
         # When Claude will plan the whole question, the separate slot-filling call is skipped: one model call, not two.
-        if self._claude_plans(slots) and not needs_model_for_fast_path(slots):
+        from app.decide.audit import fix_target, is_audit_order
+
+        if fix_target(slots.question) or is_audit_order(slots.question):
+            slots.model = "rules"  # the finding or the audit is named; no service has to be guessed
+        elif self._claude_plans(slots) and not needs_model_for_fast_path(slots):
             slots.model = "rules"
         elif needs_model(slots, context):
             if not live:
@@ -198,7 +202,24 @@ class DecisionService:
         started = time.time()
         outcome = None
         planner_kind, note = "rules", ""
-        if not self._claude_plans(slots):
+        # An audit order, or an order to fix what an audit found, is settled by its own words and the stored findings.
+        from app.decide import audit
+        from app.decide.explain import explain_only as only_explains
+
+        audit_fix = False
+        if not pinned and not only_explains(slots.question):
+            found = audit.plan_fix(slots.question, state["chat_id"], self.store, self.model() is not None)
+            if isinstance(found, str):
+                slots.question, slots.intent_rule, audit_fix = found, "audit_fix", True
+            elif found is not None:
+                outcome = found
+                planner_kind, note = "fast_path", found.reply or "the stored steps of the finding"
+            elif audit.is_audit_order(slots.question):
+                outcome = audit.audit_outcome(slots.question, self._machine_names())
+                planner_kind, note = "fast_path", "an order for a security audit"
+            if outcome is not None:
+                slots.intent = outcome.intent
+        if outcome is None and not audit_fix and not self._claude_plans(slots):
             doing("Matching the pipelines, tags and servers for this order", 30)
             outcome = Planner(slots, self.registry, self.providers, context, pinned, memory=self.store, model=self.model()).plan()
             if outcome.kind == "reply" and _DEAD_END.search(outcome.reply or "") and self.model() is not None:
@@ -214,7 +235,7 @@ class DecisionService:
                 outcome = None
         from app.decide.explain import explain_only
 
-        explain = explain_only(slots.question)
+        explain = not audit_fix and explain_only(slots.question)
         replan: Any = None  # asks Claude for the plan again, with what the review agent objected to
         excerpts: list[dict[str, Any]] = []
         if outcome is None:
@@ -338,6 +359,8 @@ class DecisionService:
             # A rules answer that found nothing (no model to answer it) still asks for the missing detail.
             outcome.ask = _context_ask(slots, self.providers, self.registry)
         outcome, peer = self._peer_review(outcome, slots, replan if planner_kind == "claude" else None)
+        if audit_fix:
+            outcome.constraints = {**outcome.constraints, "must_approve": True}
         body = outcome.to_dict()
         body["peer_review"] = peer or {}
         body["bindings"] = outcome.bindings
@@ -355,6 +378,15 @@ class DecisionService:
             body["next_order"] = rest[:1].upper() + rest[1:]
         body["sources_used"] = [f"{c['source']} part {int(c.get('part') or 0) + 1}" for c in excerpts][:10]
         return body
+
+    def _machine_names(self) -> list[str]:
+        from app.decide.snapshot import console_inventory
+
+        try:
+            rows = (console_inventory() or {}).get("machines") or []
+        except Exception:  # without the list the audit covers everything
+            return []
+        return [str(row.get("id")) for row in rows if row.get("id")]
 
     def _peer_review(self, outcome: Any, slots: Slots, replan: Any) -> tuple[Any, Optional[dict[str, Any]]]:
         """The review agent checks a plan that changes something before any person sees it. A plan Claude wrote goes back
@@ -570,7 +602,7 @@ class DecisionService:
             review = review + team.review_rows(peer, clean, review_threshold())
             confidence = min([confidence, *(row["confidence"] for row in review)])
         status = "needs_review" if review else "planned"
-        self.store.put(DECISIONS, decision_id, {**_strip(decision), "steps": clean, "plan_hash": digest, "status": status, "confidence": confidence, "review": review, "peer_review": peer or {}, "needs_approval": _needs_approval(clean, decision.get("requester_role", "member"))})
+        self.store.put(DECISIONS, decision_id, {**_strip(decision), "steps": clean, "plan_hash": digest, "status": status, "confidence": confidence, "review": review, "peer_review": peer or {}, "needs_approval": _needs_approval(clean, decision.get("requester_role", "member"), decision.get("constraints"))})
         return {"ok": True, "rejected": [], "plan_hash": digest, "steps": clean, "status": status, "review": review, "peer_review": peer or {}, "confidence": confidence}
 
     def review(self, decision_id: str, principal: dict[str, Any], action: str, note: str = "") -> dict[str, Any]:
@@ -666,7 +698,7 @@ class DecisionService:
             "resolutions": outcome.get("resolutions") or [],
             "steps": steps,
             "plan_hash": outcome.get("plan_hash", ""),
-            "needs_approval": _needs_approval(steps, requester_role),
+            "needs_approval": _needs_approval(steps, requester_role, outcome.get("constraints")),
             "choice": choice,
             "reply": outcome.get("reply", ""),
             "constraints": outcome.get("constraints") or {},
@@ -827,14 +859,14 @@ def _strip(doc: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in (doc or {}).items() if k not in {"_id", "version", "created_at", "updated_at"}}
 
 
-def _needs_approval(steps: list[dict[str, Any]], role: str) -> bool:
+def _needs_approval(steps: list[dict[str, Any]], role: str, constraints: Optional[dict[str, Any]] = None) -> bool:
     """The approval rule, the same one the run gate enforces: every write waits for an admin's approval, also an
     admin's own, unless DECIDE_ADMIN_WRITES_NEED_APPROVAL=off (then an admin's writes run at once). The decision used
     to say "no approval needed" for an admin while the gate still held the run for approval."""
     from app.decide.gates import admin_writes_need_approval
 
     writes = any(step.get("tier", "T0") != "T0" for step in steps)
-    return writes and (role != "admin" or admin_writes_need_approval())
+    return writes and (role != "admin" or admin_writes_need_approval() or bool((constraints or {}).get("must_approve")))
 
 
 _service: Optional[DecisionService] = None
@@ -878,8 +910,11 @@ def _context_ask(slots, providers, registry) -> dict:
 
 def _is_order(text: str) -> bool:
     """A complete order with its own target. Joined to the open question, its words would be read together with the old ones."""
+    from app.decide.audit import fix_target, is_audit_order
     from app.decide.names import name_words
 
+    if fix_target(text) or is_audit_order(text):
+        return True
     if deploy_order(text, names_target=True) or release_order(text):
         return bool(name_words(text)) or deploy_order(text, names_target=True) == "stop"
     return container_order(text) and len((text or "").split()) >= 2
