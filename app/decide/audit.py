@@ -126,6 +126,15 @@ def _latest(store: Any, chat_id: str, ids: list[str]) -> tuple[Optional[dict[str
     return None, False
 
 
+_SPEAKS = re.compile(r"\b(?:audit|loop ?holes?|(?:security|audit) (?:findings?|issues?|problems?|report))\b", re.I)
+
+
+def after_audit(text: str, chat_id: str, store: Any) -> bool:
+    """Whether a change may come from an audit: "fix them" in its chat, or "close the ports of the audit" in another.
+    Such a change waits for an approval, also with DECIDE_ADMIN_WRITES_NEED_APPROVAL=off."""
+    return bool(_SPEAKS.search((text or "").split("\n\n")[0])) or bool(chat_id and store.find(AUDITS, {"chat_id": chat_id}, limit=1))
+
+
 def addresses(text: str) -> tuple[list[str], str]:
     """The addresses a person names, as ranges, and why one was refused."""
     out: list[str] = []

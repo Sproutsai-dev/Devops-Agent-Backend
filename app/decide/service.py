@@ -359,7 +359,7 @@ class DecisionService:
             # A rules answer that found nothing (no model to answer it) still asks for the missing detail.
             outcome.ask = _context_ask(slots, self.providers, self.registry)
         outcome, peer = self._peer_review(outcome, slots, replan if planner_kind == "claude" else None)
-        if audit_fix:
+        if audit_fix or (outcome.intent not in {"deploy", "release"} and audit.after_audit(slots.question, state["chat_id"], self.store)):
             outcome.constraints = {**outcome.constraints, "must_approve": True}
         body = outcome.to_dict()
         body["peer_review"] = peer or {}

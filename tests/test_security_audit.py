@@ -12,7 +12,7 @@ from app.decide.ops import derive_undo
 from app.decide.planner import ssh_tier, tier_of
 from app.decide.store import MemoryDocStore
 from tests.test_claude_first import _reply
-from tests.test_claude_planner import ADMIN, FakeModel, make  # noqa: F401  (fixture)
+from tests.test_claude_planner import ADMIN, FakeModel, _plan, make  # noqa: F401  (fixture)
 
 # Written by engine/tests/security-audit.mjs from its stand-in clouds and server.
 FINDINGS = json.loads((Path(__file__).parent / "fixtures" / "audit_findings.json").read_text())
@@ -385,3 +385,37 @@ def test_no_cloud_check_is_unproven():
     assert aws - first - FIRED == set()
     assert {f"gcp {r}" for r in gcp - google} - FIRED == set()
     assert aws and gcp
+
+
+def test_a_change_that_follows_an_audit_waits_however_it_is_asked(make, monkeypatch):
+    """"Fix them" names no finding, so another planner writes the change. The setting for an admin's own changes must not run it."""
+    monkeypatch.setenv("DECIDE_ADMIN_WRITES_NEED_APPROVAL", "off")
+    from app.decide.slots import SlotModel
+
+    class Model:
+        """Reads nothing out of the words, and plans a change for whatever it is asked."""
+
+        def with_structured_output(self, schema):
+            answer = SlotModel(intent="other") if schema is SlotModel else _plan(command="sudo systemctl restart nginx")
+            return type("Runner", (), {"invoke": lambda self, *a, **k: answer})()
+
+    # Without an audit, the setting does what the owner chose: an admin's own change runs at once.
+    plain = make(Model()).decide("chat-0", "ssh to dgx-1 and run sudo systemctl restart nginx", ADMIN)
+    assert plain["kind"] == "plan" and not plain["needs_approval"]
+    kinds = set()
+    for n, text in enumerate(["fix them", "yes, do the first one", "fix everything you found", "make it private and secure"]):
+        service = make(Model())
+        saved(service.store, f"chat-a{n}")
+        d = service.decide(f"chat-a{n}", text, ADMIN)
+        assert d["constraints"].get("must_approve") is True, text
+        kinds.add(d["kind"])
+        assert d["kind"] in {"remediate", "delegate"} or (d["kind"] == "plan" and d["needs_approval"]), (text, d["kind"])
+    assert "plan" in kinds
+    # In another chat, the words name the audit.
+    other = make(Model()).decide("chat-b", "apply the solutions of the security audit to dgx-1", ADMIN)
+    assert other["kind"] == "plan" and other["needs_approval"]
+    # The repair loop gets it too.
+    service = make(FakeModel([]))
+    saved(service.store, "chat-c")
+    loop = service.decide("chat-c", "debug the sprouts backend on sprouts-prod-app and fix it", ADMIN)
+    assert loop["kind"] == "remediate" and loop["constraints"]["must_approve"] is True
