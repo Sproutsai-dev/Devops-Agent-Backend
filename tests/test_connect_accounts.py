@@ -90,6 +90,20 @@ def test_github_sign_in_is_kept_and_used(world):
     assert "gho_1" not in json.dumps(accounts.cards()) and "shh" not in json.dumps(accounts.cards())
 
 
+def test_an_expiring_github_token_is_renewed_and_the_new_pair_is_kept(world):
+    """GitHub takes each refresh token once, so the new one must be in Key Vault at once."""
+    _github(world)
+    world.answers["login/oauth/access_token"] = (200, {"access_token": "ghu_1", "refresh_token": "ghr_1", "expires_in": 28800, "scope": "read:user,repo"})
+    _url, query = _begin("github")
+    accounts.finish("github", "u1", {"state": query["state"], "code": "c"})
+    accounts._kept["connector-github-login"]["expires_at"] = time.time() - 1
+    world.answers["login/oauth/access_token"] = (200, {"access_token": "ghu_2", "refresh_token": "ghr_2", "expires_in": 28800, "scope": "read:user,repo"})
+    assert accounts.access_token("github") == "ghu_2"
+    assert world.calls[-1][2]["data"]["refresh_token"] == "ghr_1"
+    accounts._kept.clear()
+    assert accounts.access_token("github") == "ghu_2" and "ghr_2" in world.vault["connector-github-login"]
+
+
 @pytest.mark.parametrize("change", [{"state": "other"}, {"user": "u2"}, {"pid": "azure"}, {"late": True}, {"twice": True}])
 def test_a_link_this_console_did_not_start_connects_nothing(world, change):
     _github(world)
