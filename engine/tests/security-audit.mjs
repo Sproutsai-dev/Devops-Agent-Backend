@@ -1,5 +1,6 @@
 /** The security audit against stand-in clouds, servers and name servers. Run: node --import ./tests/support/resolve-ts.mjs tests/security-audit.mjs */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 
 const rows = { security_audits: new Map(), reports: new Map() };
@@ -484,6 +485,7 @@ redis 6380 200 cache
 
 await test("a Linux or DGX machine: every planted problem is found", () => {
   const seen = serverFindings({ id: "dgx-1", publicIp: "52.1.1.1" }, factsOf(planted));
+  all(rulesOf(serverFindings({ id: "b", publicIp: "" }, factsOf("@@weblog\nlines 9\nprobes 4\nsamepage 2 /.env\n@@end")).area.findings), ["start-page-answers"]);
   const rules = rulesOf(seen.area.findings);
   all(rules, ["host-firewall", "db-no-password", "db-weak-login", "db-plain", "debug-on", "syn-cookies", "syn-flood", "conntrack-full", "no-rate-limit", "one-loud-client", "docker-group", "gpu-toolkit", "malware-process", "ld-preload", "odd-cron", "uid0", "ssh-empty", "ssh-guessed", "ssh-attack", "ssh-from-outside", "no-password-user", "host-mount", "root-containers", "sock-world", "nginx-autoindex", "nginx-tls", "cert-file", "readable-secrets", "webroot-secrets", "writable-etc", "stale-lists", "no-guard", "no-login:ollama", "no-login:ray"]);
   assert.ok(seen.area.findings.some((item) => item.rule === "nginx-autoindex" && item.target === "web on dgx-1"), "nginx inside a container is read too");
@@ -539,11 +541,24 @@ await test("DNS: every kind of record and value", async () => {
     names: async () => ["old.outside.org"],
   };
   const rec = (name, type, ...values) => ({ name, type, values });
-  const answer = await auditDns({ domains: ["outside.org"], known: { ips: new Set(), complete: false }, zones: [{ zone: "example.com", servers: ["ns1-01.azure-dns.com."], records: [rec("note.example.com", "TXT", "password=PLANTED123"), rec("*.example.com", "A", "52.1.1.1"), rec("example.com", "MX", "10 dead-mail.net"), rec("sub.example.com", "NS", "dead-ns.net"), rec("files.example.com", "A", "52.1.1.1"), rec("es.example.com", "A", "52.1.1.1"), rec("staging.example.com", "A", "52.1.1.1")] }] }, deps);
+  const answer = await auditDns({ domains: ["outside.org"], known: { ips: new Set(), complete: false }, zones: [{ zone: "example.com", servers: ["ns1-01.azure-dns.com."], records: [rec("note.example.com", "TXT", "password=PLANTED123"), rec("*.example.com", "A", "52.1.1.1"), rec("example.com", "MX", "10 dead-mail.net"), rec("sso.example.com", "MX", "15 dead-abc.mx-verification.google.com"), rec("coded.example.com", "CNAME", "dead-a9h4efh7brgrekdv.southindia-01.azurewebsites.net"), rec("vny4.example.com", "CNAME", "dead-gv.dv.googlehosted.com"), rec("sub.example.com", "NS", "dead-ns.net"), rec("files.example.com", "A", "52.1.1.1"), rec("es.example.com", "A", "52.1.1.1"), rec("staging.example.com", "A", "52.1.1.1")] }] }, deps);
   const rules = rulesOf(answer.findings);
   all(rules, ["dns-secret", "dns-wildcard", "dead-mail-host", "dead-delegation", "stale-zone", "dangling-cname", "spf", "dmarc", "caa", "dnssec", "mta-sts", "public-names", "open-listing", "tool-open", "test-public", "only-http", "version-header", "hsts", "certificate-wrong"]);
   assert.doesNotMatch(JSON.stringify(answer), /PLANTED123/, "a secret in a record is not repeated");
+  assert.equal(answer.findings.find((item) => item.target === "coded.example.com").severity, "medium", "a name with the owner's code cannot be taken over");
+  assert.ok(!answer.findings.some((item) => /^(sso|vny4)\./.test(item.target)), "records that only prove who owns a domain are not a danger");
   assert.equal(answer.coverage[0].state, "partly");
+});
+
+await test("a start page is not taken for a secret file, and a real one still is", async () => {
+  const { SERVER_SCRIPT } = await import("../lib/audit/server-script.ts");
+  const awk = /tail -qn 200000[^|]*\| (awk '[\s\S]*?') \| sort/.exec(SERVER_SCRIPT)[1];
+  const line = (path, size) => `198.51.100.7 - - [30/Dec/2026:07:00:00 +0000] "GET ${path} HTTP/1.1" 200 ${size} "-" "x"`;
+  const log = [["/.env", 512], ["/a/.env", 512], ["/.aws/credentials", 512], ["/backup.sql", 512], ["/old/.env", 91], ["/api/.env", 77], ["/b/.env", 77], ["/c/.env", 77]].map((row) => line(...row)).join("\n");
+  const out = execFileSync("bash", ["-c", awk], { input: log + "\n", encoding: "utf8" }).split("\n");
+  const of = (word) => out.filter((row) => row.startsWith(`${word} `)).map((row) => row.split(" ")[2]).sort();
+  assert.deepEqual(of("samepage"), ["/.aws/credentials", "/.env", "/a/.env", "/backup.sql"]);
+  assert.deepEqual(of("served"), ["/api/.env", "/b/.env", "/c/.env", "/old/.env"], "one file under three addresses can be real");
 });
 
 await test("monitoring that is open or silent", async () => {

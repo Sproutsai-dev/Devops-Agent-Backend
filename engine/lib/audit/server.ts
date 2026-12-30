@@ -237,6 +237,9 @@ export function serverFindings(box: Box, facts: ServerFacts, now = Date.now()): 
   const weblog = facts.get("weblog");
   const served = words(weblog, "served").map((line) => /^(\d+) (.*)$/.exec(line)).filter((match): match is RegExpExecArray => Boolean(match));
   if (served.length) add({ rule: "sensitive-served", severity: "high", area: "Data leak", title: `${box.id} answered requests for secret files`, evidence: `Answered with 200: ${some(served.map(([, count, path]) => `${path.slice(0, 80)} (${count} times)`), 8)}.`, risk: "If the real file was sent, its passwords are known to outsiders. Many single-page apps answer 200 with their start page for every address, which is harmless.", solution: ["Open one of these addresses yourself and look at what comes back.", "If it is the real file, block it, and change every password in it today.", "Add a rule to nginx that refuses files whose name starts with a dot."], commands: ["location ~ /\\.(?!well-known) { deny all; }"], sure: false });
+  // One size for /.env, /credentials and /backup.sql alike is one page, not three secret files.
+  const same = words(weblog, "samepage").length;
+  if (same && !served.length) add({ rule: "start-page-answers", severity: "info", area: "Data leak", title: `${box.id} answers requests for secret files with one and the same page`, evidence: `${plural(same, "such address", "such addresses")} answered 200, each with the size of at least two others.`, risk: "Different files of exactly one size are the site's normal page, so no secret file was sent. It hides a real leak from tools that only look at the 200.", solution: ["Let nginx answer 404 for addresses that start with a dot."], sure: false });
   const probes = Number(one(weblog, "probes") || 0);
   if (probes >= 50) add({ rule: "web-probes", severity: "low", area: "Attack signs", title: `Scanners search the websites of ${box.id} for weak spots`, evidence: `${probes} such requests in the last ${one(weblog, "lines")} log lines, most from ${some(words(weblog, "from").slice(0, 4).map((line) => line.replace(" ", " (") + ")"))}.`, risk: "Every public website sees this. It matters when one of the requests is answered.", solution: ["Limit the number of requests per address in nginx, or put a web firewall such as Cloudflare in front."] });
 
@@ -279,7 +282,7 @@ export async function auditServer(box: Box, run: RunScript, limitMs = 300000): P
   const ran = await Promise.race([run(box.id, SERVER_SCRIPT), late]).catch((err) => ({ ok: false, summary: err instanceof Error ? err.message : String(err) }));
   clearTimeout(timer);
   const { facts, complete } = readFacts(ran.summary);
-  if (!facts.has("self")) return ran.summary.split("\n")[0].slice(0, 200) || "it did not answer";
+  if (!facts.has("self")) return ran.summary.split("\n")[0].slice(0, 400) || "it did not answer";
   const read = serverFindings(box, facts);
   if (!complete) read.area.missing.push(`${box.id}: the checks were stopped after 4 minutes, so the last ones are missing.`);
   return read;

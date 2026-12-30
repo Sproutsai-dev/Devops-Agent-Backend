@@ -104,10 +104,15 @@ const TOOLS: Tool[] = [
 
 /** Names under these can be registered again by anybody once your resource is gone. */
 const TAKEABLE = /\.(azurewebsites\.net|cloudapp\.azure\.com|trafficmanager\.net|blob\.core\.windows\.net|azureedge\.net|azurefd\.net|azurecontainer\.io|s3[.-][a-z0-9-]*\.?amazonaws\.com|elasticbeanstalk\.com|github\.io|herokuapp\.com|herokudns\.com|netlify\.app|vercel\.app|pages\.dev|surge\.sh|web\.app|firebaseapp\.com)$/i;
+/** Azure adds a code of the owner to newer names, such as shop-a1b2c3d4e5f6g7h8.southindia-01.azurewebsites.net. A stranger cannot get the same one. */
+const OWNER_CODE = /-[a-z0-9]{16}\.[a-z0-9]+-\d{2}\.azurewebsites\.net$/i;
 const SAFE_NAME = /^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 const TEST_NAME = /(^|[.-])(test|testing|dev|develop|staging|stage|stg|qa|uat|demo|sandbox|old|backup|temp|tmp|beta|preprod)\d*([.-]|$)/i;
 
 type Row = { name: string; zone: string; type: string; values: string[] };
+
+/** Records that only prove to Google, Microsoft, Amazon or a certificate seller who owns a domain. Their targets need not exist. */
+const PROOF = /(^|\.)(mx-verification\.google\.com|dv\.googlehosted\.com|msv1\.invalid|acm-validations\.aws|dkim\.amazonses\.com|verify\.bing\.com|comodoca\.com|sectigo\.com|dcv\.digicert\.com)$/;
 
 /** The values of the records that are not plain addresses: mail, delegations, texts, wildcards. */
 async function recordValues(c: { records: Row[]; zones: Zone[]; lookup: Lookup; add: (draft: Omit<Draft, "source">) => void; clean: (name: string) => string; area: AreaResult }) {
@@ -119,7 +124,7 @@ async function recordValues(c: { records: Row[]; zones: Zone[]; lookup: Lookup; 
   await pool(records.filter((row) => row.type === "MX" || (row.type === "SRV" && row.values.length)).slice(0, 100), 8, async (row) => {
     for (const value of row.values) {
       const host = clean(value.split(/\s+/).pop() || "");
-      if (!SAFE_NAME.test(host)) continue;
+      if (!SAFE_NAME.test(host) || PROOF.test(host)) continue;
       const answer = await lookup(host, "A");
       if (answer && !answer.exists) add({ rule: "dead-mail-host", severity: "high", area: "DNS and mail", target: row.name, title: `${row.type === "MX" ? `Mail for ${row.name}` : row.name} goes to a server that does not exist`, evidence: `${row.type} ${value}.`, risk: "Whoever registers that name receives the mail or the connections, password resets too.", solution: ["Remove the record, or correct the name."] });
     }
@@ -198,10 +203,10 @@ export async function auditDns(input: { zones: Zone[]; domains: string[]; known:
   await pool(cnames.slice(0, 600), 12, async (row) => {
     const target = clean(row.values[0] || "");
     // Records that only prove who owns a domain point at names that need not exist.
-    if (!SAFE_NAME.test(target) || row.name.startsWith("_") || /\.(acm-validations\.aws|dkim\.amazonses\.com)$/.test(target)) return;
+    if (!SAFE_NAME.test(target) || row.name.startsWith("_") || PROOF.test(target)) return;
     const answer = await lookup(target, "A");
     if (!answer || answer.exists) return;
-    const takeable = TAKEABLE.test(target);
+    const takeable = TAKEABLE.test(target) && !OWNER_CODE.test(target);
     add({ rule: "dangling-cname", severity: takeable ? "high" : "medium", area: "DNS and mail", target: row.name, title: takeable ? `A stranger could take over ${row.name}` : `${row.name} points at a name that no longer exists`, evidence: `It is a CNAME to ${target}, which does not exist.`, risk: takeable ? "Anybody can register that name again and then show their own page under your domain, and collect passwords there." : "If the name is ever registered by somebody else, they control this address of yours.", solution: ["Check that nobody needs this name.", "Delete the record."], commands: [`dig +short ${row.name} CNAME`], effect: "The name stops existing. It does not lead anywhere today." });
   });
   await recordValues({ records, zones: input.zones, lookup, add, clean, area });

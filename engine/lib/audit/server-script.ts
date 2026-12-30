@@ -155,8 +155,8 @@ sec weblog
 if [ -d /var/log/nginx ]; then
   root sh -c 'tail -qn 200000 /var/log/nginx/*access*.log' | awk '
     { n++; all[$1]++; if (match($0, /"[A-Z]+ [^" ]+[^"]*" [0-9][0-9][0-9]/)) { r=substr($0,RSTART,RLENGTH); split(r,p," "); path=p[2]; code=substr(r,length(r)-2); sub(/\?.*/,"",path); low=tolower(path)
-      if (low ~ /(\/\.env|\/\.git\/|\/\.aws\/|\/\.ssh\/|id_rsa|wp-config|\.sql(\.gz)?$|\/backup[^\/]*\.(zip|tar|gz)|phpinfo|\/actuator\/(env|heapdump)|\/server-status|\/vendor\/phpunit|\/cgi-bin\/|\.\.\/|%2e%2e|\/etc\/passwd)/) { bad++; from[$1]++; if (code=="200" || code=="206") hit[path]++ } } }
-    END { print "lines " n+0; print "probes " bad+0; for (x in from) print "from " x " " from[x]; for (x in hit) print "served " hit[x] " " x; for (x in all) if (all[x]*20 > n) print "top " x " " all[x] }' | sort -k1,1 -k3,3nr | awk 'c[$1]++ < 50'
+      if (low ~ /(\/\.env|\/\.git\/|\/\.aws\/|\/\.ssh\/|id_rsa|wp-config|\.sql(\.gz)?$|\/backup[^\/]*\.(zip|tar|gz)|phpinfo|\/actuator\/(env|heapdump)|\/server-status|\/vendor\/phpunit|\/cgi-bin\/|\.\.\/|%2e%2e|\/etc\/passwd)/) { bad++; from[$1]++; if (code=="200" || code=="206") { hit[path]++; rest=substr($0,RSTART+RLENGTH); split(rest,z," "); size=z[1]; if (hit[path]==1) sized[path]=size; else if (sized[path]!=size) sized[path]="-"; name=low; sub(/.*\//,"",name); if (!((size,name) in had)) { had[size,name]=1; names[size]++ } } } } }
+    END { print "lines " n+0; print "probes " bad+0; for (x in from) print "from " x " " from[x]; for (x in hit) print ((sized[x] ~ /^[0-9]+$/ && names[sized[x]]>=3) ? "samepage " : "served ") hit[x] " " x; for (x in all) if (all[x]*20 > n) print "top " x " " all[x] }' | sort -k1,1 -k3,3nr | awk 'c[$1]++ < 50'
 fi
 
 sec procs
