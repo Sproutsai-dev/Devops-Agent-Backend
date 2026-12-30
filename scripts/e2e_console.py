@@ -15,8 +15,10 @@ import time
 
 import e2e_deploy_api as base  # sets the test environment before app is imported
 
+import boto3  # noqa: E402
 import httpx  # noqa: E402
 import mongomock  # noqa: E402
+from moto import mock_aws  # noqa: E402
 
 TOKEN = "internal-token-for-this-test-only"
 SDLC = "test-token-for-the-deploy-api-0001"
@@ -71,6 +73,14 @@ def main():
     backend.database = mongo.database
     # One database for everything, in place of the lists of the deploy test.
     backend.find_docs, backend.insert_doc, backend.patch_docs = mongo.find_docs, mongo.insert_doc, mongo.patch_docs
+    backend.remove_docs = mongo.remove_docs
+    # A bucket in memory, in place of iDrive.
+    import app.store.files as files
+
+    bucket = mock_aws()
+    bucket.start()
+    files._client = boto3.client("s3", region_name="us-west-2", aws_access_key_id="test", aws_secret_access_key="test")
+    files._client.create_bucket(Bucket=files.bucket(), CreateBucketConfiguration={"LocationConstraint": "us-west-2"})
     # The frontend's whole environment. Nothing of this process is inherited.
     ui = subprocess.Popen([node, "node_modules/next/dist/bin/next", "start", "-H", "127.0.0.1", "-p", UI.rsplit(":", 1)[1]], cwd=UI_DIR, env={"PATH": os.environ["PATH"], "OPS_AGENT_API_URL": API}, stdout=subprocess.DEVNULL)
     web = httpx.Client(base_url=UI, timeout=90, trust_env=False)
@@ -128,6 +138,18 @@ def main():
             assert web.get("/api/v1/chats").json()["chats"], "the chat is listed"
 
         check("a deploy asked in the console runs in Jenkins", deploy)
+
+        def report():
+            until(lambda: database.reports.find_one({"kind": "report"}))
+            row = database.reports.find_one({"kind": "report"})
+            assert "content_b64" not in row and row["storage"] == "idrive", row
+            kept = files._client.get_object(Bucket=files.bucket(), Key=row["storage_key"])["Body"].read()
+            got = web.get(f"/api/v1/reports/{row['id']}")
+            same((got.status_code, got.content), (200, kept))
+            same(httpx.get(f"{UI}/api/v1/reports/{row['id']}", trust_env=False).status_code, 401)
+            same(httpx.get(f"{API}/api/v1/internal/files/{row['id']}", trust_env=False).status_code, 401)
+
+        check("the run's report is a file in the bucket, and opens only after sign-in", report)
 
         def share():
             made = web.post("/api/v1/operators", json={"name": "Reader", "username": "reader", "email": "reader@example.com", "role": "member", "password": "reader-password"})

@@ -782,7 +782,7 @@ export async function azureCostReview(
       { kind: "text", text: `A smaller VM size is recommended only with at least ${SIZING_DAYS} days of CPU and memory data, when the next size down would stay at or under 70% CPU and 80% memory at p95, and 90% memory at the peak. ${closing}` },
     );
     try {
-      // Logic block: the PDF lives in Mongo only. The download route reads the same document.
+      // Logic block: the API puts the PDF in the iDrive bucket and keeps only its details in Mongo.
       const file = `azure-cost-review-${new Date(now).toISOString().slice(0, 10)}-${(opts.runId || Date.now().toString(36)).replace(/[^a-zA-Z0-9_-]/g, "")}.pdf`;
       const doc = {
         id: file,

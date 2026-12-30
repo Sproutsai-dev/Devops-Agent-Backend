@@ -406,11 +406,11 @@ await check("what depends on a decision is shown apart, never in the saving, and
   assert.deepEqual(r.data.findings.filter((f) => f.monthly == null).map((f) => f.target), ["images", "backups", "secrets"]);
 });
 
-await check("the PDF is stored in Mongo and opens as a PDF", async () => {
+await check("the PDF is handed to the API and opens as a PDF", async () => {
   const r = await run({}, { runId: "t1" });
   const name = r.pdf.split("/").pop();
   const stored = reportDocs.get(name);
-  assert.ok(stored, "the PDF document is in the reports collection");
+  assert.ok(stored, "the PDF went to the reports collection");
   assert.equal(Buffer.from(stored.content_b64, "base64").subarray(0, 5).toString(), "%PDF-");
 });
 

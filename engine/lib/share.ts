@@ -4,7 +4,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { find, patch, type Row } from "./db";
-import { globalStore, loadRun, type Principal, type Run } from "./engine/runtime";
+import { canAccessRun, globalStore, loadRun, type Principal, type Run } from "./engine/runtime";
 import { redactSecrets } from "./redact";
 import { getChat, type ChatMessage } from "./workspace";
 
@@ -95,4 +95,19 @@ export async function sharedChat(principal: Principal, token: string) {
     messages: messages.map(messageForReading),
     runs: ids.map((id) => globalStore.runs[id]).filter(Boolean).map(runForReading),
   };
+}
+
+/** Who may open the report file of a run: an admin, who asked for it, and anyone signed in once the chat is shared up to that answer. */
+export async function canOpenReport(principal: Principal, runId: string) {
+  if (principal.role === "admin") return true;
+  if (!runId) return false;
+  await loadRun(runId);
+  if (canAccessRun(globalStore.runs[runId], principal)) return true;
+  for (const message of await find("messages", { "payload.run_id": runId })) {
+    const chat = (await find("chats", { id: message.chat_id }, undefined, 1))[0];
+    if (!chat?.share_token) continue;
+    const upto = (await find("messages", { id: chat.share_upto }, undefined, 1))[0];
+    if (upto && String(message.created_at) <= String(upto.created_at)) return true;
+  }
+  return false;
 }

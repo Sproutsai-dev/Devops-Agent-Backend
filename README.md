@@ -46,6 +46,17 @@ The `x-ops-*` headers are for the engine only and need `OPS_INTERNAL_TOKEN`.
 
 Tests: `python3 -m pytest -q`, `cd engine && npm test`, and the whole system with `python3 scripts/e2e_console.py`.
 
+## Where report files are kept
+
+PDFs and other report documents go to a private iDrive e2 bucket (`devops-agent`, us-west-2), under `reports/<year-month>/`. MongoDB
+keeps one row per file in `reports` with its name, size, run and place in the bucket. Chats stay in MongoDB (`app/store/files.py`).
+
+- Save a file with `put("reports", { id: file }, { ..., content_b64, run_id })` in the engine. The API uploads it and never writes
+  the content to MongoDB. If iDrive refuses it, the call throws.
+- `GET /api/v1/reports/<file>` hands it out: to admins, to who asked for the run, and to signed-in people while its chat is shared.
+- The keys are the Key Vault secrets `IDRIVE-ACCESS-KEY` and `IDRIVE-SECRET-KEY`. `.env.example` lists the optional settings.
+- Files saved before this are still in MongoDB and open as before.
+
 ## How records are connected
 
 Every record in MongoDB has a field `links` with the records it belongs to, as `collection:id` (for example

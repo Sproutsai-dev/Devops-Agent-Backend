@@ -3594,10 +3594,14 @@ export async function persistKillSwitch() {
 export function reportDownload(runId: string, principal: Principal) {
   const packed = packFor(runId, principal);
   if (!packed?.run) return null;
-  const body = packed.run.report || `Run ${runId} has no report yet.`;
+  return reportDocument(packed.run);
+}
+
+/** A run's report as a Markdown document. */
+export function reportDocument(run: Run) {
   return {
-    filename: `${runId}-${packed.run.workflow}.md`,
-    content: `# ${packed.run.prompt}\n\n${body}\n`,
+    filename: `${run.run_id}-${run.workflow}.md`,
+    content: `# ${run.prompt}\n\n${run.report || `Run ${run.run_id} has no report yet.`}\n`,
   };
 }
 

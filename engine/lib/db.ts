@@ -38,8 +38,16 @@ async function data(body: DataBody): Promise<Row> {
     body: JSON.stringify(body),
     cache: "no-store",
   });
-  if (!res.ok) throw saveError(res.status);
+  if (!res.ok) {
+    const answer = (await res.json().catch(() => null)) as { detail?: unknown } | null;
+    throw saveError(res.status, typeof answer?.detail === "string" ? answer.detail : "");
+  }
   return (await res.json()) as Row;
+}
+
+/** One report file with its bytes. The API reads it from iDrive. */
+export async function reportFile(name: string): Promise<Response> {
+  return fetch(`${base()}/api/v1/internal/files/${encodeURIComponent(name)}`, { headers: adminHeaders(), cache: "no-store" });
 }
 
 export async function find(collection: string, filter: Row = {}, sort?: Record<string, 1 | -1>, limit?: number): Promise<Row[]> {

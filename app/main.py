@@ -6,13 +6,14 @@ import hmac
 import json
 import logging
 import os
+import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import engine_process
@@ -32,6 +33,7 @@ from app.fleet.machines import tagged_inventory
 from app.secrets.create import SecretRefused, create_secret, vault_name
 from app.secrets.pems import list_pem_files, log_pem_inventory
 from app.secrets.vault import log_keyvault_inventory, vault
+from app.store import files
 from app.store.links import link_existing_later, related
 from app.store.mongo_client import (
     COLLECTIONS,
@@ -100,6 +102,8 @@ async def lifespan(_app: FastAPI):
             # Records saved by an older version get their links. It only adds them, and finds nothing to do the next time.
             link_existing_later(database())
         log_ses_status()
+        # In the background: a slow iDrive must not delay the start.
+        threading.Thread(target=files.log_status, name="idrive-status", daemon=True).start()
         from app.notify.outbox import get_outbox
 
         get_outbox().start()
@@ -422,15 +426,51 @@ def console_data(body: DataIn, principal: Principal = Depends(current_principal)
         if body.op == "find":
             return {"docs": find_docs(body.collection, filt, sort or None, limit)}
         if body.op == "insert":
-            insert_doc(body.collection, doc)
+            insert_doc(body.collection, files.move_out(doc) if body.collection == files.COLLECTION else doc)
             return {"ok": True}
         if body.op == "patch":
+            if body.collection == files.COLLECTION and "content_b64" in fields:
+                # A new version of a file. Nothing is uploaded when the row is not there: the caller then inserts it.
+                rows = find_docs(body.collection, filt, None, 2)
+                if not rows:
+                    return {"matched": 0}
+                if len(rows) > 1:
+                    raise HTTPException(400, "one file at a time")
+                fields = files.move_out({**fields, "id": rows[0]["id"]}, str(rows[0].get("storage_key") or ""))
+                if rows[0].get("content_b64"):
+                    fields["content_b64"] = None
             return {"matched": patch_docs(body.collection, filt, fields)}
         if body.op == "remove":
+            if body.collection == files.COLLECTION:
+                files.delete(find_docs(body.collection, filt, None, 0))
             return {"deleted": remove_docs(body.collection, filt)}
         return {"n": count_docs(body.collection, filt)}
+    except files.BadFile as exc:
+        raise HTTPException(400, str(exc))
+    except files.FilesNotSetUp as exc:
+        # 422 tells the engine not to repeat the save.
+        raise HTTPException(422, str(exc))
+    except files.FileStoreDown as exc:
+        raise HTTPException(503, str(exc))
     except RuntimeError:
         raise HTTPException(503, "database unavailable")
+
+
+@app.get(f"{settings.api_prefix}/internal/files/{{name}}")
+def stored_file(name: str, principal: Principal = Depends(current_principal)):
+    """The bytes of one report file, for the console server. It decides who may have the file."""
+    if principal.role != "admin":
+        raise HTTPException(403)
+    try:
+        rows = find_docs(files.COLLECTION, {"id": name}, None, 1)
+        content = files.read(rows[0]) if rows else None
+    except (files.FilesNotSetUp, files.FileStoreDown) as exc:
+        raise HTTPException(503, str(exc))
+    except RuntimeError:
+        raise HTTPException(503, "database unavailable")
+    if content is None:
+        raise HTTPException(404, "no such file")
+    return Response(content, media_type=str(rows[0].get("content_type") or "application/octet-stream"), headers={"cache-control": "private, no-store"})
 
 
 @app.get(f"{settings.api_prefix}/store/{{collection}}")

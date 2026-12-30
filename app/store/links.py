@@ -67,7 +67,7 @@ _BY_PREFIX = {
 
 # Text that can name a report PDF.
 _TEXTS = {"messages": ("content", "payload.report"), "responses": ("content", "payload.report"), "runs": ("payload.run.report",), "chats": ("report",)}
-_PDF_LINK = re.compile(r"/api/v1/reports/([a-zA-Z0-9_.-]+\.pdf)")
+_PDF_LINK = re.compile(r"/api/v1/reports/([a-zA-Z0-9_.-]+\.(?:pdf|docx|xlsx|csv|md))")
 
 # Shared by many unrelated records. They are shown, but the walk goes on through them only when it started there.
 HUBS = frozenset({"operators", "users", "projects", "source_snapshots", "agent_triggers", "incident_lessons"})

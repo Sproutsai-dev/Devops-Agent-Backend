@@ -13,9 +13,9 @@ const shared = /** @type {{ __opsSaves?: Map<string, any> }} */ (globalThis);
 /** One copy for the whole process: next dev can load this module more than once. */
 const waiting = (shared.__opsSaves ||= new Map());
 
-/** An answer of the API that is not OK, with its status. */
-export function saveError(status) {
-  return Object.assign(new Error(`data ${status}`), { status });
+/** An answer of the API that is not OK, with its status and its reason when it gave one. */
+export function saveError(status, reason = "") {
+  return Object.assign(new Error(reason || `data ${status}`), { status });
 }
 
 /**

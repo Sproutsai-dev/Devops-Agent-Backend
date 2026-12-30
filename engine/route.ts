@@ -933,21 +933,22 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
     return Response.json(result, { status: result.ok ? 200 : 400 });
   }
 
-  // Generated PDF reports (Azure cost review). Signed-in users only; the file name is checked, never a path.
-  const reportFile = joined.match(/^reports\/([a-zA-Z0-9_.-]+\.pdf)$/);
-  if (reportFile && request.method === "GET") {
-    const { find } = await import("./lib/db");
+  // Report files (cost reviews, audits, run reports). The API reads them from iDrive; nobody gets a link to the bucket.
+  const reportName = joined.match(/^reports\/([a-zA-Z0-9_.-]+\.(?:pdf|docx|xlsx|csv|md))$/);
+  if (reportName && request.method === "GET") {
+    const { find, reportFile } = await import("./lib/db");
+    const { canOpenReport } = await import("./lib/share");
     try {
-      // Logic block: reports are stored in Mongo, not in a folder on the server.
-      const rows = await find("reports", { id: reportFile[1] }, undefined, 1);
-      const encoded = typeof rows[0]?.content_b64 === "string" ? rows[0].content_b64 : "";
-      if (!encoded) return jsonError("missing", 404);
-      const bytes = Buffer.from(encoded, "base64");
-      return new Response(new Uint8Array(bytes), {
-        headers: { "content-type": "application/pdf", "content-disposition": `attachment; filename="${reportFile[1]}"`, ...NO_STORE },
+      const row = (await find("reports", { id: reportName[1] }, undefined, 1))[0];
+      // The same answer for a file that is not there and one this person may not open.
+      if (!row || !(await canOpenReport(principal, String(row.run_id || "")))) return jsonError("missing", 404);
+      const file = await reportFile(reportName[1]);
+      if (!file.ok) return file.status === 404 ? jsonError("missing", 404) : jsonError("The report storage did not answer. Try again in a moment.", 503);
+      return new Response(await file.arrayBuffer(), {
+        headers: { "content-type": file.headers.get("content-type") || "application/octet-stream", "content-disposition": `attachment; filename="${reportName[1]}"`, ...NO_STORE },
       });
     } catch {
-      return jsonError("missing", 404);
+      return jsonError("The report storage did not answer. Try again in a moment.", 503);
     }
   }
 

@@ -45,7 +45,7 @@ def test_given_unknown_collection_when_data_query_then_404():
     assert res.status_code == 404
 
 
-def test_given_reports_collection_when_pdf_is_stored_then_the_same_row_is_read(monkeypatch):
+def test_given_reports_collection_when_a_row_is_stored_then_the_same_row_is_read(monkeypatch):
     saved = {}
 
     def insert_doc(collection, doc):
@@ -62,7 +62,7 @@ def test_given_reports_collection_when_pdf_is_stored_then_the_same_row_is_read(m
         json={
             "op": "insert",
             "collection": "reports",
-            "doc": {"id": "azure-cost-review.pdf", "content_b64": "JVBERi0=", "content_type": "application/pdf"},
+            "doc": {"id": "azure-cost-review.pdf", "size": 5, "content_type": "application/pdf"},
         },
         headers=ADMIN,
     )
@@ -74,7 +74,7 @@ def test_given_reports_collection_when_pdf_is_stored_then_the_same_row_is_read(m
         headers=ADMIN,
     )
     assert read.status_code == 200
-    assert read.json()["docs"][0]["content_b64"] == "JVBERi0="
+    assert read.json()["docs"][0]["size"] == 5
 
 
 def test_given_reports_filter_with_query_operator_when_find_then_400():

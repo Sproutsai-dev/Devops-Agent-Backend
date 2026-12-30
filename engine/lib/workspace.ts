@@ -1,7 +1,7 @@
 import { turnBecame, turnStopped, unlessStopped, withTurn } from "./live";
 import { randomBytes } from "node:crypto";
 import { consumerUseChip, machinePhrase, workflowTitle } from "./labels";
-import { find, insert, patch, remove } from "./db";
+import { find, insert, patch, put, remove } from "./db";
 import { saveDurably } from "./durable-save.js";
 import type { Principal } from "./engine/runtime";
 
@@ -257,7 +257,28 @@ export async function storeChatReport(chatId: string, report: string) {
 
 /** Investigation reports stay on the chat that started the run. */
 export async function storeReportByRun(runId: string, report: string) {
+  // Not awaited: a slow iDrive must not hold back the answer in the chat.
+  void saveReportDocument(runId).catch(() => undefined);
   await saveDurably(`chat-report:${runId}`, () => patch("chats", { run_id: runId }, { report }));
+}
+
+/** The finished run's report as a document in iDrive. The chat keeps its own text in Mongo. */
+async function saveReportDocument(runId: string) {
+  const { globalStore, reportDocument } = await import("./engine/runtime");
+  const run = globalStore.runs[runId];
+  if (!run?.report) return;
+  const { redactSecrets } = await import("./redact");
+  const { stripRichMarker } = await import("./report-text");
+  const file = reportDocument(run);
+  const doc = {
+    id: file.filename,
+    filename: file.filename,
+    kind: "report",
+    content_type: "text/markdown; charset=utf-8",
+    content_b64: Buffer.from(redactSecrets(stripRichMarker(file.content)), "utf8").toString("base64"),
+    run_id: runId,
+  };
+  await saveDurably(`report-file:${file.filename}`, () => put("reports", { id: doc.id }, doc));
 }
 
 /** Write this run's answer onto its own message, so a later question cannot replace it. */
