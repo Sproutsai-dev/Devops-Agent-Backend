@@ -54,7 +54,7 @@ keeps one row per file in `reports` with its name, size, run and place in the bu
 - Save a file with `put("reports", { id: file }, { ..., content_b64, run_id })` in the engine. The API uploads it and never writes
   the content to MongoDB. If iDrive refuses it, the call throws.
 - `GET /api/v1/reports/<file>` hands it out: to admins, to who asked for the run, and to signed-in people while its chat is shared.
-- The keys are the Key Vault secrets `IDRIVE-ACCESS-KEY` and `IDRIVE-SECRET-KEY`. `.env.example` lists the optional settings.
+- The keys are the Key Vault secrets `IDRIVE-E2-ACCESS-KEY` and `IDRIVE-E2-SECRET-KEY`, and the address is `IDRIVE-E2-ENDPOINT`. `.env.example` lists the optional settings.
 - Files saved before this are still in MongoDB and open as before.
 
 ## How records are connected

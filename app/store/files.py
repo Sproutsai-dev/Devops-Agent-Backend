@@ -21,8 +21,9 @@ logger = logging.getLogger(__name__)
 
 COLLECTION = "reports"
 # The Key Vault names. IDRIVE_ACCESS_KEY_SECRET_NAME and IDRIVE_SECRET_KEY_SECRET_NAME name other ones.
-ACCESS_KEY_NAME = "IDRIVE_ACCESS_KEY"
-SECRET_KEY_NAME = "IDRIVE_SECRET_KEY"
+ACCESS_KEY_NAME = "IDRIVE_E2_ACCESS_KEY"
+SECRET_KEY_NAME = "IDRIVE_E2_SECRET_KEY"
+ENDPOINT_NAME = "IDRIVE_E2_ENDPOINT"
 _DEFAULT_BUCKET = "devops-agent"
 _DEFAULT_REGION = "us-west-2"
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}")
@@ -52,11 +53,21 @@ def bucket() -> str:
 
 
 def endpoint() -> str:
-    url = _setting("IDRIVE_ENDPOINT", f"https://s3.{_setting('IDRIVE_REGION', _DEFAULT_REGION)}.idrivee2.com").rstrip("/")
+    """IDRIVE_ENDPOINT, else the address in Key Vault, else the public address of the region."""
+    from app.secrets.vault import vault
+
+    url = _setting("IDRIVE_ENDPOINT", "") or (vault.read_vault(ENDPOINT_NAME)[0] or "").strip()
+    url = (url or f"https://s3.{_setting('IDRIVE_REGION', _DEFAULT_REGION)}.idrivee2.com").rstrip("/")
     url = url if "://" in url else f"https://{url}"
     if not url.startswith("https://"):
-        raise FilesNotSetUp("IDRIVE_ENDPOINT must be an https address")
+        raise FilesNotSetUp("the iDrive endpoint must be an https address")
     return url
+
+
+def region(url: str) -> str:
+    """The region a request is signed for: the one in the address, when it names one."""
+    named = re.fullmatch(r"https://s3\.([a-z]+-[a-z]+-\d+)\.idrivee2\.com", url)
+    return _setting("IDRIVE_REGION", named.group(1) if named else _DEFAULT_REGION)
 
 
 def _names() -> tuple[str, str]:
@@ -82,10 +93,11 @@ def _s3() -> Any:
             if refused:
                 raise FileStoreDown(f"the iDrive keys could not be read from Key Vault ({refused})")
             raise FilesNotSetUp(f"the iDrive key {(secret_name if access else access_name).replace('_', '-')} is not in Key Vault")
+        url = endpoint()
         _client = boto3.client(
             "s3",
-            endpoint_url=endpoint(),
-            region_name=_setting("IDRIVE_REGION", _DEFAULT_REGION),
+            endpoint_url=url,
+            region_name=region(url),
             aws_access_key_id=access.strip(),
             aws_secret_access_key=secret.strip(),
             config=Config(
@@ -170,6 +182,6 @@ def log_status() -> None:
     """One startup line: whether report files can be saved. No key is included."""
     try:
         _call("list", "list_objects_v2", MaxKeys=1)
-        logger.info("idrive ready bucket=%s endpoint=%s", bucket(), endpoint())
+        logger.info("idrive ready bucket=%s endpoint=%s", bucket(), _s3().meta.endpoint_url)
     except (FilesNotSetUp, FileStoreDown) as exc:
         logger.warning("idrive NOT ready, report files cannot be saved: %s", exc)

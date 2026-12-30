@@ -37,7 +37,7 @@ def db(monkeypatch):
 
 @pytest.fixture
 def keys(monkeypatch):
-    monkeypatch.setattr(vault, "read_vault", lambda name: ({"IDRIVE_ACCESS_KEY": "AK", "IDRIVE_SECRET_KEY": "SK"}.get(name), name))
+    monkeypatch.setattr(vault, "read_vault", lambda name: ({"IDRIVE_E2_ACCESS_KEY": "AK", "IDRIVE_E2_SECRET_KEY": "SK"}.get(name), name))
 
 
 @pytest.fixture
@@ -96,7 +96,7 @@ def test_removing_the_row_removes_the_file(db, s3):
 def test_without_keys_nothing_is_saved_and_the_reason_is_told(db, monkeypatch):
     monkeypatch.setattr(vault, "read_vault", lambda name: (None, None))
     res = data("insert", doc=doc())
-    assert res.status_code == 422 and "IDRIVE-ACCESS-KEY is not in Key Vault" in res.json()["detail"]
+    assert res.status_code == 422 and "IDRIVE-E2-ACCESS-KEY is not in Key Vault" in res.json()["detail"]
     assert db.reports.count_documents({}) == 0
 
 
@@ -126,3 +126,10 @@ def test_the_address_and_the_client_settings(db, keys, monkeypatch):
     monkeypatch.setenv("IDRIVE_ENDPOINT", "http://plain.example")
     with pytest.raises(files.FilesNotSetUp):
         files.endpoint()
+
+
+def test_the_address_in_key_vault_is_used_with_its_region(db, monkeypatch):
+    stored = {"IDRIVE_E2_ACCESS_KEY": "AK", "IDRIVE_E2_SECRET_KEY": "SK", "IDRIVE_E2_ENDPOINT": "s3.us-east-1.idrivee2.com"}
+    monkeypatch.setattr(vault, "read_vault", lambda name: (stored.get(name), name))
+    s3 = files._s3()
+    assert (s3.meta.endpoint_url, s3.meta.region_name) == ("https://s3.us-east-1.idrivee2.com", "us-east-1")
