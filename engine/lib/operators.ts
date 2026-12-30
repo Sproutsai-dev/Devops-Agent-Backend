@@ -247,13 +247,14 @@ export async function adminEmails(): Promise<string[]> {
 }
 
 /**
- * Who hears about a failed, down or degraded service: the team's group address (TEAM_ALERT_EMAIL, comma-separated for
- * more than one) and the admins. Until it is set, every operator and the admins. Approvals never use this list.
+ * Who is mailed when a service is down: only the team's group address (TEAM_ALERT_EMAIL, comma-separated for more than
+ * one), so an admin in that group gets one copy. Until it is set, every operator and the admins. Approvals never use
+ * this list.
  */
 export async function teamEmails(): Promise<string[]> {
   const set = new Set((process.env.TEAM_ALERT_EMAIL || "").split(",").map((item) => item.trim().toLowerCase()).filter((item) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item)));
-  const team = set.size ? [...set] : await operatorEmails().catch(() => [] as string[]);
-  return [...new Set([...team, ...(await adminEmails())])];
+  if (set.size) return [...set];
+  return [...new Set([...(await operatorEmails().catch(() => [] as string[])), ...(await adminEmails())])];
 }
 
 /** Every operator. Service-down mail uses this list. Approvals do not. */

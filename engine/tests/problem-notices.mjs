@@ -112,6 +112,7 @@ told = await pass();
 assert.deepEqual(told.notices, ["api is down on vm-a"]);
 assert.equal(told.mails.length, 1);
 assert.equal(told.mails[0].subject, "[Down] api is down on vm-a");
+assert.deepEqual(mails.map((mail) => mail.to), ["team@x.dev"], "the group only, so an admin in it gets one copy");
 assert.match(told.mails[0].html, /<table[\s\S]*Not seen by cAdvisor for 10 min[\s\S]*https:\/\/console\.x\.dev\/health\?service=api/);
 assert.match(told.mails[0].text, /Server: vm-a/);
 for (let i = 0; i < 12; i += 1) await quiet();
