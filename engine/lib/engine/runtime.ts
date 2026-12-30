@@ -2865,14 +2865,6 @@ async function carryOut(runId: string, resumed: boolean) {
   } else if (run.state === "failed" && run.failure) {
     run.report = [failureReport(run), diagnosed ? handed : writeup].filter(Boolean).join("\n\n") + confidence;
   } else run.report = `${writeup}${confidence}`;
-  if (run.release) {
-    // Everyone is told about a failed service, not only an admin. The approval itself still goes to the admins.
-    const problems = releaseProblems(outcomes);
-    if (!outcomes.length && run.state === "failed") problems.push(`${run.services.join(", ") || "The release"} was not deployed: ${run.failure?.message || "a step failed"}`);
-    if (problems.length) {
-      void import("../mail").then((mod) => mod.notifyTeamOfRelease({ run_id: runId, workflow: run.workflow, problems, running: outcomes.filter((item) => item.state === "running").map((item) => item.service) })).catch(() => undefined);
-    }
-  }
   emit(runId, "run.finished", { state: run.state });
   const { noticeCopy } = await import("../notice-templates");
   const service = (run.release ? run.services.join(", ") : run.services[0]) || "the service";
@@ -2881,7 +2873,11 @@ async function carryOut(runId: string, resumed: boolean) {
   const copy = investigating
     ? noticeCopy(run.state === "succeeded" ? "investigation_done" : "investigation_failed", { service, workflow }, `/inbox`)
     : noticeCopy(run.state === "succeeded" ? "success" : "failure", { service, workflow });
-  notify(copy.title, copy.body, runId, relatedFromRun(run), { summary: copy.summary, kind: copy.kind, href: copy.href });
+  // Services that failed, were rolled back or were not deployed are named in the notice. They are not mailed.
+  const problems = run.release ? releaseProblems(outcomes) : [];
+  const fine = outcomes.filter((item) => item.state === "running").map((item) => item.service);
+  const body = problems.length ? [...problems, fine.length ? `Running successfully: ${fine.join(", ")}` : ""].filter(Boolean).join("\n\n") : copy.body;
+  notify(copy.title, body, runId, relatedFromRun(run), { summary: copy.summary, kind: copy.kind, href: copy.href });
   recordHistory({ kind: "run", title: `${workflow} ${run.state}`, detail: run.prompt, href: "/inbox" });
   await persistRun(runId);
   try {

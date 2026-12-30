@@ -182,23 +182,14 @@ async function ended(id) {
   await new Promise((done) => real.timeout(done, 100));
   return rt.globalStore.runs[id];
 }
-const mails = async (count) => {
-  for (let i = 0; i < 100; i += 1) {
-    const sent = readFileSync(process.env.MAIL_LOG, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-    if (["team@example.dev", "admin-notify@example.dev"].every((to) => sent.filter((mail) => mail.to === to && /failed/.test(mail.subject)).length >= count)) return sent;
-    await new Promise((done) => real.timeout(done, 50));
-  }
-  return readFileSync(process.env.MAIL_LOG, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-};
-/** One mail to the group about the problem, and no approval mail to the group. */
-async function teamMail(words) {
-  const sent = await mails(1);
-  const group = sent.filter((mail) => mail.to === "team@example.dev");
-  assert.equal(group.length, 1, JSON.stringify(sent));
-  assert.match(group[0].text, words);
-  assert.ok(sent.some((mail) => mail.to === "admin-notify@example.dev" && mail.subject === group[0].subject), "the admin is told as well");
-  assert.ok(!sent.some((mail) => mail.to === "team@example.dev" && /approv/i.test(mail.subject)));
-  return sent;
+const mails = () => readFileSync(process.env.MAIL_LOG, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+/** The problem is named in a notice in the console. The group gets no mail about it. */
+async function noticed(run, words) {
+  await new Promise((done) => real.timeout(done, 300));
+  const notes = rt.globalStore.notifications.filter((note) => note.run_id === run.run_id && words.test(note.body));
+  assert.equal(notes.length, 1, JSON.stringify(rt.globalStore.notifications.filter((note) => note.run_id === run.run_id)));
+  assert.notEqual(notes[0].audience, "admin");
+  assert.deepEqual(mails().filter((mail) => mail.to === "team@example.dev"), []);
 }
 async function release(question, who = member) {
   const decision = await decide(who, `rel-${zero}-${n}`, question, `t-${zero}-${n}`);
@@ -241,7 +232,7 @@ await check("single-service full release, stable", async () => {
   assert.ok(phases.includes("monitoring"));
   assert.match(run.report, /Release finished: 1 service running successfully[\s\S]*\| assessment-service \| GOLD \|/);
   await new Promise((done) => real.timeout(done, 300));
-  assert.ok(!(await mails(0)).some((mail) => mail.to === "team@example.dev"));
+  assert.ok(!mails().some((mail) => mail.to === "team@example.dev"));
 });
 
 await check("single-service full release crashes: rolled back to the version before it, not to the new GOLD", async () => {
@@ -256,7 +247,7 @@ await check("single-service full release crashes: rolled back to the version bef
   assert.ok(phases.includes("rolling_back"));
   const saved = await gate(run.run_id);
   assert.deepEqual(saved.rollbacks.map((row) => [row.job, row.tag, row.approved_by]), [[ASSESS, "0.01.28.03", "admin-1"]]);
-  await teamMail(/assessment-service was crashing due to: ModuleNotFoundError: No module named 'redis'\. It was rolled back to tag 0\.01\.28\.03/);
+  await noticed(run, /assessment-service was crashing due to: ModuleNotFoundError: No module named 'redis'\. It was rolled back to tag 0\.01\.28\.03/);
 });
 
 await check("the image GOLD pointed to has no other tag: it is deployed by a tag added to its digest, never by GOLD", async () => {
@@ -272,7 +263,7 @@ await check("the image GOLD pointed to has no other tag: it is deployed by a tag
   assert.ok(jobs.get(ASSESS).script.includes(`defaultValue: '${tag}'`));
   assert.deepEqual([digestOf(tag), digestOf("GOLD")], [d("b"), d("c")]);
   assert.equal((await gate(run.run_id)).rollbacks[0].adds_tag, true);
-  await teamMail(/rolled back to tag rollback-/);
+  await noticed(run, /rolled back to tag rollback-/);
   assert.match(run.report, /### Fixing agent[\s\S]*dummy call[\s\S]*sproutsai-engg\/assessment-service/);
 });
 
@@ -286,7 +277,7 @@ await check("patch release over a stable GOLD crashes: it goes back to that GOLD
   assert.match(run.report, /previous version with tag \*\*0\.01\.28\.03\*\*[\s\S]*It is the present GOLD image/);
   assert.equal(builds.at(-1), "Assessment-Service-Prod-Deploy:0.01.28.03");
   assert.equal((await gate(run.run_id)).rollbacks[0].is_gold, true);
-  await teamMail(/0\.01\.28\.03/);
+  await noticed(run, /0\.01\.28\.03/);
 });
 
 const THREE = ["sprouts-frontend", "sptsbackend", "agentic-analytics"].map((name) => catalogServices().find((service) => service.name === name));
@@ -318,7 +309,7 @@ await check("a patch release names three services: all are built and deployed, o
   assert.match(jobs.get(front.prodJobs[0]).script, /defaultValue: '0\.01\.29\.02'/);
   assert.match(run.report, /\*\*agentic-analytics\*\* was not deployed\. Patch Release\/PatchRelease-Agentic-Analytics-Build build #\d+ failed.*missing script: build/);
   assert.doesNotMatch(run.report, /What stopped the release/);
-  await teamMail(/sptsbackend was crashing[\s\S]*agentic-analytics was not deployed/);
+  await noticed(run, /sptsbackend was crashing[\s\S]*agentic-analytics was not deployed/);
 });
 
 await check("the last of three patch builds is fine when the first fails; and an unknown or unpatchable service is named, not dropped", async () => {
@@ -356,7 +347,7 @@ await check("Jenkins fails to deploy: the real error from the console, and the o
   assert.match(run.report, /still running, so nothing had to be rolled back/);
   assert.match(run.report, /\/console\)/);
   assert.match(run.failure.message, /unauthorized/);
-  await teamMail(/assessment-service was not deployed/);
+  await noticed(run, /assessment-service was not deployed/);
 });
 
 await check("an admin's own release starts without an approval step, and a crash is still rolled back", async () => {
@@ -635,7 +626,7 @@ await check("full production release: the scripts make GOLD, one crashes, two ca
   assert.match(crashed.error_logs, /ModuleNotFoundError/);
   assert.match(run.report, /### Fixing agent[\s\S]*\*\*email\*\*.*handed over/);
   assert.ok(!JSON.stringify(run.release).includes('"log"'));
-  await teamMail(/email was crashing[\s\S]*Running successfully: /);
+  await noticed(run, /email was crashing[\s\S]*Running successfully: /);
   assert.equal(run.release.units.find((unit) => unit.outcome.state === "rolled_back").job, "NLP-prod/Email-Prod-CloudRun-Deploy");
   assert.equal(builds.filter((build) => !build.endsWith(":GOLD")).join(), "Email-Prod-CloudRun-Deploy:release-0.01.28");
   console.log(`     ${run.report.split("\n")[0]}`);

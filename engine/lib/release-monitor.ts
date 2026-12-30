@@ -227,7 +227,7 @@ function liveLogs(running: ServiceOutcome[]) {
   ];
 }
 
-/** What the whole team is told by mail: services that failed, were rolled back, or were not deployed. */
+/** What everyone is told in the notice about a release: services that failed, were rolled back, or were not deployed. */
 export function releaseProblems(outcomes: ServiceOutcome[]) {
   return outcomes
     .filter((item) => ["rolled_back", "rollback_failed", "failing", "deploy_failed"].includes(item.state))

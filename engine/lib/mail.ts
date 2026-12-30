@@ -124,22 +124,22 @@ const consoleUrl = () => (process.env.APP_PUBLIC_URL || "").replace(/\/$/, "");
 
 const istTime = (ts: number) => `${new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "numeric", minute: "2-digit", hour12: true }).format(ts)} IST`;
 
-/** One mail about the problems that started since the last check, however many they are. */
-export async function notifyTeamOfProblems(problems: (Problem & { since: number })[], noticeIds: string[] = []) {
+/** One mail about the services that went down since the last check, however many they are. Nothing else about services is mailed. */
+export async function notifyTeamOfDown(problems: (Problem & { since: number })[], noticeIds: string[] = []) {
   if (!problems.length) return;
   const one = problems.length === 1;
   const mail = {
-    headline: one ? problems[0].title : `${problems.length} new problems on your servers`,
-    intro: "This is the only mail about this until it is over and starts again, or gets worse. No investigation was started.",
+    headline: one ? problems[0].title : `${problems.length} services are down`,
+    intro: "You get one mail when a service goes down, and no more until it has been back for 30 minutes. No investigation was started.",
     cards: problems.map((item) => ({
       badge: item.status,
       title: item.title,
-      rows: [[item.source === "health" ? "Service" : "Alert", item.name], ["Server", item.server], ["Since", istTime(item.since)], ["What was seen", item.reason]] as [string, string][],
+      rows: [["Service", item.name], ["Server", item.server], ["Since", istTime(item.since)], ["What was seen", item.reason]] as [string, string][],
     })),
     button: consoleUrl() ? { label: "Open Health", url: `${consoleUrl()}${one ? problems[0].href : "/health"}` } : undefined,
     footer: "To find the cause, ask in the console or choose Investigate on the Health page.",
   };
-  const subject = one ? `[${problems[0].status}] ${problems[0].title}` : `[${problems.length} problems] ${problems.map((item) => item.name).join(", ")}`.slice(0, 150);
+  const subject = one ? `[${problems[0].status}] ${problems[0].title}` : `[Down] ${problems.length} services: ${problems.map((item) => item.name).join(", ")}`.slice(0, 150);
   await deliver(await teamEmails(), subject, mailText(mail), one ? `health-${problems[0].name}` : "health", noticeIds, mailHtml(mail), 3);
 }
 
@@ -168,17 +168,6 @@ export async function notifyAdminsOfChange(change: { run_id: string; title: stri
     footer: "The link opens a page where you approve or reject. It works once, for exactly these steps. You can also decide in the console under Approvals.",
   };
   await deliver(await adminEmails(), `Approval needed: ${change.service || change.title}`, mailText(mail), change.run_id, [], mailHtml(mail), 3);
-}
-
-/** Mail the team when a release left a service failing, rolled back, or not deployed. */
-export async function notifyTeamOfRelease(release: { run_id: string; workflow: string; problems: string[]; running: string[] }) {
-  const { subject, body } = renderEmail("release_problem", {
-    count: release.problems.length === 1 ? "1 service" : `${release.problems.length} services`,
-    workflow: release.workflow.replaceAll("_", " "),
-    lines: release.problems.join("\n\n"),
-    running: release.running.length ? `Running successfully: ${release.running.join(", ")}` : "",
-  });
-  await deliver(await teamEmails(), subject, body, release.run_id);
 }
 
 export async function listEmails() {

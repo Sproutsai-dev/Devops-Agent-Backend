@@ -2768,6 +2768,8 @@ export type HealthTile = {
   reason?: string;
   /** Restarts in the last 30 minutes. */
   restarts?: number;
+  /** Seconds since the container was last seen. */
+  gone_sec?: number;
   /** Error-looking log lines per minute over the last hour, from Loki. -1 when unknown. */
   errors_per_min?: number;
   /** The same, averaged over the 23 hours before. -1 when unknown. */
@@ -3626,6 +3628,7 @@ function boardTile(
     full_release: known.get(name) || known.get(RELEASE_ALIAS[name] || "") || false,
     reason: verdict.reason,
     restarts: prom.restarts.get(name) || 0,
+    gone_sec: lastSeen === undefined ? undefined : Math.max(0, now - lastSeen),
     // No log lines at all is not "zero errors": the row then shows CPU instead.
     errors_per_min: errors1h === undefined || !hasLogs ? -1 : errors1h / 60,
     baseline_per_min: baselinePerHour === undefined ? -1 : baselinePerHour / 60,

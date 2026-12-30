@@ -48,7 +48,7 @@ export const NOTICE_TEMPLATES: Record<string, { title: string; summary: string; 
   },
 };
 
-/** Approval and incident mail. Approval rows go to admins. Incident rows go to the team (TEAM_ALERT_EMAIL) and the admins. */
+/** Mail copy. Approval rows go to admins. A service that is down is mailed from mail.ts; no other problem is mailed. */
 export const EMAIL_TEMPLATES: MessageTemplate[] = [
   {
     id: "email-approval",
@@ -63,13 +63,6 @@ export const EMAIL_TEMPLATES: MessageTemplate[] = [
     workflow: "user_change",
     title: "Approve user change · {{email}}",
     body: "What: create or update operator\nName: {{name}}\nEmail: {{email}}\nRole: {{role}}\nRequested by: {{requester}}\nOpen the console Approvals tab to approve once.\n{{console}}",
-  },
-  {
-    id: "email-release-problem",
-    kind: "email",
-    workflow: "release_problem",
-    title: "{{count}} failed in the {{workflow}}",
-    body: "{{lines}}\n\n{{running}}\n\nOpen the chat of this release in the console for the full report and the logs.",
   },
 ];
 

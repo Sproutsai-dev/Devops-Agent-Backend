@@ -1,7 +1,7 @@
 import { firingAlerts, listGrafanaServers, liveHealth, probeConnector } from "./connectors/live";
 import { find, put } from "./db";
 import { justDeployed, listConnectors, recordAlert, recordHistory } from "./engine/runtime";
-import { notifyTeamOfProblems } from "./mail";
+import { notifyTeamOfDown } from "./mail";
 import { alertProblem, groupNews, serviceKey, serviceProblem, trackProblems, type FiringAlert, type OpenProblem, type Problem } from "./problems";
 import { displayServerName } from "./server-name";
 
@@ -52,8 +52,9 @@ async function settle(current: Problem[], clear: (item: OpenProblem) => boolean)
   const services = new Set(open.filter((item) => item.source === "health" && item.told).map((item) => item.key));
   const told = groupNews(news.filter((item) => item.source === "health" || !services.has(serviceKey(item.server, item.name))));
   if (!told.length) return;
-  const ids = told.map((item) => recordAlert(item.title, [`Status: ${item.status}`, item.server ? `Server: ${item.server}` : "", item.reason].filter(Boolean).join("\n"), { summary: item.reason.split("\n")[0] || item.status, kind: "health", href: item.href }));
-  await notifyTeamOfProblems(told, ids).catch(() => undefined);
+  const ids = told.filter((item) => item.notice).map((item) => recordAlert(item.title, [`Status: ${item.status}`, item.server ? `Server: ${item.server}` : "", item.reason].filter(Boolean).join("\n"), { summary: item.reason.split("\n")[0] || item.status, kind: "health", href: item.href }));
+  // Everything is a notice in the console. Only a service that is down is also a mail.
+  await notifyTeamOfDown(told.filter((item) => item.mailNow), ids).catch(() => undefined);
 }
 
 /** One pass over every server Prometheus reads: each service on it, then every alert that fires. */

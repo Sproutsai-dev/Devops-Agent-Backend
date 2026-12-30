@@ -91,9 +91,24 @@ const quiet = async (minutes) => assert.deepEqual(await pass(minutes), { mails: 
 
 await quiet();
 
+// Stopped: a notice. A short stop is never mailed.
+world.services.worker = { gone: 200 };
+let told = await pass();
+assert.deepEqual([told.notices, told.mails], [["worker stopped on vm-a"], []]);
+world.services.worker = {};
+await quiet();
+// Stopped, and not back after five minutes: that is down. Now it is mailed, without a second notice.
+world.services.worker = { gone: 200 };
+await quiet();
+world.services.worker = { gone: 380 };
+told = await pass();
+assert.deepEqual([told.notices, told.mails.map((mail) => mail.subject)], [[], ["[Down] worker is down on vm-a"]]);
+await quiet();
+world.services.worker = {};
+
 // Down: one notice and one mail, however long it lasts.
 world.services.api = { gone: 600 };
-let told = await pass();
+told = await pass();
 assert.deepEqual(told.notices, ["api is down on vm-a"]);
 assert.equal(told.mails.length, 1);
 assert.equal(told.mails[0].subject, "[Down] api is down on vm-a");
@@ -126,38 +141,53 @@ await quiet();
 await quiet();
 world.services.web = { memory: 95 };
 await quiet();
-assert.deepEqual((await pass()).notices, ["web is degraded on vm-a"]);
+told = await pass();
+assert.deepEqual([told.notices, told.mails], [["web is degraded on vm-a"], []]);
+// An error rate or memory that crosses its limit again and again stays one problem.
+for (let i = 0; i < 4; i += 1) {
+  world.services.web = {};
+  await quiet(40);
+  await quiet(40);
+  world.services.web = { memory: 95 };
+  await quiet();
+  await quiet();
+}
 await quiet();
 world.services.web = { uptime: 20, restarts: 6 };
 told = await pass();
-assert.deepEqual(told.notices, ["web keeps restarting on vm-a"]);
-assert.match(told.mails[0].text, /keeps restarting: 6 restarts in the last 30 min/);
+assert.deepEqual([told.notices, told.mails], [["web keeps restarting on vm-a"], []]);
+assert.match(globalStore.notifications[0].body, /keeps restarting: 6 restarts in the last 30 min/);
 await quiet();
 
-// Every type of alert is told once. Two disks of one server are one notice, and the heartbeat is none.
+// Every type of alert is told once, and never mailed. Two disks of one server are one notice, and the heartbeat is none.
 const disk = (mountpoint) => ({ state: "firing", labels: { alertname: "HostDiskSpaceLow", instance: "vm-a:9100", job: "node-exporter", mountpoint, severity: "warning" }, annotations: { description: `Disk ${mountpoint} is at 91%` } });
 world.alerts = [disk("/"), disk("/data"), { state: "firing", labels: { alertname: "HostHighMemoryUsage", instance: "vm-a:9100", severity: "info" }, annotations: { summary: "Memory is at <93%>" } }, { state: "firing", labels: { alertname: "Watchdog" } }, { state: "pending", labels: { alertname: "Later" } }, { state: "firing", labels: { alertname: "ContainerDown", name: "api", instance: "vm-a" } }];
 told = await pass();
 assert.deepEqual(told.notices.sort(), ["Host disk space low on vm-a", "Host high memory usage on vm-a"]);
-assert.equal(told.mails.length, 1);
-assert.match(told.mails[0].text, /Disk \/ is at 91%\n\s+Disk \/data is at 91%/);
-assert.match(told.mails[0].html, /Memory is at &lt;93%&gt;/);
+assert.deepEqual(told.mails, []);
+assert.match(globalStore.notifications.find((note) => /disk/.test(note.title)).body, /Disk \/ is at 91%\nDisk \/data is at 91%/);
 await quiet();
 // The same alert through the webhook is not told again; a new one is, until it is resolved.
 const hook = async (...alerts) => {
   mails.length = 0;
+  const before = globalStore.notifications.length;
   await alertsReceived(alerts);
-  return mails.filter((mail) => mail.to === "team@x.dev").map((mail) => mail.subject);
+  assert.deepEqual(mails, []);
+  return globalStore.notifications.slice(0, globalStore.notifications.length - before).map((note) => note.title);
 };
 assert.deepEqual(await hook({ status: "firing", ...disk("/") }), []);
 const other = { labels: { alertname: "CertificateExpiresSoon", instance: "vm-a", severity: "critical" } };
-assert.deepEqual(await hook({ status: "firing", ...other }), ["[Critical] Certificate expires soon on vm-a"]);
+assert.deepEqual(await hook({ status: "firing", ...other }), ["Certificate expires soon on vm-a"]);
 await quiet();
 assert.deepEqual(await hook({ status: "firing", ...other }), []);
 assert.deepEqual(Object.values(globalStore.runs), [], "no investigation was started");
 
 assert.equal(alertWords("KubePodOOMKilled"), "Kube pod OOM killed");
-const open = [{ key: "k", source: "health", rank: 1, told: true, since: 0, seen: 0, quiet_since: 1 }];
+// Saved by the version that mailed everything: a service that was down then is not mailed again.
+const saved = [{ key: "k", source: "health", rank: 2, told: true, since: 0, seen: 0 }];
+const down = { key: "k", group: "k", rank: 2, mail: true, sure: true, source: "health", title: "", status: "Down", name: "", server: "", reason: "", href: "" };
+assert.deepEqual(trackProblems(saved, [down], () => true, 1).news, []);
+const open = [{ key: "k", source: "health", rank: 2, told: true, since: 0, seen: 0, quiet_since: 1 }];
 assert.equal(trackProblems(open, [], () => true, 1 + OVER_AFTER_MS).open.length, 0);
 
 // A change needs an admin: a notice and a mail with the exact steps, and a link that is good for these steps only.
@@ -188,6 +218,6 @@ assert.equal((await approveByToken(link(first), admin, "approve")).already, true
 assert.equal(run.state, "awaiting_approval");
 assert.equal((await approveByToken(link(second), admin, "approve")).already, false);
 assert.equal(loops["FX-1"].status, "running");
-if (process.env.MAIL_OUT) (await import("node:fs")).writeFileSync(process.env.MAIL_OUT, told.mails[0].html.replace("</body>", "") + second.html);
+if (process.env.MAIL_OUT) (await import("node:fs")).writeFileSync(process.env.MAIL_OUT, second.html.replace("</body>", "") + second.html);
 console.log("problem notices: ok");
 process.exit(0);

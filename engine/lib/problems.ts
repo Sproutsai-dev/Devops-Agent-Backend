@@ -1,6 +1,6 @@
 /**
- * Which problems people are told about, and when. One problem is one notice and one mail, however long it lasts and
- * however often the check sees it. Pure, so it can be tested without Prometheus.
+ * Which problems people are told about, and when. One problem is one notice, however long it lasts and however often the
+ * check sees it. Only a service that is down is mailed, once. Pure, so it can be tested without Prometheus.
  */
 
 export type Problem = {
@@ -10,11 +10,13 @@ export type Problem = {
   group: string;
   /** 1: degraded, or an alert. 2: down or restarting again and again. Only a higher rank is told about again. */
   rank: number;
+  /** A service that is down: the one kind of problem that is mailed. */
+  mail: boolean;
   /** Told at once. Otherwise it must be seen in two checks in a row, so one busy minute is not a problem. */
   sure: boolean;
   source: "health" | "prometheus" | "webhook";
   title: string;
-  /** Degraded, Down, Restarting, or the severity of an alert. */
+  /** Degraded, Stopped, Down, Restarting, or the severity of an alert. */
   status: string;
   /** The service, or the alert's name. */
   name: string;
@@ -24,14 +26,21 @@ export type Problem = {
 };
 
 /** A problem that has not been over for long enough yet. Saved, so a restart does not tell people again. */
-export type OpenProblem = { key: string; source: Problem["source"]; rank: number; told: boolean; since: number; seen: number; quiet_since?: number };
+export type OpenProblem = { key: string; source: Problem["source"]; rank: number; told: boolean; mailed?: boolean; since: number; seen: number; quiet_since?: number };
 
 /** A problem is over when it was not seen for this long. One that comes back sooner is the same problem. */
 export const OVER_AFTER_MS = 30 * 60_000;
+/** The same for a degraded service or an alert. An error rate can cross its limit many times a day. */
+export const DEGRADED_OVER_AFTER_MS = 6 * 60 * 60_000;
+/** A stopped container that is still not back after this is down. A deploy or a short stop is over sooner. */
+export const DOWN_MAIL_AFTER_SEC = 5 * 60;
 /** A problem nothing can be read about anymore (the server left Prometheus) is forgotten after this. */
 export const FORGET_AFTER_MS = 7 * 24 * 60 * 60_000;
 /** This many restarts in 30 minutes is a service that keeps restarting. */
 export const RESTART_LOOP = 3;
+
+/** What to do about a problem now: show a notice, send a mail, or both. */
+export type News = Problem & { since: number; notice: boolean; mailNow: boolean };
 
 /**
  * One check. `clear` says whether an open problem was looked for and is gone; when it could not be looked for (Prometheus
@@ -40,15 +49,19 @@ export const RESTART_LOOP = 3;
 export function trackProblems(open: OpenProblem[], current: Problem[], clear: (item: OpenProblem) => boolean, now: number) {
   const seen = new Map(current.map((problem) => [problem.key, problem]));
   const next: OpenProblem[] = [];
-  const news: (Problem & { since: number })[] = [];
+  const news: News[] = [];
   for (const item of open) {
     // An alert that Prometheus shows is over when Prometheus no longer shows it, also when a webhook told about it first.
     const problem = seen.get(item.key);
     if (problem) {
       seen.delete(item.key);
-      const kept: OpenProblem = { key: item.key, source: problem.source === "prometheus" ? "prometheus" : item.source, rank: item.rank, told: item.told, since: item.since, seen: now };
-      if (!item.told || problem.rank > item.rank) {
-        news.push({ ...problem, since: item.since });
+      // Saved before `mailed` existed: everything that was told was mailed too.
+      const mailed = item.mailed ?? (item.told && item.rank > 1);
+      const kept: OpenProblem = { mailed: mailed || problem.mail, key: item.key, source: problem.source === "prometheus" ? "prometheus" : item.source, rank: item.rank, told: item.told, since: item.since, seen: now };
+      const notice = !item.told || problem.rank > item.rank;
+      const mailNow = problem.mail && !mailed;
+      if (notice || mailNow) news.push({ ...problem, since: item.since, notice, mailNow });
+      if (notice) {
         Object.assign(kept, { told: true, rank: problem.rank });
       }
       next.push(kept);
@@ -56,12 +69,12 @@ export function trackProblems(open: OpenProblem[], current: Problem[], clear: (i
       if (now - item.seen < FORGET_AFTER_MS) next.push(item);
     } else if (item.told) {
       const quiet = item.quiet_since ?? now;
-      if (now - quiet < OVER_AFTER_MS) next.push({ ...item, quiet_since: quiet });
+      if (now - quiet < (item.rank > 1 ? OVER_AFTER_MS : DEGRADED_OVER_AFTER_MS)) next.push({ ...item, quiet_since: quiet });
     }
   }
   for (const problem of seen.values()) {
-    next.push({ key: problem.key, source: problem.source, rank: problem.rank, told: problem.sure, since: now, seen: now });
-    if (problem.sure) news.push({ ...problem, since: now });
+    next.push({ key: problem.key, source: problem.source, rank: problem.rank, told: problem.sure, mailed: problem.mail, since: now, seen: now });
+    if (problem.sure) news.push({ ...problem, since: now, notice: true, mailNow: problem.mail });
   }
   return { open: next, news };
 }
@@ -73,7 +86,7 @@ export function groupNews<T extends Problem>(news: T[]): T[] {
   return [...groups.values()].map((items) => ({ ...items[0], reason: [...new Set(items.map((item) => item.reason).filter(Boolean))].slice(0, 6).join("\n") }));
 }
 
-type Tile = { name: string; status: string; reason?: string; restarts?: number };
+type Tile = { name: string; status: string; reason?: string; restarts?: number; gone_sec?: number };
 
 export const serviceKey = (server: string, name: string) => `service|${server}|${name}`.toLowerCase();
 
@@ -84,14 +97,16 @@ export function serviceProblem(server: string, label: string, tile: Tile, deploy
   if (tile.status === "degraded" && /^restarted [^;]* ago$/.test(tile.reason || "")) return null;
   // A release watches the containers it restarts, and reports on them itself.
   if (tile.status === "degraded" && looping && deployed.has(tile.name)) return null;
-  const status = tile.status === "down" ? "Down" : looping ? "Restarting" : "Degraded";
+  const down = tile.status === "down" && (tile.gone_sec ?? DOWN_MAIL_AFTER_SEC) >= DOWN_MAIL_AFTER_SEC;
+  const status = down ? "Down" : tile.status === "down" ? "Stopped" : looping ? "Restarting" : "Degraded";
   return {
     key: serviceKey(server, tile.name),
     group: serviceKey(server, tile.name),
     rank: status === "Degraded" ? 1 : 2,
+    mail: down,
     sure: status !== "Degraded",
     source: "health",
-    title: `${tile.name} ${status === "Restarting" ? "keeps restarting" : `is ${status.toLowerCase()}`} on ${label}`,
+    title: `${tile.name} ${status === "Restarting" ? "keeps restarting" : status === "Stopped" ? "stopped" : `is ${status.toLowerCase()}`} on ${label}`,
     status,
     name: tile.name,
     server: label,
@@ -127,6 +142,7 @@ export function alertProblem(alert: FiringAlert, source: "prometheus" | "webhook
     key: `alert|${IDENTITY.map((label) => labels[label] || "").join("|")}`.toLowerCase(),
     group: `alert|${name}|${about}`.toLowerCase(),
     rank: 1,
+    mail: false,
     sure: true,
     source,
     title: `${alertWords(name)}${service ? `: ${about}` : server ? ` on ${server}` : ""}`,
