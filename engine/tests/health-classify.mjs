@@ -1,6 +1,6 @@
 import { classifyHealth } from "../lib/health-classify.ts";
 
-const up = { promAnswered: true, lastSeenAgeSec: 10, uptimeSec: 5 * 86400 };
+const up = { promAnswered: true, lastSeenAgeSec: 10 };
 const cases = [
   ["prometheus silent", { promAnswered: false }, "unmonitored"],
   ["no cadvisor series", { promAnswered: true }, "unmonitored"],
@@ -15,9 +15,10 @@ const cases = [
   ["no baseline, moderate", { ...up, errors1h: 120 }, "healthy"],
   ["no baseline, heavy", { ...up, errors1h: 600 }, "degraded"],
   ["logs unknown", { ...up }, "healthy"],
-  ["restarted 5 min ago", { ...up, uptimeSec: 300 }, "degraded"],
-  ["restarting again and again", { ...up, uptimeSec: 60, restarts30m: 5 }, "degraded"],
-  ["restarted 2 h ago", { ...up, uptimeSec: 7200 }, "healthy"],
+  ["restarted once, by a deploy", { ...up, restarts30m: 1 }, "healthy"],
+  ["deployed twice", { ...up, restarts30m: 2 }, "healthy"],
+  ["restarting again and again", { ...up, restarts30m: 3 }, "degraded"],
+  ["a deploy does not hide an error spike", { ...up, restarts30m: 1, errors1h: 400, baselinePerHour: 20 }, "degraded"],
   ["oom kill", { ...up, oomKills1h: 2 }, "degraded"],
   ["memory 95% of limit", { ...up, memOfLimitPct: 95 }, "degraded"],
   ["cpu 92% of limit", { ...up, cpuOfLimitPct: 92 }, "degraded"],

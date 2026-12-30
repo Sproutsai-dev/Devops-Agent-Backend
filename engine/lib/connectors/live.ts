@@ -3545,7 +3545,6 @@ async function lokiErrorSignals(env: string) {
 type Signals = {
   promAnswered: boolean;
   seen: Map<string, number>;
-  start: Map<string, number>;
   cpu: Map<string, number>;
   cpuLimit: Map<string, number>;
   mem: Map<string, number>;
@@ -3559,10 +3558,9 @@ type Signals = {
 /** cAdvisor readings per container name for one Prometheus selector. Up or down is decided from these alone. */
 async function promSignals(selector: string): Promise<Signals> {
   const sel = `{${selector}}`;
-  const [seen, first, start, cpu, cpuLimit, mem, memLimit, oom, cpuTrace, hosts, resets, recreated] = await Promise.all([
+  const [seen, first, cpu, cpuLimit, mem, memLimit, oom, cpuTrace, hosts, resets, recreated] = await Promise.all([
     promRows(`max by (name) (max_over_time(container_last_seen${sel}[24h]))`, 15000),
     promRows(`min by (name) (min_over_time(container_last_seen${sel}[24h]))`, 15000),
-    promRows(`max by (name) (container_start_time_seconds${sel})`),
     promRows(`sum by (name) (rate(container_cpu_usage_seconds_total${sel}[5m]))`),
     promRows(`max by (name) (container_spec_cpu_quota${sel} / container_spec_cpu_period${sel})`),
     promRows(`max by (name) (container_memory_working_set_bytes${sel})`),
@@ -3587,7 +3585,6 @@ async function promSignals(selector: string): Promise<Signals> {
   return {
     promAnswered: seen !== null,
     seen: running,
-    start: byName(start),
     cpu: byName(cpu),
     cpuLimit: byName(cpuLimit),
     mem: byName(mem),
@@ -3608,7 +3605,6 @@ function boardTile(
 ): HealthTile {
   const now = Date.now() / 1000;
   const lastSeen = prom.seen.get(name);
-  const started = prom.start.get(name);
   const cpuCores = prom.cpu.get(name);
   const cpuLimit = prom.cpuLimit.get(name);
   const mem = prom.mem.get(name);
@@ -3619,7 +3615,6 @@ function boardTile(
   const verdict = classifyHealth({
     promAnswered: prom.promAnswered,
     lastSeenAgeSec: lastSeen === undefined ? undefined : Math.max(0, now - lastSeen),
-    uptimeSec: started === undefined || started <= 0 ? undefined : now - started,
     restarts30m: prom.restarts.get(name),
     oomKills1h: prom.oom.get(name),
     cpuOfLimitPct: cpuCores !== undefined && cpuLimit && cpuLimit > 0 ? (cpuCores / cpuLimit) * 100 : undefined,

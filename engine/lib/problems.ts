@@ -90,11 +90,10 @@ type Tile = { name: string; status: string; reason?: string; restarts?: number; 
 
 export const serviceKey = (server: string, name: string) => `service|${server}|${name}`.toLowerCase();
 
-/** What is wrong with one service, or null. A single restart (a deploy, a reboot) is not a problem people are told about. */
+/** What is wrong with one service, or null. */
 export function serviceProblem(server: string, label: string, tile: Tile, deployed: Set<string>): Problem | null {
   const looping = (tile.restarts || 0) >= RESTART_LOOP;
   if (tile.status !== "down" && tile.status !== "degraded") return null;
-  if (tile.status === "degraded" && /^restarted [^;]* ago$/.test(tile.reason || "")) return null;
   // A release watches the containers it restarts, and reports on them itself.
   if (tile.status === "degraded" && looping && deployed.has(tile.name)) return null;
   const down = tile.status === "down" && (tile.gone_sec ?? DOWN_MAIL_AFTER_SEC) >= DOWN_MAIL_AFTER_SEC;

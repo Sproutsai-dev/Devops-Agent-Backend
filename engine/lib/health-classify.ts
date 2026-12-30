@@ -2,8 +2,8 @@
  * How the Health board decides a service's state. Pure, so it can be tested without Prometheus or Loki.
  *
  * Up or down comes from Prometheus only (cAdvisor's container_last_seen). Logs never decide that.
- * Degraded needs evidence: error lines well above the service's own baseline, a recent restart,
- * an out-of-memory kill, or memory or CPU close to the container's limit.
+ * Degraded needs evidence: error lines well above the service's own baseline, restarting again and again,
+ * an out-of-memory kill, or memory or CPU close to the container's limit. One restart is a deploy or a reboot, not a problem.
  */
 
 import { RESTART_LOOP } from "./problems";
@@ -15,8 +15,6 @@ export type HealthSignals = {
   promAnswered: boolean;
   /** Seconds since cAdvisor last saw the container. Undefined: no series for it in the last 24 hours. */
   lastSeenAgeSec?: number;
-  /** Seconds since the container started. */
-  uptimeSec?: number;
   /** How often it restarted in the last 30 minutes. */
   restarts30m?: number;
   /** Out-of-memory kills in the last hour. */
@@ -37,8 +35,6 @@ export type HealthVerdict = { status: HealthStatus; reason: string };
 export const DOWN_AFTER_SEC = 120;
 /** A gone container that ran for less than this was a one-off job, when Docker also made up its name. */
 export const ONE_OFF_MAX_SEC = 60 * 60;
-/** A restart this recent marks the service degraded. */
-export const RECENT_RESTART_SEC = 30 * 60;
 /** Fewer error lines than this in an hour is never degraded, whatever the ratio. */
 export const ERROR_FLOOR_PER_HOUR = 30;
 /** Error lines must be this many times the service's own hourly baseline. */
@@ -83,7 +79,6 @@ export function classifyHealth(s: HealthSignals): HealthVerdict {
   }
   if (s.oomKills1h && s.oomKills1h > 0) reasons.push(`killed for memory ${s.oomKills1h}× in the last hour`);
   if (s.restarts30m !== undefined && s.restarts30m >= RESTART_LOOP) reasons.push(`keeps restarting: ${s.restarts30m} restarts in the last 30 min`);
-  else if (!s.oomKills1h && s.uptimeSec !== undefined && s.uptimeSec >= 0 && s.uptimeSec < RECENT_RESTART_SEC) reasons.push(`restarted ${minutes(s.uptimeSec)} ago`);
   if (s.memOfLimitPct !== undefined && s.memOfLimitPct >= SATURATION_PCT) reasons.push(`memory at ${s.memOfLimitPct.toFixed(0)}% of its limit`);
   if (s.cpuOfLimitPct !== undefined && s.cpuOfLimitPct >= SATURATION_PCT) reasons.push(`CPU at ${s.cpuOfLimitPct.toFixed(0)}% of its limit`);
 
