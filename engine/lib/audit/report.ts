@@ -120,7 +120,7 @@ export function plainReport(input: ReportInput): Buffer {
   const urgent = numbered.filter(({ entry }) => entry.severity === "critical" || entry.severity === "high");
   const start = (urgent.length ? urgent : numbered.filter(({ entry }) => entry.severity !== "info")).filter(({ entry }) => !entry.worse).slice(0, 6);
   if (start.length) {
-    pages.add(stack(gap(12), heading("Start here"), ...start.map(({ entry, number }) => stack(para(`${number}. ${entry.title}`, LEFT, WIDTH, { size: 11, bold: true, color: COLOR[entry.severity] }), para(entry.todo, LEFT + 14, WIDTH - 14, { size: 10 }), gap(5)))));
+    pages.add(stack(gap(12), heading("Start here"), para("Fix these first, from top to bottom. The problem number leads you to the full explanation on the next pages.", LEFT, WIDTH, { size: 10 }), gap(4), ...start.map(({ entry, number }) => stack(para(`${entry.title} (problem ${number})`, LEFT, WIDTH, { size: 11, bold: true, color: COLOR[entry.severity] }), para(entry.todo, LEFT + 14, WIDTH - 14, { size: 10 }), gap(5)))));
   }
   pages.add(
     stack(
