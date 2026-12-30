@@ -15,7 +15,9 @@ import { exposureFindings, type Inside } from "./ports";
 import { auditFlows, type Place, type Route } from "./flows";
 import { auditServer, type AuditedServer, type RunScript } from "./server";
 import { auditWindows, type RunWindows } from "./windows";
-import { emptyArea, isPublicIp, ordered, plural, some, tally, type AreaResult, type Covered, type Exposure, type Finding, type Severity, type Source } from "./types";
+import { PRIORITY, entriesOf, type Entry } from "./plain";
+import { plainReport } from "./report";
+import { SEVERITIES, emptyArea, isPublicIp, ordered, plural, some, tally, type AreaResult, type Covered, type Exposure, type Finding, type Severity, type Source } from "./types";
 
 export type Scope = "all" | Source;
 export type AuditOptions = { scope?: string; target?: string; domain?: string; only?: string; chatId?: string; runId?: string; onProgress?: (update: { summary: string; percent: number }) => void };
@@ -36,7 +38,6 @@ export type AuditDeps = {
 };
 type Stored = { id: string; scope: string; target: string; created_at: string; findings_json?: string; checked_json?: string };
 
-const LEVEL: Record<Severity, string> = { critical: "Critical", high: "High", medium: "Medium", low: "Low", info: "For your information" };
 const SCOPES: Record<Scope, string> = { all: "your infrastructure", azure: "Azure", aws: "AWS", gcp: "Google Cloud", server: "the servers", dns: "domains and DNS", monitoring: "monitoring" };
 const flat = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "");
 
@@ -213,18 +214,19 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
     ...(before ? [`Since the audit of ${before.at}: ${before.new.length} new, ${before.gone} no longer there.`] : []),
     `Checked: ${total.checked.join("; ")}.`,
   ];
-  const listed = (["critical", "high", "medium", "low", "info"] as Severity[]).flatMap((level) => {
-    const rows = findings.filter((item) => item.severity === level);
-    const show = level === "low" || level === "info" ? rows.slice(0, 15) : rows.slice(0, 40);
-    return rows.length ? ["", `${LEVEL[level]} (${rows.length})`, ...show.map((item) => `- ${item.id} ${item.title}. Solution: ${item.solution[0]}${item.sure ? "" : " (check first, it may be harmless)"}`), ...(rows.length > show.length ? [`- and ${rows.length - show.length} more in the PDF`] : [])] : [];
-  });
-  lines.push(...listed);
-  const fixable = findings.filter((item) => item.fix?.length).length;
-  if (problems) lines.push("", `To fix one, write "fix finding ${findings[0].id}". ${fixable ? `For ${fixable} of them the exact steps are ready. ` : ""}Nothing runs before an admin approves the plan.`);
+  const entries = entriesOf(findings);
+  for (const level of SEVERITIES) {
+    const rows = entries.filter((entry) => entry.severity === level);
+    if (!rows.length) continue;
+    const places = (entry: Entry) => `${some(entry.places.map((place) => `${[place.name, place.detail].filter(Boolean).join(": ")} (${place.id})`), 12)}`;
+    lines.push("", `${PRIORITY[level].name}: ${PRIORITY[level].when.toLowerCase()} (${counts[level]})`, ...rows.map((entry) => `- ${entry.title}. ${entry.todo}${entry.places.every((place) => !place.sure) ? " Check first, it may be harmless." : ""} Where: ${places(entry)}.`));
+  }
+  if (problems) lines.push("", `A code such as ${findings[0].id} is the ticket number of one problem in one place. To have it fixed, write "fix finding ${findings[0].id}". The agent shows its plan first, and nothing runs before an admin approves it.`);
   if (covered.rows.length) lines.push("", `Coverage: ${covered.text}`, ...covered.rows.filter((row) => row.state !== "checked").slice(0, 30).map((row) => `- ${AREAS[row.source]}, ${row.part}: ${row.state}${row.note ? `, ${row.note}` : ""}`));
   if (missing.length) lines.push("", "Not checked", ...missing.map((line) => `- ${line}`));
 
   let pdf = "";
+  let technical = "";
   if (deps.save !== false) {
     const row = { id, run_id: options.runId || "", chat_id: options.chatId || "", scope, target, domain: options.domain || "", created_at: new Date(now).toISOString(), counts, findings_json: JSON.stringify(findings), missing_json: JSON.stringify(missing), checked_json: JSON.stringify(total.checked), coverage_json: JSON.stringify(covered.rows), routes_json: JSON.stringify(routes.slice(0, 1000)) };
     try {
@@ -232,12 +234,17 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
     } catch (err) {
       lines.push("", `The findings could not be saved, so "fix finding" will not know them: ${why(err)}.`);
     }
+    const store = async (file: string, body: Buffer) => {
+      await put("reports", { id: file }, { id: file, filename: file, kind: "pdf", content_type: "application/pdf", content_b64: body.toString("base64"), run_id: options.runId || "" });
+      return `/api/v1/reports/${file}`;
+    };
     try {
-      const file = `security-audit-${day}-${id.slice(6)}.pdf`;
-      const title = `Security audit of ${about}, ${day}`;
-      await put("reports", { id: file }, { id: file, filename: file, kind: "pdf", content_type: "application/pdf", content_b64: renderPdf(auditBlocks({ title, findings, checked: total.checked, missing, coverage: covered.rows, routes }), title).toString("base64"), run_id: options.runId || "" });
-      pdf = `/api/v1/reports/${file}`;
-      lines.push("", `PDF report: ${pdf}`);
+      // Two files: one that everybody can read, and one with the evidence and the commands for whoever does the work.
+      const [file, detail] = ["security-report", "security-technical"].map((name) => `${name}-${day}-${id.slice(6)}.pdf`);
+      const title = `Security audit of ${about}, ${day}: technical details`;
+      technical = await store(detail, renderPdf(auditBlocks({ title, findings, checked: total.checked, missing, coverage: covered.rows, routes }), title));
+      pdf = await store(file, plainReport({ about: about.charAt(0).toUpperCase() + about.slice(1), day: new Date(now).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }), findings, coverage: covered.rows, places: AREAS, technical: detail }));
+      lines.push("", `PDF report: ${pdf}`, `Technical details: ${technical}`);
     } catch (err) {
       missing.push(`The PDF could not be saved: ${why(err)}.`);
       lines.push("", `The PDF could not be saved: ${why(err)}.`);
@@ -254,6 +261,8 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
     routeCount: routes.length,
     before,
     pdf,
+    technical,
+    entries,
     findings: findings.slice(0, 250).map(({ id: ref, severity, source, area, target: where, title, evidence, risk, solution, commands, effect, sure, fix }) => ({ id: ref, severity, source, area, target: where, title, evidence: evidence.slice(0, 700), risk, solution, commands: commands?.slice(0, 4), effect, sure, ready: Boolean(fix?.length) })),
     more: Math.max(0, findings.length - 250),
   };
@@ -261,26 +270,31 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
   return { ok: true, summary: lines.join("\n"), findings, missing };
 }
 
+/** The technical file: every finding with its evidence, steps and commands. The plain report is in report.ts. */
 export function auditBlocks(input: { title: string; findings: Finding[]; checked: string[]; missing: string[]; coverage?: Covered[]; routes?: Route[] }): PdfBlock[] {
   const covered = coverageOf(input.coverage || []);
   const counts = tally(input.findings);
-  const levels = (Object.keys(LEVEL) as Severity[]).filter((level) => counts[level]);
+  const levels = SEVERITIES.filter((level) => counts[level]);
+  const gaps = covered.rows.filter((row) => row.state !== "checked" && row.note);
   return [
     { kind: "title", text: input.title },
-    { kind: "text", text: "Nothing was changed. The audit only reads. Each finding has a solution, and the agent carries one out only after an admin approves its plan." },
-    { kind: "table", rows: [["Severity", "Findings"], ...levels.map((level) => [LEVEL[level], String(counts[level])])] },
+    { kind: "text", text: "For the people who repair the problems. The security report explains the same problems in plain words. Nothing was changed: the audit only reads." },
+    { kind: "table", rows: [["Level", "When", "Findings"], ...levels.map((level) => [PRIORITY[level].name, PRIORITY[level].when, String(counts[level])])] },
     ...levels.flatMap((level): PdfBlock[] => [
-      { kind: "heading", text: `${LEVEL[level]} (${counts[level]})` },
+      { kind: "heading", text: `${PRIORITY[level].name.toUpperCase()}: ${PRIORITY[level].when} (${counts[level]})` },
       ...input.findings.filter((item) => item.severity === level).flatMap((item): PdfBlock[] => [
-        { kind: "heading", text: `${item.id}  ${item.title}` },
-        { kind: "text", text: `Found: ${item.evidence}${item.sure ? "" : " This may be harmless, so check it first."}` },
+        { kind: "heading", text: item.title },
+        { kind: "text", text: `Ticket ${item.id}  |  ${PRIORITY[level].name}  |  ${AREAS[item.source]}  |  ${item.target}` },
+        { kind: "text", text: `Evidence: ${item.evidence}${item.sure ? "" : " This may be harmless, so check it first."}` },
         { kind: "text", text: `Risk: ${item.risk}` },
-        ...item.solution.map((line, at): PdfBlock => ({ kind: "bullet", text: `${at + 1}. ${line}` })),
-        ...(item.effect ? [{ kind: "text", text: `Effect of the fix: ${item.effect}` } as PdfBlock] : []),
+        { kind: "text", text: "Steps:" },
+        ...item.solution.map((line): PdfBlock => ({ kind: "bullet", text: line })),
+        ...(item.effect ? [{ kind: "text", text: `Side effects: ${item.effect}` } as PdfBlock] : []),
+        ...(item.commands?.length ? [{ kind: "text", text: "Commands:" } as PdfBlock] : []),
         ...(item.commands || []).slice(0, 6).map((line): PdfBlock => ({ kind: "bullet", text: line })),
       ]),
     ]),
-    ...(covered.rows.length ? [{ kind: "heading", text: "Coverage" } as PdfBlock, { kind: "text", text: covered.text } as PdfBlock, { kind: "table", rows: [["Where", "What", "Items", "State", "Note"], ...covered.rows.map((row) => [AREAS[row.source], row.part, String(row.count), row.state, row.note])] } as PdfBlock] : []),
+    ...(covered.rows.length ? [{ kind: "heading", text: "Coverage" } as PdfBlock, { kind: "text", text: covered.text } as PdfBlock, { kind: "table", rows: [["Where", "What", "Items", "State"], ...covered.rows.map((row) => [AREAS[row.source], row.part, String(row.count), row.state])] } as PdfBlock, ...gaps.map((row): PdfBlock => ({ kind: "bullet", text: `${AREAS[row.source]}, ${row.part}: ${row.note}` }))] : []),
     ...(input.routes?.length ? [{ kind: "heading", text: "Who talks to whom" } as PdfBlock, { kind: "table", rows: [["From", "To", "What", "Port", "Way", "Encryption"], ...input.routes.slice(0, 400).map((row) => [row.from, row.to, row.what, String(row.port), row.path, row.crypt])] } as PdfBlock] : []),
     { kind: "heading", text: "Checked" },
     ...input.checked.map((text): PdfBlock => ({ kind: "bullet", text })),

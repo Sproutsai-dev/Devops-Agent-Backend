@@ -246,7 +246,7 @@ await test("the report: order, card, PDF and the stored findings", () => {
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   const card = JSON.parse(/<!--report:security_audit ([\s\S]*?)-->/.exec(full.summary)[1]);
   assert.equal(card.findings.length, full.findings.length);
-  assert.match(card.pdf, /^\/api\/v1\/reports\/security-audit-.*\.pdf$/);
+  assert.match(card.pdf, /^\/api\/v1\/reports\/security-report-.*\.pdf$/);
   const pdf = [...rows.reports.values()][0];
   assert.equal(Buffer.from(pdf.content_b64, "base64").subarray(0, 5).toString(), "%PDF-");
   const saved = rows.security_audits.get("audit-R-1");
@@ -580,6 +580,37 @@ await test("an audit that could read nothing never says that all is well", async
   assert.equal(blind.ok, blind.findings.length > 0);
   assert.doesNotMatch(blind.summary, /no problems found\./);
   assert.match(blind.summary, /could not read anything|could be read|problems? found/);
+});
+
+await test("every kind of problem is explained in plain words", async () => {
+  const { PLAIN, plainOf } = await import("../lib/audit/plain.ts");
+  const engine = readdirSync("lib/audit").map((file) => readFileSync(`lib/audit/${file}`, "utf8")).join("\n");
+  const cloud = ["aws_audit", "aws_audit_more", "gcp_audit"].map((name) => readFileSync(`../app/connectors/${name}.py`, "utf8")).join("\n");
+  const rules = new Set([...fired, ...[...engine.matchAll(/rule: (?:free \? )?["`]([a-z0-9:-]+)/g), ...cloud.matchAll(/rule=f?"([a-z0-9:-]+)/g)].map((match) => match[1])]);
+  assert.deepEqual([...rules].filter((rule) => !/^open-$/.test(rule) && !plainOf(rule)), []);
+  const hard = /\b(nginx|CNAME|NSG|IAM|sudo|cron|socket|kernel|daemon|root|0\.0\.0\.0|SSH|CVE|endpoint|payload|az |chmod|requirepass)\b/;
+  for (const [rule, entry] of Object.entries(PLAIN)) for (const text of [entry.title, entry.means, entry.todo]) assert.doesNotMatch(text, hard, `${rule}: ${text}`);
+});
+
+await test("the report for everybody: one entry per kind of problem, no commands, every ticket once", async () => {
+  const { entriesOf } = await import("../lib/audit/plain.ts");
+  const { finding } = await import("../lib/audit/types.ts");
+  const { plainReport } = await import("../lib/audit/report.ts");
+  const make = (rule, target, severity, more = {}) => finding({ rule, target, severity, source: "aws", area: "Access", title: `${target} title`, evidence: "arn:evidence", risk: "r", solution: ["s"], commands: ["aws iam secret-command"], ...more });
+  const list = [make("public-bucket", "files", "critical"), ...["ana", "ben", "cy"].map((name) => make("user-mfa", name, "high")), make("open-data", "db-1", "high", { title: "MongoDB (27017) on db-1 is open to the internet" }), make("open-data", "db-2", "medium", { title: "Redis (6379) on db-2 is open to the internet" }), make("a-new-rule", "x", "low"), make("caa", "example.com", "low")];
+  const entries = entriesOf(list);
+  assert.deepEqual(entries.map((entry) => [entry.severity, entry.places.length]), [["critical", 1], ["high", 1], ["high", 3], ["medium", 1], ["low", 1], ["low", 1]]);
+  assert.equal(entries[1].places[0].detail, "MongoDB");
+  assert.match(entries[3].title, /less urgent/);
+  assert.equal(entries[3].worse, 2);
+  assert.equal(entries[2].who, "team");
+  assert.equal(entries.at(-1).title, "x title", "a kind without plain words still shows its own");
+  const pdf = plainReport({ about: "Test", day: "1 January 2027", findings: list, coverage: [{ source: "server", part: "db-3", count: 1, state: "not checked", note: "it is offline on Tailscale" }], places: { server: "Machines" }, technical: "t.pdf" }).toString("latin1");
+  assert.ok(pdf.startsWith("%PDF-1.4") && pdf.trimEnd().endsWith("%%EOF"));
+  assert.doesNotMatch(pdf, /secret-command|arn:evidence/);
+  for (const item of list.filter((one) => one.severity !== "low")) assert.equal(pdf.split(`(Ticket ${item.id})`).length, 2);
+  assert.match(pdf, /HIGH: Fix this week/);
+  assert.match(pdf, /switched off or offline/);
 });
 
 await test("the report shows coverage and the map", () => {

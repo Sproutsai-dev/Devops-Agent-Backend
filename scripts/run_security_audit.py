@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -82,8 +83,7 @@ def main() -> int:
     if result.exists():
         summary = json.loads(result.read_text())["summary"]
         (given.out / "summary.txt").write_text(summary)
-        if "PDF report: " in summary:
-            name = summary.split("PDF report: ")[1].split()[0].rsplit("/", 1)[1]
+        for name in re.findall(r"/api/v1/reports/(\S+\.pdf)", summary):
             headers = {"x-ops-token": os.environ["OPS_INTERNAL_TOKEN"], "x-ops-role": "admin", "x-ops-user": "console"}
             answer = httpx.get(f"{os.environ['OPS_AGENT_API_URL']}/api/v1/internal/files/{name}", headers=headers, timeout=60)
             answer.raise_for_status()

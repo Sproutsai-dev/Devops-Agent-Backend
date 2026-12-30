@@ -11,13 +11,13 @@ export type PdfBlock =
   | { kind: "table"; rows: string[][] }
   | { kind: "space" };
 
-const PAGE_W = 595;
-const PAGE_H = 842;
+export const PAGE_W = 595;
+export const PAGE_H = 842;
 const MARGIN = 48;
 
 type Line = { font: "F1" | "F2" | "F3"; size: number; text: string; x: number; gap: number };
 
-function ascii(text: string) {
+export function ascii(text: string) {
   return text
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201C\u201D]/g, '"')
@@ -27,7 +27,7 @@ function ascii(text: string) {
     .replace(/[^\x20-\x7E]/g, "?");
 }
 
-function escapePdf(text: string) {
+export function escapePdf(text: string) {
   return ascii(text).replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
 }
 
@@ -105,6 +105,17 @@ export function renderPdf(blocks: PdfBlock[], footer = ""): Buffer {
     pages[pages.length - 1].push({ ...line, gap: y });
   }
 
+  return writePdf(
+    pages.map((page, index) => {
+      const ops = page.filter((line) => line.text).map((line) => `BT /${line.font} ${line.size} Tf ${line.x} ${line.gap.toFixed(1)} Td (${escapePdf(line.text)}) Tj ET`);
+      const foot = `${footer ? `${footer}  |  ` : ""}Page ${index + 1} of ${pages.length}`;
+      return [...ops, `BT /F1 8 Tf ${MARGIN} 28 Td (${escapePdf(foot)}) Tj ET`].join("\n");
+    }),
+  );
+}
+
+/** One PDF of pages that are already drawn. F1 is Helvetica, F2 bold, F3 Courier. */
+export function writePdf(pages: string[]): Buffer {
   const objects: string[] = [];
   const add = (body: string) => {
     objects.push(body);
@@ -116,20 +127,14 @@ export function renderPdf(blocks: PdfBlock[], footer = ""): Buffer {
   const f2 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
   const f3 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>");
   const kids: number[] = [];
-  pages.forEach((page, index) => {
-    const ops = page
-      .filter((line) => line.text)
-      .map((line) => `BT /${line.font} ${line.size} Tf ${line.x} ${line.gap.toFixed(1)} Td (${escapePdf(line.text)}) Tj ET`);
-    const foot = `${footer ? `${footer}  |  ` : ""}Page ${index + 1} of ${pages.length}`;
-    ops.push(`BT /F1 8 Tf ${MARGIN} 28 Td (${escapePdf(foot)}) Tj ET`);
-    const stream = ops.join("\n");
+  for (const stream of pages) {
     const content = add(`<< /Length ${Buffer.byteLength(stream, "latin1")} >>\nstream\n${stream}\nendstream`);
     kids.push(
       add(
         `<< /Type /Page /Parent ${pagesObj} 0 R /MediaBox [0 0 ${PAGE_W} ${PAGE_H}] /Resources << /Font << /F1 ${f1} 0 R /F2 ${f2} 0 R /F3 ${f3} 0 R >> >> /Contents ${content} 0 R >>`,
       ),
     );
-  });
+  }
   objects[catalog - 1] = `<< /Type /Catalog /Pages ${pagesObj} 0 R >>`;
   objects[pagesObj - 1] = `<< /Type /Pages /Kids [${kids.map((k) => `${k} 0 R`).join(" ")}] /Count ${kids.length} >>`;
 
