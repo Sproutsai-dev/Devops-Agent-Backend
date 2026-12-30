@@ -412,7 +412,7 @@ def test_a_change_that_follows_an_audit_waits_however_it_is_asked(make, monkeypa
         assert d["kind"] in {"remediate", "delegate"} or (d["kind"] == "plan" and d["needs_approval"]), (text, d["kind"])
     assert "plan" in kinds
     # In another chat, the words name the audit.
-    other = make(Model()).decide("chat-b", "apply the solutions of the security audit to dgx-1", ADMIN)
+    other = make(Model()).decide("chat-b", "ssh to dgx-1 and run sudo systemctl restart nginx, as the last audit said", ADMIN)
     assert other["kind"] == "plan" and other["needs_approval"]
     # The repair loop gets it too.
     service = make(FakeModel([]))
