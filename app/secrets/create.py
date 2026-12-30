@@ -31,6 +31,7 @@ _ALSO_READ = (
 _SECRET_NAME_SETTINGS = (
     "AWS_ACCESS_KEY_SECRET_NAME", "AWS_SECRET_KEY_SECRET_NAME", "AWS_READONLY_KEY_SECRET_NAME", "AWS_READONLY_SECRET_SECRET_NAME",
 )
+# GITHUB-CLIENT-ID and the other sign-in values of app/connect/accounts.py are left out on purpose: this page is where an admin saves them.
 # The prefixes of store._candidate_names, for every environment: sw-staging-, nlp-prod-SW-, nlp-, ...
 _PREFIX = re.compile(r"^(?:(?:NLP|SW)-)?(?:(?:STAGING|PROD|LOCAL)-)?(?:SW-)?")
 

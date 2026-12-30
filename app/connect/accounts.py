@@ -1,11 +1,11 @@
 """Sign in with GitHub, Microsoft, Google or AWS instead of pasting a token.
 
 GitHub, Microsoft and Google: the OAuth authorization code flow with a one-use state and PKCE. Each needs an app
-registered with the provider (client id and secret), from the environment or saved in Settings.
+registered with the provider (client id and secret), from Key Vault or the environment. No page shows or takes them.
 AWS lets no other website send people to its sign-in page and back. Its own way is IAM Identity Center's device flow:
 the person confirms a code on AWS's page, picks an account and a role, and AWS hands out keys that last hours.
 
-What is kept, as JSON, in Key Vault: connector-<id>-app (client id and secret) and connector-<id>-login (tokens). When
+What is kept, as JSON, in Key Vault: connector-<id>-login (tokens). When
 Key Vault refuses the write, the sign-in works until this process ends, and the card says so. Tokens are never logged.
 """
 
@@ -33,6 +33,7 @@ TIMEOUT = 20.0
 STATE_SECONDS = 600
 # A token with less than this left is renewed, so a caller may keep one for ten minutes.
 SPARE_SECONDS = 900
+VALUE_SECONDS = 60
 ARM = "https://management.azure.com"
 GCP_SCOPE = "https://www.googleapis.com/auth/cloud-platform.read-only"
 
@@ -43,8 +44,6 @@ ENV = {
     "azure": ("AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"),
     "gcp": ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"),
 }
-_START_URL = re.compile(r"https://[a-z0-9.-]+\.(?:awsapps\.com|app\.aws)(?:/[\w./#-]*)?", re.I)
-_REGION = re.compile(r"[a-z]{2}(?:-[a-z]+)+-\d")
 
 
 class Refused(Exception):
@@ -67,6 +66,9 @@ _retry_at: dict[str, float] = {}
 _problem: dict[str, str] = {}
 _pending: dict[str, dict[str, Any]] = {}
 _device: dict[str, dict[str, Any]] = {}
+# The sign-in values from Key Vault: when they were read, and the names it gave no answer for.
+_values: dict[str, tuple[float, str]] = {}
+_silent: set[str] = set()
 
 
 def _vault_read(name: str) -> Optional[str]:
@@ -123,54 +125,73 @@ def _put(pid: str, part: str, value: dict[str, Any]) -> None:
             logger.info("connection kept in memory only name=%s reason=%s", name, _unsaved[name])
 
 
+def _secret_name(setting: str) -> str:
+    """GITHUB_CLIENT_ID is GITHUB-CLIENT-ID in Key Vault, which takes no underscores."""
+    return setting.replace("_", "-")
+
+
+def _vault_value(setting: str) -> str:
+    """What Key Vault has under this setting's name, read again after a minute so a new value needs no restart."""
+    with _lock:
+        known = _values.get(setting)
+        if known and time.time() - known[0] < VALUE_SECONDS:
+            return known[1]
+        try:
+            value = (_vault_read(_secret_name(setting)) or "").strip()
+            _silent.discard(setting)
+        except Exception as exc:
+            logger.info("sign-in value not read name=%s error=%s", _secret_name(setting), type(exc).__name__)
+            value = known[1] if known else ""
+            _silent.add(setting)
+        _values[setting] = (time.time(), value)
+        return value
+
+
 def _app(pid: str) -> dict[str, str]:
-    """The app registered with the provider: the one saved in Settings, else the environment's."""
+    """The app registered with the provider. Only this server has the values: Key Vault, then the environment."""
+    env = [os.environ.get(name, "").strip() for name in ENV[pid]]
+    # Azure's names are the service principal's own login, so only the environment is asked for them.
+    vault = ["", ""] if pid == "azure" else [_vault_value(name) for name in ENV[pid]]
+    # Saved on the card before the values moved to the server.
     saved = _get(pid, "app")
-    client_id, client_secret = (os.environ.get(name, "").strip() for name in ENV[pid])
-    app = {"client_id": client_id, "client_secret": client_secret, "source": "environment"}
-    if saved.get("client_id") and saved.get("client_secret"):
-        app = {"client_id": saved["client_id"], "client_secret": saved["client_secret"], "source": "settings"}
+    pairs = (vault, [saved.get("client_id") or "", saved.get("client_secret") or ""], env)
+    # An ID and a secret from two places would belong to two apps.
+    client_id, client_secret = next((pair for pair in pairs if all(pair)), ("", ""))
+    app = {"client_id": client_id, "client_secret": client_secret}
     if pid == "azure":
         app["tenant"] = saved.get("tenant") or os.environ.get("AZURE_TENANT_ID", "").strip()
     return app
 
 
-def _ready(pid: str) -> bool:
+def _missing(pid: str) -> list[str]:
+    """The names to add in Key Vault before this sign-in can start. Empty when it is ready."""
     if pid == "aws":
-        return bool(_sso_place().get("start_url"))
+        return [] if _sso_place()["start_url"] else [_secret_name("AWS_SSO_START_URL")]
     app = _app(pid)
-    return bool(app["client_id"] and app["client_secret"] and (pid != "azure" or app.get("tenant")))
+    if app["client_id"] and app["client_secret"] and (pid != "azure" or app["tenant"]):
+        return []
+    if pid == "azure":
+        return [name for name in (*ENV["azure"], "AZURE_TENANT_ID") if not os.environ.get(name, "").strip()]
+    return [_secret_name(name) for name in ENV[pid] if not _vault_value(name)]
 
 
 def _sso_place() -> dict[str, str]:
     saved = _get("aws", "app")
-    if saved.get("start_url"):
-        return {"start_url": saved["start_url"], "region": saved["region"]}
-    return {"start_url": os.environ.get("AWS_SSO_START_URL", "").strip(), "region": os.environ.get("AWS_SSO_REGION", "").strip() or "us-east-1"}
+    start = _vault_value("AWS_SSO_START_URL") or saved.get("start_url") or os.environ.get("AWS_SSO_START_URL", "").strip()
+    region = _vault_value("AWS_SSO_REGION") or saved.get("region") or os.environ.get("AWS_SSO_REGION", "").strip()
+    return {"start_url": start, "region": region.lower() or "us-east-1"}
 
 
-def save_app(pid: str, body: dict[str, Any]) -> None:
-    """The client id and secret, or for AWS the access portal address and its region."""
-    text = {key: str(value or "").strip() for key, value in body.items()}
-    if pid == "aws":
-        start, region = text.get("start_url", ""), text.get("region", "").lower()
-        if not _START_URL.fullmatch(start):
-            raise Refused("Enter the AWS access portal URL, for example https://d-1234567890.awsapps.com/start.")
-        if not _REGION.fullmatch(region):
-            raise Refused("Enter the region of IAM Identity Center, for example us-east-1.")
-        value = {"start_url": start, "region": region}
-    else:
-        if not re.fullmatch(r"[\w.-]{8,200}", text.get("client_id", "")):
-            raise Refused("Enter the client ID as the provider shows it.")
-        if not text.get("client_secret"):
-            raise Refused("Enter the client secret.")
-        value = {"client_id": text["client_id"], "client_secret": text["client_secret"]}
-        if text.get("tenant"):
-            if not re.fullmatch(r"[\w.-]{4,100}", text["tenant"]):
-                raise Refused("Enter the directory (tenant) ID as Azure shows it.")
-            value["tenant"] = text["tenant"]
-    _put(pid, "app", value)
-    _problem.pop(pid, None)
+def _not_set_up(pid: str) -> str:
+    names = _missing(pid)
+    if not names:
+        return ""
+    if pid == "azure":
+        return f"{NAMES[pid]} sign-in is not set up on the server yet. Missing in its environment: {', '.join(names)}."
+    asked = ("AWS_SSO_START_URL",) if pid == "aws" else ENV[pid]
+    if any(name in _silent for name in asked):
+        return f"Key Vault did not answer, so the server cannot read the {NAMES[pid]} sign-in values. Try again in a minute."
+    return f"{NAMES[pid]} sign-in is not set up on the server yet. Missing in Key Vault: {', '.join(names)}."
 
 
 # GitHub, Microsoft, Google --------------------------------------------------------------------------------
@@ -188,8 +209,8 @@ def _endpoints(pid: str, app: dict[str, str]) -> tuple[str, str, str]:
 
 def start(pid: str, user: str, redirect_uri: str) -> str:
     """The provider's sign-in address for this person."""
-    if not _ready(pid):
-        raise Refused(f"{NAMES[pid]} sign-in is not set up yet. Add the client ID and secret on the {NAMES[pid]} card first.")
+    if _missing(pid):
+        raise Refused(_not_set_up(pid))
     app = _app(pid)
     page, _token_url, scope = _endpoints(pid, app)
     state, verifier = random.token_urlsafe(32), random.token_urlsafe(48)
@@ -325,14 +346,6 @@ def _gcp_projects(token: str) -> tuple[list[str], str]:
     return projects, "" if projects else "This account sees no Google Cloud project."
 
 
-def paste_github(token: str, user: str) -> None:
-    token = token.strip()
-    if not token:
-        raise Refused("Paste a token first.")
-    _put("github", "login", {"access_token": token, "pasted": True, "at": int(time.time()), "by": user, **_identity("github", token)})
-    _problem.pop("github", None)
-
-
 def access_token(pid: str) -> str:
     """A working token of the connected account, renewed when it is about to end. Empty when there is none."""
     with _lock:
@@ -387,7 +400,7 @@ def _aws_code(exc: Exception) -> str:
 def aws_start(user: str) -> dict[str, Any]:
     place = _sso_place()
     if not place["start_url"]:
-        raise Refused("AWS sign-in is not set up yet. Add the AWS access portal URL on the AWS card first.")
+        raise Refused(_not_set_up("aws"))
     try:
         client = _aws_client("sso-oidc", place["region"])
         made = client.register_client(clientName="ops-console", clientType="public", scopes=["sso:account:access"], grantTypes=["urn:ietf:params:oauth:grant-type:device_code", "refresh_token"])
@@ -571,20 +584,17 @@ def cards() -> list[dict[str, Any]]:
     """What Settings shows for each provider. No token and no client secret is in it."""
     out = []
     for pid, name in NAMES.items():
-        login, ready = _get(pid, "login"), _ready(pid)
+        login, missing = _get(pid, "login"), _missing(pid)
         on = bool(login.get("access_token"))
         unsaved = _unsaved.get(f"connector-{pid}-login") if on else ""
-        unsaved = unsaved or _unsaved.get(f"connector-{pid}-app") or ""
         card: dict[str, Any] = {
-            "id": pid, "name": name, "ready": ready,
+            "id": pid, "name": name, "ready": not missing, "missing": _not_set_up(pid),
             "state": "ended" if on and login.get("ended") else "connected" if on else "none",
             "pasted": bool(login.get("pasted")), "account": login.get("account") or "", "sees": login.get("sees") or [], "warning": login.get("warning") or "",
-            "since": login.get("at") or 0, "problem": _problem.get(pid) or "", "unsaved": unsaved,
+            "since": login.get("at") or 0, "problem": _problem.get(pid) or "", "unsaved": unsaved or "",
         }
-        if pid == "aws":
-            card["app"] = _sso_place()
-        else:
-            app = _app(pid)
-            card["app"] = {"client_id": app["client_id"], "source": app["source"] if app["client_id"] else "", **({"tenant": app["tenant"]} if pid == "azure" else {})}
+        if pid == "azure":
+            # Not a secret: the card links to this app in the Azure portal.
+            card["client_id"] = _app(pid)["client_id"]
         out.append(card)
     return out

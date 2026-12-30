@@ -41,11 +41,6 @@ def build_router(prefix: str, current_principal: Callable[..., Any]) -> APIRoute
     def check(pid: str, _who: Any = Depends(admin)):
         return accounts.check(known(pid, ("gcp",)))
 
-    @router.post("/{pid}/app")
-    def app(pid: str, body: dict[str, Any] = Body(...), _who: Any = Depends(admin)):
-        run(lambda: accounts.save_app(known(pid), body))
-        return {"ok": True}
-
     @router.post("/{pid}/start")
     def start(pid: str, body: dict[str, str] = Body(default={}), who: Any = Depends(admin)):
         if known(pid) == "aws":
@@ -64,11 +59,6 @@ def build_router(prefix: str, current_principal: Callable[..., Any]) -> APIRoute
     @router.post("/aws/role")
     def role(body: dict[str, str] = Body(...), who: Any = Depends(admin)):
         run(lambda: accounts.aws_choose(who.user_id, body.get("account") or "", body.get("role") or ""))
-        return {"ok": True}
-
-    @router.post("/github/paste")
-    def paste(body: dict[str, str] = Body(...), who: Any = Depends(admin)):
-        run(lambda: accounts.paste_github(body.get("token") or "", who.user_id))
         return {"ok": True}
 
     @router.post("/{pid}/disconnect")

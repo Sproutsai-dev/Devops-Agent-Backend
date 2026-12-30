@@ -21,8 +21,9 @@ BACK = "https://console.test/api/v1/oauth/{}/callback"
 
 @pytest.fixture(autouse=True)
 def world(monkeypatch):
-    for name in ("_kept", "_unsaved", "_retry_at", "_problem", "_pending", "_device"):
+    for name in ("_kept", "_unsaved", "_retry_at", "_problem", "_pending", "_device", "_values"):
         monkeypatch.setattr(accounts, name, {})
+    monkeypatch.setattr(accounts, "_silent", set())
     for name in ("GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "AWS_SSO_START_URL", "AWS_SSO_REGION", "AWS_OPS_PROFILE", "AWS_PROFILE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AZURE_TENANT_ID", "tenant-1")
@@ -55,7 +56,7 @@ def _id_token(**claims):
 
 
 def _github(world, token="gho_1", scope="read:user,repo"):
-    accounts.save_app("github", {"client_id": "client-1234", "client_secret": "shh"})
+    world.vault.update({"GITHUB-CLIENT-ID": "client-1234", "GITHUB-CLIENT-SECRET": "shh"})
     world.answers.update({"login/oauth/access_token": (200, {"access_token": token, "scope": scope}), "api.github.com/user": (200, {"login": "asha"})})
 
 
@@ -68,7 +69,30 @@ def _azure(world, rows=("sub-1",), **token):
 
 def test_a_provider_without_an_app_is_told_in_words():
     res = TestClient(app, headers=ADMIN).post("/api/v1/internal/connect/github/start", json={"redirect_uri": "x"})
-    assert res.status_code == 400 and "not set up" in res.json()["detail"]
+    assert res.status_code == 400 and res.json()["detail"].endswith("Missing in Key Vault: GITHUB-CLIENT-ID, GITHUB-CLIENT-SECRET.")
+    cards = {card["id"]: card for card in accounts.cards()}
+    assert [cards[pid]["ready"] for pid in ("github", "azure", "aws", "gcp")] == [False, True, False, False]
+    assert "AWS-SSO-START-URL" in cards["aws"]["missing"] and cards["azure"]["missing"] == ""
+
+
+def test_the_values_are_read_from_the_server_only_and_need_no_restart(world, monkeypatch):
+    world.vault["GITHUB-CLIENT-ID"] = "client-1234"
+    assert accounts.cards()[0]["missing"].endswith("Missing in Key Vault: GITHUB-CLIENT-SECRET.")
+    world.vault["GITHUB-CLIENT-SECRET"] = "shh"
+    accounts._values.clear()
+    card = accounts.cards()[0]
+    assert card["ready"] and "client-1234" not in json.dumps(card)
+    assert TestClient(app, headers=ADMIN).post("/api/v1/internal/connect/github/app", json={"client_id": "x"}).status_code in (404, 405)
+    # An ID in Key Vault and a secret in the environment are not one app.
+    del world.vault["GITHUB-CLIENT-SECRET"]
+    accounts._values.clear()
+    monkeypatch.setenv("GITHUB_CLIENT_SECRET", "other")
+    assert not accounts.cards()[0]["ready"]
+
+
+def test_a_silent_vault_is_not_called_missing(world, monkeypatch):
+    monkeypatch.setattr(accounts, "_vault_read", lambda name: 1 / 0)
+    assert "did not answer" in accounts.cards()[0]["missing"]
 
 
 def test_github_sign_in_is_kept_and_used(world):
@@ -132,9 +156,10 @@ def test_a_refused_vault_is_told_on_the_card(world, monkeypatch):
 
     monkeypatch.setattr(accounts, "_vault_write", refuse)
     _github(world)
-    accounts.paste_github("ghp_1", "u1")
+    _url, query = _begin("github")
+    accounts.finish("github", "u1", {"state": query["state"], "code": "c"})
     card = accounts.cards()[0]
-    assert card["state"] == "connected" and card["pasted"] and card["unsaved"]
+    assert card["state"] == "connected" and card["unsaved"]
 
 
 def test_a_vault_that_does_not_answer_is_asked_again(world, monkeypatch):
@@ -250,14 +275,14 @@ class FakeAws:
 
 
 @pytest.fixture
-def sso(monkeypatch):
+def sso(monkeypatch, world):
     fake = FakeAws()
     monkeypatch.setattr(accounts, "_aws_client", lambda service, region: fake)
     monkeypatch.setenv("AWS_ALLOW_IN_TESTS", "1")
     monkeypatch.setattr(aws, "_vault", lambda name: {"aws-access-key-id": "AKIA-KEYS", "aws-secret-access-key": "b"}.get(name, ""))
     monkeypatch.setattr(aws, "_cached", {"at": 0.0, "session": None, "source": "", "error": ""})
     monkeypatch.setattr(aws, "readonly_session", lambda force=False: None)
-    accounts.save_app("aws", {"start_url": "https://d-1234567890.awsapps.com/start", "region": "us-east-1"})
+    world.vault["AWS-SSO-START-URL"] = "https://d-1234567890.awsapps.com/start"
     return fake
 
 
@@ -301,9 +326,3 @@ def test_an_ended_aws_sign_in_uses_the_keys_of_the_same_account_only(sso, monkey
     if key is None:
         assert "Sign in again" in aws.call("ec2", "describe_regions")["summary"]
         assert "Sign in again" in aws.status()["error"]
-
-
-def test_aws_setup_is_checked(sso):
-    for body in ({"start_url": "https://evil.test/start", "region": "us-east-1"}, {"start_url": "https://d-1.awsapps.com/start", "region": "x"}):
-        with pytest.raises(accounts.Refused):
-            accounts.save_app("aws", body)

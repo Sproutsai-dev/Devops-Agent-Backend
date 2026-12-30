@@ -86,7 +86,7 @@ export async function handleConnections(request: Request, joined: string, princi
     if (!accounts) return Response.json(data, { status, headers: NO_STORE });
     return Response.json({ accounts: accounts.map((item) => (item.id === "aws" ? item : { ...item, callback_url: callbackUrl(origin, item.id) })) }, { headers: NO_STORE });
   }
-  const step = joined.match(/^connections\/(github\/(?:app|paste|disconnect)|(?:azure|gcp)\/(?:app|disconnect)|aws\/(?:app|start|poll|role|disconnect))$/)?.[1];
+  const step = joined.match(/^connections\/((?:github|azure|gcp)\/disconnect|aws\/(?:start|poll|role|disconnect))$/)?.[1];
   if (!step || request.method !== "POST") return refused("not found", 404);
   const body = await request.json().catch(() => ({}));
   const { status, data } = await ask(principal, `/${step}`, body && typeof body === "object" ? body : {});
@@ -94,8 +94,7 @@ export async function handleConnections(request: Request, joined: string, princi
   kept.delete(id);
   if (status === 200) {
     if (action === "disconnect") await told(id, `${NAMES[id]} disconnected`, principal);
-    if (action === "paste" || action === "role" || (action === "poll" && data.state === "connected")) await told(id, `${NAMES[id]} connected`, principal);
-    if (action === "app") await told(id, `${NAMES[id]} sign-in set up`, principal);
+    if (action === "role" || (action === "poll" && data.state === "connected")) await told(id, `${NAMES[id]} connected`, principal);
   }
   return Response.json(data, { status, headers: NO_STORE });
 }
