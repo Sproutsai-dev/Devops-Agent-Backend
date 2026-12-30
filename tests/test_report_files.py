@@ -133,3 +133,20 @@ def test_the_address_in_key_vault_is_used_with_its_region(db, monkeypatch):
     monkeypatch.setattr(vault, "read_vault", lambda name: (stored.get(name), name))
     s3 = files._s3()
     assert (s3.meta.endpoint_url, s3.meta.region_name) == ("https://s3.us-east-1.idrivee2.com", "us-east-1")
+
+
+def test_old_files_are_copied_and_stay_in_mongo(db, s3):
+    from scripts.copy_reports_to_idrive import copy_reports
+
+    lines = []
+    db.reports.insert_many([doc(created_at="2026-12-19T10:00:00+00:00"), {**doc(), "id": "bad name.pdf"}, {"id": "text-only", "body": "x"}])
+    data("insert", doc={**doc(), "id": "new.pdf"})
+    before = db.reports.find_one({"id": "cost.pdf"})
+    assert copy_reports(db, False, lines.append) == (2, 0)
+    assert len(objects(s3)) == 1 and db.reports.find_one({"id": "cost.pdf"}) == before
+    assert copy_reports(db, True, lines.append) == (1, 1)
+    after = db.reports.find_one({"id": "cost.pdf"})
+    assert after["storage_key"] == "reports/2026-12/cost.pdf" and {k: after[k] for k in before} == before
+    assert s3.get_object(Bucket="devops-agent", Key=after["storage_key"])["Body"].read() == PDF
+    assert copy_reports(db, True, lines.append) == (0, 1)
+    assert "FAIL     bad name.pdf" in lines[-1]

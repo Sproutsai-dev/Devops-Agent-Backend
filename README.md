@@ -55,7 +55,7 @@ keeps one row per file in `reports` with its name, size, run and place in the bu
   the content to MongoDB. If iDrive refuses it, the call throws.
 - `GET /api/v1/reports/<file>` hands it out: to admins, to who asked for the run, and to signed-in people while its chat is shared.
 - The keys are the Key Vault secrets `IDRIVE-E2-ACCESS-KEY` and `IDRIVE-E2-SECRET-KEY`, and the address is `IDRIVE-E2-ENDPOINT`. `.env.example` lists the optional settings.
-- Files saved before this are still in MongoDB and open as before.
+- Files saved before this open from MongoDB. `python scripts/copy_reports_to_idrive.py` shows them; `--apply` copies them and keeps the MongoDB copy.
 
 ## How records are connected
 
