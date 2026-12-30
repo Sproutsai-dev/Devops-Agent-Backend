@@ -33,6 +33,7 @@ _AUDIT = [re.compile(p, re.I) for p in (
     r"\b(?:are|were|was|is|have|has|am|did)\b[^.?!\n]{0,40}\b(?:hacked|breached|attacked|compromised)\b",
     r"\b(?:what|which|anything|something|is|are)\b[^.?!\n]{0,60}\b(?:open|exposed|public|reachable)\b[^.?!\n]{0,20}\b(?:to|from|on|over) the (?:whole |entire |open )?internet\b",
     r"\b(?:is|are)\s+(?:my|our|the|all)\b[^.?!\n]{0,40}\b" + _SUBJECT + r"\s+(?:\w+\s+)?(?:secured?|safe|protected)\b",
+    r"\bddos\w*\b[^.?!\n]{0,40}\b(?:servers?|vms?|infra\w*|sites?|websites?|network|us|me|protect\w*)\b",
     r"\b(?:anyone|anybody|someone|somebody|who|hackers?|attackers?)\b[^.?!\n]{0,20}\b(?:attacking|hacking|breaking into)\b",
     r"\b(?:which|what|list|show|find|check)\b[^.?!\n]{0,30}\b(?:public ips?|ports?|servers?|vms?|storage accounts?|buckets?|databases?)\b[^.?!\n]{0,20}\bexposed\b",
 )]

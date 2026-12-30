@@ -291,6 +291,283 @@ await test("a script that was cut off, and a server without sudo", () => {
   assert.equal(nginxBlocks(["server {", "location / {", "}", "}", "}"]).blocks.length, 1);
 });
 
+// Coverage: every check is proven with a planted problem --------------------------------------------------------
+const { readFileSync, readdirSync } = await import("node:fs");
+const { auditAzure } = await import("../lib/audit/azure.ts");
+const { auditDns } = await import("../lib/audit/dns.ts");
+const { auditFlows } = await import("../lib/audit/flows.ts");
+const { auditMonitoring } = await import("../lib/audit/monitoring.ts");
+const { exposureFindings } = await import("../lib/audit/ports.ts");
+const { WINDOWS_COMMANDS, WINDOWS_PARTS, auditWindows, windowsFindings } = await import("../lib/audit/windows.ts");
+const proposed = new Map();
+const fired = new Set(full.findings.map((item) => item.rule));
+const rulesOf = (list) => {
+  const rules = new Set(list.map((item) => item.rule));
+  for (const item of list) {
+    proposed.set(item.id, item);
+    fired.add(item.rule);
+    assert.ok(item.solution.length && item.risk && item.evidence && item.title, item.rule);
+  }
+  return rules;
+};
+const factsOf = (text) => readFacts(`${text}\n@@end`).facts;
+const all = (rules, wanted) => assert.deepEqual(wanted.filter((rule) => !rules.has(rule)), [], "planted, but not found");
+
+/** An Azure account. `parts` answers by the end of the path, so a check that asks for something else gets nothing. */
+const cloudOf = (parts) =>
+  makeReader({
+    identities: [{ name: "t", token: "t" }], subscription: "s1", sleep: async () => {},
+    fetcher: async (url, init) => {
+      assert.equal(init.method, "GET");
+      const { pathname } = new URL(url);
+      const hit = Object.keys(parts).sort((a, b) => b.length - a.length).find((end) => pathname.toLowerCase().endsWith(end.toLowerCase()));
+      return Response.json(hit ? (Array.isArray(parts[hit]) ? { value: parts[hit] } : parts[hit]) : { value: [] });
+    },
+  });
+const res = (type, name, properties = {}, more = {}) => ({ id: `${sub}/resourceGroups/rg/providers/${type}/${name}`, name, type, properties, ...more });
+const OLD = "2020-01-01T00:00:00Z";
+
+await test("Azure: every planted problem is found", async () => {
+  const vm = (name, nic, more) => res("Microsoft.Compute/virtualMachines", name, { networkProfile: { networkInterfaces: [{ id: `${net}/networkInterfaces/${nic}` }] } }, more);
+  const card = (name, ip, extra = {}) => res("Microsoft.Network/networkInterfaces", name, { ipConfigurations: [{ properties: { privateIPAddress: ip, subnet: { id: `${net}/virtualNetworks/v/subnets/a` }, ...extra } }] });
+  const role = (id, type, principal) => ({ id: `r-${id}-${principal}`, properties: { scope: sub, roleDefinitionId: `/x/${id}`, principalType: type, principalId: principal } });
+  const [owner, contributor] = ["8e3af657-a8ff-443c-a75c-2fe8c4bcb635", "b24988ac-6180-42a0-ab88-20f7382dd24c"];
+  const lb = `${net}/loadBalancers/lb/frontendIPConfigurations/f`;
+  const answer = await auditAzure(cloudOf({
+    "Compute/virtualMachines": [vm("a", "n1", { identity: { principalId: "vm-a" } }), vm("b", "n2")],
+    "Network/networkInterfaces": [card("n1", "10.0.0.4", { publicIPAddress: { id: `${net}/publicIPAddresses/p1` } }), card("n2", "10.0.0.5")],
+    "Network/publicIPAddresses": [res("Microsoft.Network/publicIPAddresses", "p1", { ipAddress: "52.1.1.1", ipConfiguration: { id: "x" } })],
+    "Network/networkSecurityGroups": [{ ...res("Microsoft.Network/networkSecurityGroups", "used", { securityRules: [], subnets: [{ id: "z" }] }) }],
+    "Network/virtualNetworks": [res("Microsoft.Network/virtualNetworks", "v", { virtualNetworkPeerings: [{ properties: { remoteVirtualNetwork: { id: "/subscriptions/other/x/virtualNetworks/far" } } }] })],
+    "Network/networkWatchers": [res("Microsoft.Network/networkWatchers", "w")],
+    "Network/applicationGateways": [res("Microsoft.Network/applicationGateways", "gate", { sku: { name: "Standard_v2" } })],
+    "Network/loadBalancers": [res("Microsoft.Network/loadBalancers", "lb", { frontendIPConfigurations: [{ id: lb, properties: { publicIPAddress: { id: "p" } } }], loadBalancingRules: [{ properties: { frontendIPConfiguration: { id: lb }, protocol: "Tcp", frontendPort: 9999, backendPort: 27017 } }] })],
+    "Storage/storageAccounts": [res("Microsoft.Storage/storageAccounts", "files", { allowBlobPublicAccess: true, isSftpEnabled: true, keyCreationTime: { key1: OLD } })],
+    "blobServices/default": { properties: {} },
+    "Compute/disks": [res("Microsoft.Compute/disks", "d", { networkAccessPolicy: "AllowAll", diskState: "ActiveSAS" })],
+    "Compute/snapshots": [res("Microsoft.Compute/snapshots", "s", { diskState: "ActiveSAS" })],
+    "KeyVault/vaults": [res("Microsoft.KeyVault/vaults", "kv")],
+    "vaults/kv/secrets": [{ id: "1", name: "old", properties: { attributes: { enabled: true, created: 1500000000, exp: 1600000000 } } }],
+    "Sql/servers": [res("Microsoft.Sql/servers", "sql", { minimalTlsVersion: "1.0" })],
+    "sql/firewallRules": [{ id: "1", name: "azure", properties: { startIpAddress: "0.0.0.0", endIpAddress: "0.0.0.0" } }],
+    "auditingSettings/default": { properties: { state: "Disabled" } },
+    "DBforPostgreSQL/flexibleServers": [res("Microsoft.DBforPostgreSQL/flexibleServers", "pg", { backup: { backupRetentionDays: 1 } })],
+    "require_secure_transport": { properties: { value: "off" } },
+    "DocumentDB/mongoClusters": [res("Microsoft.DocumentDB/mongoClusters", "mongo")],
+    "mongo/firewallRules": [{ id: "1", name: "all", properties: { startIpAddress: "0.0.0.0", endIpAddress: "255.255.255.255" } }],
+    "DocumentDB/databaseAccounts": [res("Microsoft.DocumentDB/databaseAccounts", "cos")],
+    "Cache/redis": [res("Microsoft.Cache/redis", "red", { enableNonSslPort: true })],
+    "ContainerRegistry/registries": [res("Microsoft.ContainerRegistry/registries", "reg", { anonymousPullEnabled: true, adminUserEnabled: true })],
+    "Web/sites": [res("Microsoft.Web/sites", "app", { httpsOnly: false })],
+    "config/web": { properties: { remoteDebuggingEnabled: true, minTlsVersion: "1.0" } },
+    "ContainerService/managedClusters": [res("Microsoft.ContainerService/managedClusters", "k8s")],
+    "ContainerInstance/containerGroups": [res("Microsoft.ContainerInstance/containerGroups", "aci", { ipAddress: { type: "Public", ip: "52.1.1.9", ports: [{ port: 6379 }] } })],
+    "App/containerApps": [res("Microsoft.App/containerApps", "aca", { configuration: { ingress: { external: true, allowInsecure: true } } })],
+    "CognitiveServices/accounts": [res("Microsoft.CognitiveServices/accounts", "ai")],
+    "RecoveryServices/vaults": [],
+    "Authorization/roleAssignments": [role(contributor, "ServicePrincipal", "vm-a"), ...[1, 2, 3, 4].map((x) => role(owner, "User", `o${x}`)), ...[1, 2, 3, 4, 5, 6].map((x) => role(contributor, "User", `c${x}`))],
+    "Authorization/roleDefinitions": [{ id: "c", properties: { type: "CustomRole", roleName: "helper", permissions: [{ actions: ["*"] }] } }],
+    "Security/alerts": [{ id: "1", name: "x", properties: { status: "Active", severity: "High", alertType: "T", alertDisplayName: "Strange sign-in", description: "seen", compromisedEntity: "a", startTimeUtc: OLD } }],
+    "Security/assessments": [{ id: "/x/providers/Microsoft.Security/assessments/1", properties: { displayName: "Encrypt", status: { code: "Unhealthy" }, resourceDetails: { Id: "/x/vm" } } }],
+    "Security/pricings": [{ id: "1", name: "VirtualMachines", properties: { pricingTier: "Free" } }],
+    "management/values": [{ id: "1", caller: "x", operationName: { value: "Microsoft.Network/networkSecurityGroups/securityRules/write" }, status: { value: "Succeeded" } }],
+    "/resources": [{ id: "1", type: "Microsoft.Compute/virtualMachines" }, { id: "2", type: "Microsoft.Synapse/workspaces" }],
+  }));
+  const rules = rulesOf(answer.area.findings);
+  all(rules, ["no-nsg", "outbound-open", "foreign-peering", "no-flow-logs", "ddos-plan", "no-waf", "gateway-no-waf", "lb-inner-port", "public-blobs-allowed", "storage-any-network", "storage-tls", "storage-soft-delete", "storage-old-key", "storage-sftp", "disk-sas", "snapshot-sas", "vault-any-network", "vault-purge", "secret-expired", "secret-old", "vault-no-log", "db-plain", "db-short-backup", "db-old-tls", "db-no-audit", "db-azure-services", "db-everyone", "cosmos-everyone", "redis-plain", "redis-any-network", "acr-anonymous", "acr-admin", "app-http", "app-weak", "aks-open", "aci-public", "aca-http", "any-network:AI service", "vm-no-backup", "vm-full-rights", "many-owners", "app-full-rights", "many-contributors", "custom-star-role", "defender-alert:T", "defender-advice", "defender-off", "activity-log", "sensitive-changes"]);
+  const row = answer.area.coverage.find((item) => /All resources/.test(item.part));
+  assert.ok(row.state === "partly" && /synapse\/workspaces \(1\)/.test(row.note), "a kind without a check is named");
+  assert.deepEqual(answer.inner.map((item) => item.privateIp), ["10.0.0.4", "10.0.0.5"]);
+});
+
+await test("Azure: a tidy account stays quiet", async () => {
+  const quiet = await auditAzure(cloudOf({
+    "Storage/storageAccounts": [res("Microsoft.Storage/storageAccounts", "files", { allowBlobPublicAccess: false, publicNetworkAccess: "Disabled", supportsHttpsTrafficOnly: true, minimumTlsVersion: "TLS1_2", keyCreationTime: { key1: new Date().toISOString() } })],
+    "blobServices/default": { properties: { deleteRetentionPolicy: { enabled: true } } },
+    "Insights/diagnosticSettings": [{ id: "1" }],
+  }));
+  assert.deepEqual(quiet.area.findings.map((item) => item.rule), []);
+});
+
+await test("UDP that can flood others, and every port open", () => {
+  const exposure = (more) => ({ source: "azure", machine: "m", ip: "52.1.1.1", open: [], udp: [], rules: ["r"], shared: ["m"], close: () => null, byHand: () => [], ...more });
+  const inside = () => ({ machine: "m", listening: [{ port: 9200, address: "0.0.0.0", process: "java" }, { port: 9090, address: "0.0.0.0", process: "" }, { port: 8080, address: "0.0.0.0", process: "" }], udp: [{ port: 53, address: "0.0.0.0", process: "" }], peers: [] });
+  all(rulesOf(exposureFindings([exposure({ open: [[0, 65535]], udp: [[0, 65535]] })], inside)), ["open-udp", "all-ports-open", "open-data", "open-metrics", "open-admin"]);
+  assert.deepEqual(exposureFindings([exposure({ udp: [[53, 53]] })], () => ({ machine: "m", listening: [], udp: [], peers: [] })), []);
+});
+
+const planted = `@@self
+root yes
+os Ubuntu 22.04
+up 90000
+@@updates
+tool apt
+refreshed 1500000000
+@@listen
+0.0.0.0:9200\tusers:(("java",pid=9,fd=1))
+0.0.0.0:11434\tusers:(("ollama",pid=9,fd=1))
+0.0.0.0:22\t
+@@udp
+@@sshd
+passwordauthentication yes
+permitemptypasswords yes
+@@firewall
+Status: inactive
+input 1 -P INPUT ACCEPT
+@@users
+uid0 root
+uid0 backup2
+shell bob NP
+group docker carol
+group sudo dave
+@@logins
+failed 500
+from 198.51.100.7 400
+ok password bob 198.51.100.7 1
+@@docker
+version 27
+sock 666
+{"name":"/db","image":"postgres","privileged":false,"net":"n","pid":"","user":"","caps":null,"mounts":[{"from":"/etc","rw":true}],"ports":{"5432/tcp":[{"HostIp":"0.0.0.0","HostPort":"5432"}]},"restarts":0}
+@@flows
+in db 5432 203.0.113.9 - 2
+hba db host all trust
+hba host host 0.0.0.0/0 md5
+pgplain host
+flag db DEBUG true
+@@flood
+cookies 0
+half 900
+track 95 100
+web yes
+@@gpu
+card 1 NVIDIA GB10, 580.1
+toolkit 1.17.4
+@@nginx
+version nginx/1.18.0
+http {
+ssl_protocols TLSv1 TLSv1.2;
+}
+server {
+listen 443 ssl;
+server_name a.example.com;
+autoindex on;
+}
+@@cnginx
+container web
+version nginx/1.27
+http {
+}
+server {
+listen 80;
+server_name b.example.com;
+autoindex on;
+}
+@@certs
+/etc/x/full.pem\tJan  1 00:00:00 2020 GMT
+@@weblog
+lines 100000
+top 198.51.100.9 90000
+@@procs
+bad 5 xmrig
+@@persist
+preload yes
+cron /etc/cron.d/x
+@@files
+readable /srv/app/.env
+webroot /var/www/html/.git
+writable /etc/x
+@@probes
+ollama 11434 200
+ray 0 200 ray
+redis 6380 200 cache
+@@guard`;
+
+await test("a Linux or DGX machine: every planted problem is found", () => {
+  const seen = serverFindings({ id: "dgx-1", publicIp: "52.1.1.1" }, factsOf(planted));
+  const rules = rulesOf(seen.area.findings);
+  all(rules, ["host-firewall", "db-no-password", "db-weak-login", "db-plain", "debug-on", "syn-cookies", "syn-flood", "conntrack-full", "no-rate-limit", "one-loud-client", "docker-group", "gpu-toolkit", "malware-process", "ld-preload", "odd-cron", "uid0", "ssh-empty", "ssh-guessed", "ssh-attack", "ssh-from-outside", "no-password-user", "host-mount", "root-containers", "sock-world", "nginx-autoindex", "nginx-tls", "cert-file", "readable-secrets", "webroot-secrets", "writable-etc", "stale-lists", "no-guard", "no-login:ollama", "no-login:ray"]);
+  assert.ok(seen.area.findings.some((item) => item.rule === "nginx-autoindex" && item.target === "web on dgx-1"), "nginx inside a container is read too");
+  assert.deepEqual(seen.peers, [{ local: 5432, remote: "203.0.113.9" }], "a client of a container is seen behind Docker's port");
+});
+
+await test("a tidy machine stays quiet", () => {
+  const tidy = `@@self\nroot yes\nos Ubuntu 24.04\nup 90000\n@@updates\ntool apt\nrefreshed ${Math.floor(Date.now() / 1000)}\n@@listen\n0.0.0.0:22\t\n127.0.0.1:5432\t\n@@udp\n@@sshd\npasswordauthentication no\npermitrootlogin no\n@@firewall\nStatus: active\ninput 9 -P INPUT DROP\n@@users\nuid0 root\n@@logins\nfailed 2\n@@docker\n@@flows\nhba host host 10.0.0.0/8 scram-sha-256\n@@flood\ncookies 1\nhalf 0\ntrack 10 262144\n@@gpu\ntoolkit 1.18.0\n@@nginx\n@@weblog\n@@procs\n@@persist\n@@files\n@@probes\nmongodb 27017 401\n@@guard\non unattended-upgrades\non fail2ban`;
+  assert.deepEqual(serverFindings({ id: "a", publicIp: "52.1.1.1" }, factsOf(tidy)).area.findings.map((item) => item.rule), []);
+});
+
+await test("a Windows machine", async () => {
+  const text = `@@self\nroot yes\nos Microsoft Windows 10 Pro 10.0.19045\nup 90000\ndisk 96%\nreboot yes\n@@updates\nlast 2020-01-01 KB1\nauto off\n@@firewall\nprofile Public False Allow\n@@defender\nlive False\nage 30\nskip C:\\x\nthreat 2026-01-01 Trojan\n@@listen\n0.0.0.0:9200\tjava\n0.0.0.0:3389\tsvchost\n@@udp\n@@flows\nin host 9200 100.64.0.9 java 3\n@@probes\nelasticsearch 9200 200\n@@users\nnopass kiosk\nadmin a\nadmin b\nadmin c\nadmin d\n@@access\nrdp 1 0\nsmb1 True\nuac 0\nautologon yes\nshare data Full\nbitlocker Off\nsshpass 1\n@@logins\nfailed 300\nfrom 198.51.100.7 290\ncleared yes\n@@persist\ntask Updater\n@@procs\nodd 4 a C:\\Users\\Public\\a.exe\nbad 5 xmrig\n@@guard`;
+  all(rulesOf(windowsFindings({ id: "elastic-node-1", publicIp: "" }, factsOf(text)).area.findings), ["win-firewall", "win-defender-off", "win-defender-old", "win-threat", "win-exclusions", "win-updates", "win-old", "needs-reboot", "win-rdp-nla", "win-smb1", "win-uac", "win-autologon", "win-share", "ssh-password", "no-password-user", "win-admins", "ssh-attack", "win-log-cleared", "odd-cron", "malware-process", "odd-process", "win-bitlocker", "disk-full", "no-login:elasticsearch"]);
+  const tidy = `@@self\nroot yes\nos Microsoft Windows 11 Pro\nup 90000\ndisk 40%\n@@updates\nlast ${new Date().toISOString().slice(0, 10)} KB1\n@@firewall\nprofile Public True Block\n@@defender\nlive True\nage 0\n@@users\nadmin a\n@@access\nrdp 0 1\nsmb1 False\nuac 1\nbitlocker On\nsshpass 0\n@@logins\nfailed 1`;
+  assert.deepEqual(windowsFindings({ id: "w", publicIp: "" }, factsOf(tidy)).area.findings.map((item) => item.rule), []);
+  assert.ok(WINDOWS_COMMANDS.every((command) => command.length < 8000), "Windows cuts a longer command line");
+  assert.ok(WINDOWS_PARTS.every((part) => !/\b(Set|New|Remove|Stop|Start|Restart|Disable|Enable|Add|Install|Uninstall|Clear|Invoke-Expression)-[A-Z]\w+/.test(part.replace(/'[^']*'/g, ""))), "the Windows checks only read");
+  const half = await auditWindows({ id: "w", publicIp: "" }, async () => ({ ok: true, summary: "@@self\nroot yes" }));
+  assert.match(half.area.missing.join(), /did not answer the checks of open ports/);
+  assert.equal(await auditWindows({ id: "w", publicIp: "" }, async () => ({ ok: false, summary: "Could not connect" })), "Could not connect");
+});
+
+await test("who talks to whom", async () => {
+  const flow = (way, port, remote, by = "host") => ({ way, by, port, remote, process: "", count: 1 });
+  const box = (machine, flows, links = [], listening = []) => ({ machine, flows, links, listening, names: [], peers: [], root: true, metrics: true, area: { findings: [], checked: [], missing: [], coverage: [] } });
+  const link = (name, scheme, host, port, tls = "plain") => ({ by: "api", name, scheme, host, port, tls });
+  const places = [["app", "prod", "10.0.0.4", "52.1.1.1"], ["db", "prod", "10.0.0.5", "52.1.1.2"], ["test", "test", "10.0.0.6", ""], ["dgx", "prod", "100.91.1.1", ""]].map(([id, env, ip, publicIp]) => ({ id, env, publicIp, addresses: [ip, publicIp].filter(Boolean) }));
+  const answer = await auditFlows({
+    places,
+    opened: [
+      box("app", [flow("out", 27017, "52.1.1.2"), flow("out", 9200, "10.0.0.5"), flow("out", 443, "140.82.1.1"), flow("out", 3333, "185.1.1.1"), flow("out", 11434, "100.91.1.1")], [link("AZURE", "storage key", "photos.blob.core.windows.net", 443, "tls"), link("OLD", "mongodb", "10.9.9.9", 27017), link("FEED", "http", "feed.example.org", 80), link("PG", "postgresql", "db.example.com", 5432)]),
+      box("db", [flow("in", 27017, "10.0.0.6"), flow("in", 27017, "10.0.0.77")], [], [{ port: 27017, address: "0.0.0.0", process: "mongod" }]),
+    ],
+    services: [{ name: "photos", host: "photos.", kind: "storage", source: "azure" }],
+    inner: ["10.0.0.4", "10.0.0.5", "10.0.0.6"].map((privateIp) => ({ machine: privateIp, privateIp, network: "v", open: [[0, 65535]] })),
+    resolve: async (host) => ({ "db.example.com": ["52.1.1.2"], "feed.example.org": ["93.1.1.1"] })[host] || [],
+  });
+  all(rulesOf(answer.findings), ["own-traffic-outside", "plain-inside", "plain-outside", "test-to-prod", "bad-outbound", "unknown-neighbour", "dead-address", "storage-key-used", "db-all-neighbours", "outside-destinations"]);
+  const route = (to, port) => answer.routes.find((item) => item.from === "app" && item.to === to && item.port === port);
+  assert.equal(route("dgx", 11434).path, "tailscale");
+  assert.equal(route("photos", 443).kind, "storage");
+  assert.equal(route("db", 5432).crypt, "unknown", "PostgreSQL may encrypt, so nothing is claimed");
+  assert.ok(answer.routes.some((item) => item.from === "test" && item.to === "db"));
+});
+
+await test("DNS: every kind of record and value", async () => {
+  const none = { exists: false, values: [] };
+  const deps = {
+    lookup: async (name, type) => (/^dead/.test(name) ? none : name === "sub.example.com" ? { exists: true, broken: true, values: [] } : type === "NS" ? { exists: true, values: ["ns1.other.net"] } : name === "old.outside.org" && type === "CNAME" ? { exists: true, values: ["dead.azurewebsites.net"] } : type === "MX" ? { exists: true, values: ["10 mx.example.com"] } : { exists: true, values: [] }),
+    open: async (host) => (host === "files.example.com" ? { status: 200, headers: { server: "nginx/1.18.0" }, body: "<title>Index of /</title>", https: false } : host === "es.example.com" ? { status: 200, headers: {}, body: "You Know, for Search", https: true } : host === "staging.example.com" ? { status: 200, headers: {}, body: "", https: true } : null),
+    certificate: async () => ({ until: Date.now() + 90 * 86400000, trusted: false, reason: "wrong name", issuer: "x" }),
+    names: async () => ["old.outside.org"],
+  };
+  const rec = (name, type, ...values) => ({ name, type, values });
+  const answer = await auditDns({ domains: ["outside.org"], known: { ips: new Set(), complete: false }, zones: [{ zone: "example.com", servers: ["ns1-01.azure-dns.com."], records: [rec("note.example.com", "TXT", "password=PLANTED123"), rec("*.example.com", "A", "52.1.1.1"), rec("example.com", "MX", "10 dead-mail.net"), rec("sub.example.com", "NS", "dead-ns.net"), rec("files.example.com", "A", "52.1.1.1"), rec("es.example.com", "A", "52.1.1.1"), rec("staging.example.com", "A", "52.1.1.1")] }] }, deps);
+  const rules = rulesOf(answer.findings);
+  all(rules, ["dns-secret", "dns-wildcard", "dead-mail-host", "dead-delegation", "stale-zone", "dangling-cname", "spf", "dmarc", "caa", "dnssec", "mta-sts", "public-names", "open-listing", "tool-open", "test-public", "only-http", "version-header", "hsts", "certificate-wrong"]);
+  assert.doesNotMatch(JSON.stringify(answer), /PLANTED123/, "a secret in a record is not repeated");
+  assert.equal(answer.coverage[0].state, "partly");
+});
+
+await test("monitoring that is open or silent", async () => {
+  const answer = await auditMonitoring({ tools: { prometheus: "http://p", jenkins: "http://j" }, machines: [{ id: "a", metrics: false }], alerts: async () => [], addressOf: async () => "10.0.0.1", ask: async (url) => ({ status: 200, headers: new Headers(), json: /rules/.test(url) ? { data: { groups: [] } } : {} }) });
+  all(rulesOf(answer.findings), ["no-alert-rules", "servers-unwatched", "jenkins-open"]);
+});
+
+await test("every check in the code has been proven above", () => {
+  const code = readdirSync("lib/audit").map((file) => readFileSync(`lib/audit/${file}`, "utf8")).join("\n");
+  const rules = new Set([...code.matchAll(/rule: (?:free \? )?["`]([a-z0-9:-]+)/g)].map((match) => match[1]));
+  for (const extra of ["tool-public", "private-ip"]) rules.add(extra);
+  const unproven = [...rules].filter((rule) => ![...fired].some((name) => name === rule || (/[:-]$/.test(rule) && name.startsWith(rule))));
+  assert.deepEqual(unproven, []);
+  console.log(`   ${rules.size} checks in the engine, each found its planted problem`);
+});
+
+await test("the report shows coverage and the map", () => {
+  const card = JSON.parse(/<!--report:security_audit ([\s\S]*?)-->/.exec(full.summary)[1]);
+  assert.ok(card.coverage.some((row) => row.source === "server" && row.part === "off-1" && row.state === "not checked"));
+  assert.ok(card.coverage.some((row) => row.source === "gcp" && row.state === "not checked"));
+  assert.ok(Array.isArray(card.routes));
+  assert.match(full.summary, /Coverage: \d+ of \d+ parts fully checked/);
+});
+
 // The backend test reads these to check that every ready step is one the agent may run after an approval.
-if (process.env.AUDIT_FIXES_OUT) writeFileSync(process.env.AUDIT_FIXES_OUT, JSON.stringify(full.findings));
+if (process.env.AUDIT_FIXES_OUT) writeFileSync(process.env.AUDIT_FIXES_OUT, JSON.stringify([...full.findings, ...proposed.values()]));
 console.log(`${n} tests passed`);

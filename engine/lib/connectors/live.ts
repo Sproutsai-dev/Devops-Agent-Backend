@@ -3803,6 +3803,20 @@ export async function runServerScript(machineId: string, script: string, service
   return { ok: opened.ok && code === 0, summary: code === 0 ? shown : `${shown}\nThe script stopped with exit code ${code}.` };
 }
 
+/** Run several read-only commands on a Windows machine, one after the other, and return what they printed as one text. */
+export async function runWindowsCommands(machineId: string, commands: string[], view: SshView) {
+  const located = await addressForMachine(machineId, "");
+  if (!located.host) return { ok: false, summary: located.source || `No address was found for ${machineId}.` };
+  const parts: string[] = [];
+  for (const command of commands) {
+    const opened = await signIn(machineId, "", located.host, command, located.user, true, undefined, false, view);
+    // Without a sign-in the next command would fail the same way.
+    if (!opened.ok) return parts.length ? { ok: true, summary: parts.join("\n") } : { ok: false, summary: opened.summary };
+    parts.push(opened.summary);
+  }
+  return { ok: true, summary: parts.join("\n") };
+}
+
 /** Read a text file of a server, for an edit. Nothing on the server changes. */
 export async function readServerFile(machine: string, path: string) {
   const bad = editPathProblem(path);

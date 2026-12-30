@@ -1,9 +1,10 @@
 /** Azure: public addresses, firewall rules, storage, vaults, databases, registries, access, and Azure's own security alerts. Reads only. */
 import { pool, type ArmReader, type Read } from "../azure/arm";
-import { ALLOW, emptyArea, finding, inCidr, plural, some, type AreaResult, type Exposure, type FixStep, type Known } from "./types";
+import { auditAzureMore } from "./azure-more";
+import { ALLOW, emptyArea, finding, inCidr, plural, some, type AreaResult, type Exposure, type FixStep, type Inner, type Known, type Service } from "./types";
 
-type Item = { id?: string; name?: string; location?: string; kind?: string; sku?: { name?: string }; tags?: Record<string, string>; properties?: Record<string, unknown> };
-type Ref = { id?: string };
+export type Item = { id?: string; name?: string; location?: string; kind?: string; sku?: { name?: string }; tags?: Record<string, string>; properties?: Record<string, unknown> };
+export type Ref = { id?: string };
 type Rule = {
   name?: string;
   properties?: {
@@ -21,9 +22,9 @@ type Rule = {
 };
 export type Nsg = Ref & { name?: string; properties?: { securityRules?: Rule[]; defaultSecurityRules?: Rule[]; networkInterfaces?: Ref[]; subnets?: Ref[] } };
 
-const key = (ref?: Ref) => (ref?.id || "").toLowerCase();
-const groupOf = (id = "") => /\/resourceGroups\/([^/]+)/i.exec(id)?.[1] || "";
-const nameOf = (id = "") => id.split("/").pop() || "";
+export const key = (ref?: Ref) => (ref?.id || "").toLowerCase();
+export const groupOf = (id = "") => /\/resourceGroups\/([^/]+)/i.exec(id)?.[1] || "";
+export const nameOf = (id = "") => id.split("/").pop() || "";
 const safe = (text: string) => /^[A-Za-z0-9_.()-]+$/.test(text);
 
 const ANYONE = new Set(["*", "0.0.0.0/0", "internet", "any", "::/0"]);
@@ -37,9 +38,10 @@ function toRange(text: string): [number, number] | null {
 type Decided = { open: [number, number][]; rules: Rule[] };
 
 /** The TCP ports a firewall lets the whole internet reach, rule by rule in the order Azure uses. */
-export function openPorts(nsg: Nsg, privateIp = ""): Decided {
+export function openPorts(nsg: Nsg, privateIp = "", protocol: "tcp" | "udp" = "tcp", from: "internet" | "neighbours" = "internet"): Decided {
+  const everyone = from === "internet" ? ANYONE : new Set([...ANYONE, "virtualnetwork"]);
   const rules = [...(nsg.properties?.securityRules || []), ...(nsg.properties?.defaultSecurityRules || [])]
-    .filter((rule) => /inbound/i.test(rule.properties?.direction || "") && /^(\*|tcp)$/i.test(rule.properties?.protocol || "*"))
+    .filter((rule) => /inbound/i.test(rule.properties?.direction || "") && ["*", protocol].includes((rule.properties?.protocol || "*").toLowerCase()))
     .sort((a, b) => (a.properties?.priority ?? 65535) - (b.properties?.priority ?? 65535));
   const denied: [number, number][] = [];
   const open: [number, number][] = [];
@@ -48,7 +50,7 @@ export function openPorts(nsg: Nsg, privateIp = ""): Decided {
     const p = rule.properties || {};
     const sources = [p.sourceAddressPrefix || "", ...(p.sourceAddressPrefixes || [])].filter(Boolean).map((item) => item.toLowerCase());
     // 0.0.0.0/1 and 128.0.0.0/1 together are everybody too, written so that it does not look like it.
-    const anyone = sources.some((item) => ANYONE.has(item)) || (sources.includes("0.0.0.0/1") && sources.includes("128.0.0.0/1"));
+    const anyone = sources.some((item) => everyone.has(item)) || (sources.includes("0.0.0.0/1") && sources.includes("128.0.0.0/1"));
     if (!anyone) continue;
     const targets = [p.destinationAddressPrefix || "", ...(p.destinationAddressPrefixes || [])].filter(Boolean);
     if (privateIp && targets.length && !targets.some((item) => /^(\*|any|virtualnetwork)$/i.test(item) || inCidr(privateIp, item))) continue;
@@ -111,15 +113,17 @@ function nsgSteps(nsg: Nsg, opened: Rule[], ports: number[], keepSome: boolean):
 
 const update = (command: string, undo: string): FixStep => ({ tool: "az.call", args: { command, undo } });
 
-export type Zone = { zone: string; records: { name: string; type: string; values: string[] }[] };
-export type CloudAudit = { area: AreaResult; exposures: Exposure[]; known: Known; zones: Zone[] };
+export type Zone = { zone: string; /** The name servers this account gave the zone. */ servers?: string[]; records: { name: string; type: string; values: string[] }[] };
+export type CloudAudit = { area: AreaResult; exposures: Exposure[]; known: Known; zones: Zone[]; inner: Inner[]; services: Service[] };
+
+export type Lister = <T extends Ref = Item>(what: string, path: string) => Promise<T[] | null>;
 
 /** Every subscription the server's logins can see, the configured one first. */
 export async function auditAzure(arm: ArmReader): Promise<CloudAudit> {
   if (!arm.identities.length) return auditSubscription(arm, arm.subscription);
   const listed = await arm.list<{ id?: string; subscriptionId?: string; displayName?: string; state?: string }>("/subscriptions?api-version=2022-12-01");
   const others = (listed.ok ? listed.data : []).filter((item) => item.subscriptionId && item.subscriptionId.toLowerCase() !== arm.subscription.toLowerCase() && /enabled|warned/i.test(item.state || "enabled"));
-  const all: CloudAudit = { area: emptyArea(), exposures: [], known: { ips: new Set(), complete: true }, zones: [] };
+  const all: CloudAudit = { area: emptyArea(), exposures: [], known: { ips: new Set(), complete: true }, zones: [], inner: [], services: [] };
   const wanted = [...(arm.subscription || !others.length ? [{ id: arm.subscription, name: "" }] : []), ...others.slice(0, 20).map((item) => ({ id: item.subscriptionId!, name: item.displayName || item.subscriptionId! }))];
   for (const { id, name } of wanted) {
     const one = await auditSubscription(arm, id);
@@ -127,7 +131,10 @@ export async function auditAzure(arm: ArmReader): Promise<CloudAudit> {
     all.area.findings.push(...one.area.findings);
     all.area.checked.push(...one.area.checked.map((line) => (name ? `${line} in ${name}` : line)));
     all.area.missing.push(...one.area.missing.map((line) => (name ? `${name}: ${line}` : line)));
+    all.area.coverage.push(...one.area.coverage.map((row) => (name ? { ...row, note: [row.note, name].filter(Boolean).join(" ") } : row)));
     all.exposures.push(...one.exposures);
+    all.inner.push(...one.inner);
+    all.services.push(...one.services);
     all.zones.push(...one.zones);
     for (const ip of one.known.ips) all.known.ips.add(ip);
     all.known.complete &&= one.known.complete;
@@ -148,14 +155,17 @@ async function auditSubscription(arm: ArmReader, subscription: string): Promise<
   const known: Known = { ips: new Set(), complete: false };
   const exposures: Exposure[] = [];
   const zones: Zone[] = [];
+  const inner: Inner[] = [];
+  const services: Service[] = [];
   if (!arm.identities.length || !subscription) {
     area.missing.push(!arm.identities.length ? "Azure was not checked: the server could not sign in to Azure." : "Azure was not checked: AZURE_SUBSCRIPTION_ID is not set.");
-    return { area, exposures, known, zones };
+    area.coverage.push({ source: "azure", part: "Azure subscription", count: 0, state: "not checked", note: "no sign-in" });
+    return { area, exposures, known, zones, inner, services };
   }
   const root = `/subscriptions/${subscription}`;
   const add = (draft: Omit<Parameters<typeof finding>[0], "source">) => area.findings.push(finding({ source: "azure", ...draft }));
   const refused: string[] = [];
-  const list = async <T extends Ref = Item>(what: string, path: string): Promise<T[] | null> => {
+  const list: Lister = async <T extends Ref = Item>(what: string, path: string): Promise<T[] | null> => {
     const read: Read<T[]> = await arm.list<T>(`${root}/providers/${path}`);
     if (read.ok) return read.data;
     // A provider nobody ever used in this subscription answers 404 or 409. That is "none", not a gap.
@@ -205,21 +215,29 @@ async function auditSubscription(arm: ArmReader, subscription: string): Promise<
     return [...new Set([...direct, ...through])].filter(Boolean);
   };
   let publicVms = 0;
+  const unguarded: string[] = [];
   for (const vm of vms || []) {
     for (const ref of (vm.properties?.networkProfile as { networkInterfaces?: Ref[] })?.networkInterfaces || []) {
       const nic = nicById.get(key(ref));
       for (const conf of (nic?.properties?.ipConfigurations as Item[]) || []) {
         const address = ipById.get(key(conf.properties?.publicIPAddress as Ref));
         const ip = address ? text(address, "ipAddress") : "";
+        const privateIp = String(conf.properties?.privateIPAddress || "");
+        const guards = [nsgById.get(key(nic?.properties?.networkSecurityGroup as Ref)), subnetNsg.get(key(conf.properties?.subnet as Ref))].filter((item): item is Nsg => Boolean(item));
+        if (nsgs && nic && privateIp) {
+          const subnet = key(conf.properties?.subnet as Ref);
+          const near = guards.map((guard) => openPorts(guard, privateIp, "tcp", "neighbours").open);
+          inner.push({ machine: vm.name || "", privateIp, network: subnet.split("/subnets/")[0], open: near.length ? near.reduce(both) : [[0, 65535]] });
+          if (!guards.length) unguarded.push(vm.name || "");
+        }
         if (!ip || !nic) continue;
         publicVms += 1;
-        const privateIp = String(conf.properties?.privateIPAddress || "");
-        const guards = [nsgById.get(key(nic.properties?.networkSecurityGroup as Ref)), subnetNsg.get(key(conf.properties?.subnet as Ref))].filter((item): item is Nsg => Boolean(item));
         if (!nsgs) continue; // Without the rules nothing can be said about them.
         const decided = guards.map((guard) => ({ guard, ...openPorts(guard, privateIp) }));
         // A Standard address without a firewall is closed. A Basic one is open to everybody.
         const open: [number, number][] = decided.length ? decided.map((item) => item.open).reduce(both) : /standard/i.test(address?.sku?.name || "") ? [] : [[0, 65535]];
-        if (!open.length) continue;
+        const udp: [number, number][] = decided.length ? guards.map((guard) => openPorts(guard, privateIp, "udp").open).reduce(both) : open;
+        if (!open.length && !udp.length) continue;
         // Closing one of the firewalls is enough: a connection has to pass both.
         const at = [...decided].sort((a, b) => shares(a.guard).length - shares(b.guard).length)[0];
         exposures.push({
@@ -227,6 +245,7 @@ async function auditSubscription(arm: ArmReader, subscription: string): Promise<
           machine: vm.name || "",
           ip,
           open,
+          udp,
           rules: decided.length ? decided.flatMap((item) => item.rules.map((rule) => `rule ${rule.name} in ${item.guard.name} allows any source`)) : ["there is no firewall (NSG) on this address"],
           shared: at ? shares(at.guard) : [vm.name || ""],
           close: (ports, keepSome) => (at ? nsgSteps(at.guard, at.rules, ports, keepSome) : null),
@@ -372,14 +391,27 @@ async function auditSubscription(arm: ArmReader, subscription: string): Promise<
     }
     zones.push({
       zone: zone.name || "",
+      servers: (zone.properties?.nameServers as string[]) || [],
       records: sets.data.map((set) => {
         const p = set.properties || {};
-        const values = [...((p.ARecords as { ipv4Address?: string }[]) || []).map((row) => row.ipv4Address || ""), (p.CNAMERecord as { cname?: string })?.cname || ""].filter(Boolean);
+        const rows = <T>(name: string) => ((p[name] as T[]) || []);
+        const values = [
+          ...rows<{ ipv4Address?: string }>("ARecords").map((row) => row.ipv4Address || ""),
+          ...rows<{ ipv6Address?: string }>("AAAARecords").map((row) => row.ipv6Address || ""),
+          (p.CNAMERecord as { cname?: string })?.cname || "",
+          ...rows<{ exchange?: string }>("MXRecords").map((row) => row.exchange || ""),
+          ...rows<{ nsdname?: string }>("NSRecords").map((row) => row.nsdname || ""),
+          ...rows<{ value?: string[] }>("TXTRecords").map((row) => (row.value || []).join("")),
+          ...rows<{ target?: string }>("SRVRecords").map((row) => row.target || ""),
+          ...rows<{ tag?: string; value?: string }>("caaRecords").map((row) => `${row.tag} ${row.value}`),
+          (p.targetResource as Ref)?.id ? `resource ${nameOf((p.targetResource as Ref).id)}` : "",
+        ].filter(Boolean);
         const id = set.id || "";
         return { name: set.name === "@" ? zone.name || "" : `${set.name}.${zone.name}`, type: (/\/dnszones\/[^/]+\/([^/]+)\//i.exec(id)?.[1] || "").toUpperCase(), values };
       }).filter((row) => row.values.length),
     });
   }
+  await auditAzureMore({ arm, root, area, add, list, refused, vms, nics, ips, nsgs, vnets, storage, vaults, sql, postgres, mysql, cosmos, redis, registries, sites, disks, roles, balancers, clusters, dns, alerts, advice, unguarded, publicVms, services });
   if (refused.length) area.missing.push(`Azure did not let the agent read ${some(refused, 5)}. The agent's Azure app needs the Reader role on the subscription, and Security Reader for the alerts.`);
-  return { area, exposures, known, zones };
+  return { area, exposures, known, zones, inner, services };
 }

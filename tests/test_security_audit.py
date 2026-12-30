@@ -231,7 +231,9 @@ def test_the_google_checks_read_the_firewall_in_order():
     }
 
     def get(url, params):
-        key = next(k for k in sorted(pages, key=len, reverse=True) if url.endswith(k))
+        key = next((k for k in sorted(pages, key=len, reverse=True) if url.endswith(k)), None)
+        if key is None:
+            return 200, {}
         return (403 if "error" in pages[key] else 200), pages[key]
 
     body = gcp_audit.Audit(get, lambda url, data: (200, {"bindings": [{"role": "roles/editor", "members": ["serviceAccount:a@p1"]}]})).run(["p1"])
@@ -247,6 +249,8 @@ def test_the_google_checks_read_the_firewall_in_order():
     ("is my infra secure?", "all"),
     ("check if anyone is attacking my servers", "servers"),
     ("which public ips are exposed", "all"),
+    ("can someone ddos my servers", "servers"),
+    ("audit the coverage of my whole infra for network loopholes", "all"),
 ])
 def test_everyday_queries_start_the_audit(text, scope):
     assert audit.is_audit_order(text)
@@ -255,7 +259,129 @@ def test_everyday_queries_start_the_audit(text, scope):
 
 @pytest.mark.parametrize("text", [
     "check the health of my vm", "why is the backend down", "run a cost audit", "deploy the backend to staging",
-    "diagnose why nginx is failing on vm1", "show the audit log", "is the backend server up", "which ports does nginx use",
+    "diagnose why nginx is failing on vm1", "show the audit log", "is the backend server up", "which ports does nginx use", "why does the api get no traffic",
 ])
 def test_other_queries_do_not(text):
     assert not audit.is_audit_order(text)
+
+
+# Every check of the two clouds is proven with a planted problem --------------------------------------------------
+
+EVERYBODY = json.dumps({"Statement": [{"Effect": "Allow", "Principal": "*", "Action": "*"}]})
+FIRED: set[str] = set()
+
+
+def test_every_other_aws_check_finds_its_planted_problem():
+    old = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=400)
+    udp = {"IpProtocol": "udp", "FromPort": 53, "ToPort": 53, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}
+    group = {"GroupId": "sg-1", "GroupName": "default", "IpPermissions": [udp], "IpPermissionsEgress": [{"IpProtocol": "-1", "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}]}
+    answers = {
+        "ec2.describe_regions": {"Regions": [{"RegionName": "ap-south-1"}]},
+        "ec2.describe_instances": {"Reservations": [{"Instances": [{"InstanceId": "i-1", "VpcId": "vpc-1", "PublicIpAddress": "3.3.3.3", "State": {"Name": "running"}, "SecurityGroups": [{"GroupId": "sg-1"}]}]}]},
+        "ec2.describe_security_groups": {"SecurityGroups": [group]},
+        "ec2.describe_vpcs": {"Vpcs": [{"VpcId": "vpc-1"}]},
+        "ec2.describe_volumes": {"Volumes": [{"VolumeId": "vol-1", "Encrypted": False}]},
+        "ec2.describe_images": {"Images": [{"ImageId": "ami-1", "Public": True}]},
+        "rds.describe_db_instances": {"DBInstances": [{"DBInstanceIdentifier": "db1", "StorageEncrypted": False, "BackupRetentionPeriod": 7}]},
+        "rds.describe_db_snapshots": {"DBSnapshots": [{"DBSnapshotIdentifier": "s1", "DBInstanceIdentifier": "db1"}]},
+        "elbv2.describe_load_balancers": {"LoadBalancers": [{"LoadBalancerName": "lb", "LoadBalancerArn": "a", "Type": "application", "Scheme": "internet-facing"}]},
+        "elbv2.describe_listeners": {"Listeners": [{"Protocol": "HTTP", "Port": 80, "ListenerArn": "l", "DefaultActions": [{"Type": "forward"}]}]},
+        "lambda.list_functions": {"Functions": [{"FunctionName": "f"}]},
+        "lambda.get_function_url_config": {"AuthType": "NONE"},
+        "lambda.get_policy": {"Policy": EVERYBODY},
+        "eks.list_clusters": {"clusters": ["k"]},
+        "eks.describe_cluster": {"cluster": {"resourcesVpcConfig": {"endpointPublicAccess": True, "publicAccessCidrs": ["0.0.0.0/0"]}}},
+        "ecr.describe_repositories": {"repositories": [{"repositoryName": "api"}]},
+        "ecr.get_repository_policy": {"policyText": EVERYBODY},
+        "elasticache.describe_replication_groups": {"ReplicationGroups": [{"ReplicationGroupId": "c"}]},
+        "opensearch.list_domain_names": {"DomainNames": [{"DomainName": "s"}]},
+        "opensearch.describe_domain": {"DomainStatus": {"AccessPolicies": EVERYBODY}},
+        "dynamodb.list_tables": {"TableNames": ["t"]},
+        "dynamodb.describe_continuous_backups": {"ContinuousBackupsDescription": {"PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "DISABLED"}}},
+        "sqs.list_queues": {"QueueUrls": ["https://sqs/1/q"]},
+        "sqs.get_queue_attributes": {"Attributes": {"Policy": EVERYBODY}},
+        "sns.list_topics": {"Topics": []},
+        "secretsmanager.list_secrets": {"SecretList": [{"Name": "db", "CreatedDate": old}]},
+        "redshift.describe_clusters": {"Clusters": [{"ClusterIdentifier": "w", "PubliclyAccessible": True}]},
+        "efs.describe_file_systems": {"FileSystems": [{"FileSystemId": "fs-1", "Encrypted": False}]},
+        "resourcegroupstaggingapi.get_resources": {"ResourceTagMappingList": [{"ResourceARN": "arn:aws:ec2:r:1:i"}, {"ResourceARN": "arn:aws:sagemaker:r:1:n"}]},
+        "s3.list_buckets": {"Buckets": [{"Name": "b"}]},
+        "s3.get_public_access_block": Missing("NoSuchPublicAccessBlockConfiguration"),
+        "s3control.get_public_access_block": Missing("NoSuchPublicAccessBlockConfiguration"),
+        "sts.get_caller_identity": {"Account": "111111111111"},
+        "iam.get_account_summary": {"SummaryMap": {"AccountMFAEnabled": 1}},
+        "iam.get_account_password_policy": Missing("NoSuchEntity"),
+        "iam.list_users": {"Users": [{"UserName": "ann"}]},
+        "iam.get_login_profile": {"LoginProfile": {}},
+        "iam.list_roles": {"Roles": [{"RoleName": "any", "AssumeRolePolicyDocument": json.loads(EVERYBODY)}, {"RoleName": "far", "AssumeRolePolicyDocument": {"Statement": [{"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::222222222222:root"}}]}}]},
+        "iam.list_entities_for_policy": {"PolicyUsers": [{"UserName": x} for x in "abcd"]},
+        "iam.list_policies": {"Policies": [{"Arn": "p", "PolicyName": "all", "DefaultVersionId": "v1"}]},
+        "iam.get_policy_version": {"PolicyVersion": {"Document": {"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}}},
+        "guardduty.list_detectors": lambda p: {"DetectorIds": []},
+        "cloudfront.list_distributions": {"DistributionList": {"Items": [{"Id": "E1", "DefaultCacheBehavior": {"ViewerProtocolPolicy": "allow-all"}}]}},
+        "wafv2.list_web_acls": {"WebACLs": []},
+    }
+    seen = []
+    body = aws_audit.Audit(lambda service, region: FakeAws(service, answers, seen)).run()
+    # The attack findings of GuardDuty need a detector, which is the opposite of the planted "nobody watches".
+    answers["guardduty.list_detectors"] = {"DetectorIds": ["d"]}
+    answers["guardduty.list_findings"] = {"FindingIds": ["1"]}
+    answers["guardduty.get_findings"] = {"Findings": [{"Type": "X", "Title": "Miner", "Severity": 8}]}
+    more = aws_audit.Audit(lambda service, region: FakeAws(service, answers, seen)).run()
+    found = body["findings"] + more["findings"]
+    FIRED.update(f["rule"].split(":")[0] for f in found)
+    assert all(f["solution"] and f["risk"] and f["evidence"] for f in found)
+    assert body["exposures"][0]["udp"] == [[53, 53]] and body["exposures"][0]["rules"] == []
+    from app.connectors.aws import tier
+
+    assert {tier(s, o, p)[0] for s, o, p in seen} == {"T0"}, sorted({(s, o) for s, o, p in seen if tier(s, o, p)[0] != "T0"})
+    rows = {r["part"]: r for r in body["coverage"]}
+    assert "sagemaker (1)" in rows["Other AWS services with tagged resources"]["note"]
+    json.dumps(body)
+
+
+def test_a_refused_aws_read_shows_in_the_coverage():
+    body = aws_audit.Audit(lambda service, region: FakeAws(service, {"ec2.describe_regions": {"Regions": [{"RegionName": "r"}]}, "rds.describe_db_instances": Denied(), "s3.list_buckets": Denied()}, [])).run()
+    rows = {r["part"].split(":")[0]: r["state"] for r in body["coverage"]}
+    assert rows["Databases"] == "not checked" and rows["S3 buckets"] == "not checked" and rows["Load balancers"] == "checked"
+
+
+def test_every_other_google_check_finds_its_planted_problem():
+    old = "2020-01-01T00:00:00Z"
+    pages = {
+        "/aggregated/instances": {"items": {"z": {"instances": [{"name": "vm1", "serviceAccounts": [{"email": "1-compute@developer.gserviceaccount.com", "scopes": ["https://www.googleapis.com/auth/cloud-platform"]}]}]}}},
+        "/aggregated/addresses": {"items": {"z": {"addresses": [{"name": "a", "address": "34.1.1.9", "status": "RESERVED"}]}}},
+        "/aggregated/subnetworks": {"items": {"z": {"subnetworks": [{"name": "s"}]}}},
+        "/v1/b": {"items": [{"name": "files"}]},
+        "/v1/projects/p1/instances": {"items": [{"name": "sql1", "settings": {"ipConfiguration": {"ipv4Enabled": True}}}]},
+        "/serviceAccounts": {"accounts": [{"name": "projects/p1/serviceAccounts/x", "email": "x@p1"}]},
+        "/keys": {"keys": [{"validAfterTime": old}]},
+        "/locations/-/services": {"services": [{"name": "projects/p1/locations/r/services/web"}]},
+        ":getIamPolicy": {"bindings": [{"role": "roles/run.invoker", "members": ["allUsers"]}]},
+        "/clusters": {"clusters": [{"name": "k"}]},
+        "/datasets": {"datasets": [{"datasetReference": {"datasetId": "d"}}]},
+        "/datasets/d": {"access": [{"specialGroup": "allAuthenticatedUsers"}]},
+    }
+
+    def get(url, params):
+        key = next((k for k in sorted(pages, key=len, reverse=True) if url.endswith(k)), None)
+        return 200, pages.get(key, {})
+
+    body = gcp_audit.Audit(get, lambda url, data: (200, {"bindings": [{"role": "roles/viewer", "members": ["allUsers"]}]})).run(["p1"])
+    FIRED.update("gcp " + f["rule"].split(":")[0] for f in body["findings"])
+    assert {r["state"] for r in body["coverage"]} == {"checked"} and body["missing"] == []
+    json.dumps(body)
+
+
+def test_no_cloud_check_is_unproven():
+    import re
+
+    root = Path(aws_audit.__file__).parent
+    first = {"unused-ip", "imds-v1", "public-snapshot", "rds-public", "rds-no-backup", "public-bucket", "root-key", "root-mfa", "old-key", "no-cloudtrail"}  # test_the_aws_checks
+    google = {"public-bucket", "db-everyone", "app-full-rights"}  # test_the_google_checks_read_the_firewall_in_order
+    rules = lambda *files: {m.split(":")[0] for f in files for m in re.findall(r'rule=f?"([a-z0-9-]+)', (root / f).read_text())}  # noqa: E731
+    aws = rules("aws_audit.py", "aws_audit_more.py")
+    gcp = rules("gcp_audit.py")
+    assert aws - first - FIRED == set()
+    assert {f"gcp {r}" for r in gcp - google} - FIRED == set()
+    assert aws and gcp

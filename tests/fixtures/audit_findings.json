@@ -458,5 +458,319 @@
   "effect": "Nothing else changes.",
   "id": "A-93144A",
   "sure": true
+ },
+ {
+  "source": "azure",
+  "rule": "public-blobs-allowed",
+  "severity": "medium",
+  "area": "Data leak",
+  "target": "files",
+  "title": "files allows its containers to be made public",
+  "evidence": "Anonymous access is allowed on the account. No container is public now.",
+  "risk": "One wrong click makes a container readable by everyone.",
+  "solution": [
+   "Turn off anonymous access for the account."
+  ],
+  "fix": [
+   {
+    "tool": "az.call",
+    "args": {
+     "command": "az storage account update -g rg -n files --allow-blob-public-access false",
+     "undo": "az storage account update -g rg -n files --allow-blob-public-access true"
+    }
+   }
+  ],
+  "effect": "Nothing that works today changes, because no container is public.",
+  "id": "A-C68341",
+  "sure": true
+ },
+ {
+  "source": "azure",
+  "rule": "storage-soft-delete",
+  "severity": "low",
+  "area": "Configuration",
+  "target": "files",
+  "title": "Deleted files in files cannot be brought back",
+  "evidence": "Soft delete is off for blobs.",
+  "risk": "A mistake or an attacker with a key can delete the data for good.",
+  "solution": [
+   "Turn on soft delete for 14 days."
+  ],
+  "fix": [
+   {
+    "tool": "az.call",
+    "args": {
+     "command": "az storage account blob-service-properties update -g rg --account-name files --enable-delete-retention true --delete-retention-days 14",
+     "undo": "az storage account blob-service-properties update -g rg --account-name files --enable-delete-retention false"
+    }
+   }
+  ],
+  "effect": "Deleted files are billed for 14 more days.",
+  "id": "A-C0D997",
+  "sure": true
+ },
+ {
+  "source": "azure",
+  "rule": "vault-purge",
+  "severity": "low",
+  "area": "Configuration",
+  "target": "kv",
+  "title": "Secrets in kv can be deleted for good",
+  "evidence": "Purge protection is off.",
+  "risk": "Someone with rights can wipe every secret, and nothing brings them back.",
+  "solution": [
+   "Turn on purge protection."
+  ],
+  "fix": [
+   {
+    "tool": "az.call",
+    "args": {
+     "command": "az keyvault update -g rg -n kv --enable-purge-protection true"
+    }
+   }
+  ],
+  "effect": "This cannot be turned off again. Deleted secrets stay recoverable until their retention ends.",
+  "id": "A-AB9EA1",
+  "sure": true
+ },
+ {
+  "source": "azure",
+  "rule": "acr-anonymous",
+  "severity": "critical",
+  "area": "Data leak",
+  "target": "reg",
+  "title": "Anyone can download your images from reg",
+  "evidence": "Anonymous pull is on.",
+  "risk": "Images hold your source code and often passwords.",
+  "solution": [
+   "Turn anonymous pull off."
+  ],
+  "fix": [
+   {
+    "tool": "az.call",
+    "args": {
+     "command": "az acr update -g rg -n reg --anonymous-pull-enabled false",
+     "undo": "az acr update -g rg -n reg --anonymous-pull-enabled true"
+    }
+   }
+  ],
+  "effect": "Machines that pull without signing in stop getting new images.",
+  "id": "A-E993AB",
+  "sure": true
+ },
+ {
+  "source": "azure",
+  "rule": "app-http",
+  "severity": "medium",
+  "area": "Configuration",
+  "target": "app",
+  "title": "The app app answers over plain HTTP",
+  "evidence": "HTTPS only is off.",
+  "risk": "Passwords and sessions can be read on the way.",
+  "solution": [
+   "Turn on HTTPS only."
+  ],
+  "fix": [
+   {
+    "tool": "az.call",
+    "args": {
+     "command": "az webapp update -g rg -n app --https-only true",
+     "undo": "az webapp update -g rg -n app --https-only false"
+    }
+   }
+  ],
+  "effect": "HTTP requests are sent on to HTTPS.",
+  "id": "A-60FDEC",
+  "sure": true
+ },
+ {
+  "source": "azure",
+  "rule": "disk-sas",
+  "severity": "high",
+  "area": "Data leak",
+  "target": "d",
+  "title": "The disk d can be downloaded with a link right now",
+  "evidence": "An export link is active.",
+  "risk": "Whoever has the link can copy the whole disk.",
+  "solution": [
+   "Revoke the link if nobody is exporting the disk."
+  ],
+  "fix": [
+   {
+    "tool": "az.call",
+    "args": {
+     "command": "az disk revoke-access -g rg -n d"
+    }
+   }
+  ],
+  "effect": "A download that is running stops.",
+  "id": "A-238F0D",
+  "sure": true
+ },
+ {
+  "source": "server",
+  "target": "dgx-1",
+  "rule": "syn-cookies",
+  "severity": "medium",
+  "area": "DDoS",
+  "title": "dgx-1 has its protection against connection floods turned off",
+  "evidence": "net.ipv4.tcp_syncookies is 0.",
+  "risk": "A small flood of half-open connections takes the server offline.",
+  "solution": [
+   "Turn SYN cookies on."
+  ],
+  "fix": [
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "dgx-1",
+     "command": "sudo sysctl -w net.ipv4.tcp_syncookies=1",
+     "undo": "sudo sysctl -w net.ipv4.tcp_syncookies=0"
+    }
+   }
+  ],
+  "effect": "Nothing else changes. Write it to /etc/sysctl.d as well, or it is gone after a restart.",
+  "id": "A-A9B91A",
+  "sure": true
+ },
+ {
+  "source": "server",
+  "target": "dgx-1",
+  "rule": "gpu-toolkit",
+  "severity": "high",
+  "area": "Updates",
+  "title": "A container on dgx-1 can break out through the NVIDIA toolkit",
+  "evidence": "NVIDIA Container Toolkit 1.17.4. The flaw CVE-2025-23266 is closed in 1.17.8.",
+  "risk": "A harmful image with GPU access gets root on the whole machine.",
+  "solution": [
+   "Update the toolkit, then restart Docker at a quiet moment.",
+   "Until then, run only images you built yourself."
+  ],
+  "fix": [
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "dgx-1",
+     "command": "sudo apt-get update"
+    }
+   },
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "dgx-1",
+     "command": "sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade nvidia-container-toolkit"
+    }
+   }
+  ],
+  "effect": "GPU containers have to be started again to use the new version.",
+  "id": "A-900547",
+  "sure": true
+ },
+ {
+  "source": "server",
+  "target": "dgx-1",
+  "rule": "ssh-attack",
+  "severity": "medium",
+  "area": "Attack signs",
+  "title": "dgx-1 is under constant password guessing",
+  "evidence": "500 failed sign-ins in 7 days from 1 address, most from 198.51.100.7 (400). Real sign-ins came from bob at 198.51.100.7.",
+  "risk": "The guessing itself does no harm while only keys work, but it shows that the port is found and watched.",
+  "solution": [
+   "Close SSH for the internet in the cloud firewall. That ends it at once.",
+   "Until then, fail2ban blocks an address after a few failures."
+  ],
+  "fix": [
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "dgx-1",
+     "command": "sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban"
+    }
+   },
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "dgx-1",
+     "command": "sudo systemctl enable --now fail2ban"
+    }
+   }
+  ],
+  "effect": "fail2ban also blocks your own address for a while after several wrong tries.",
+  "id": "A-E48C74",
+  "sure": true
+ },
+ {
+  "source": "server",
+  "target": "dgx-1",
+  "rule": "no-password-user",
+  "severity": "high",
+  "area": "Access",
+  "title": "bob on dgx-1 has an empty password",
+  "evidence": "The account's password field is empty.",
+  "risk": "Anyone on the server can become this user, and SSH may let them in.",
+  "solution": [
+   "Lock the password. Sign-in with a key keeps working."
+  ],
+  "fix": [
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "dgx-1",
+     "command": "sudo passwd -l bob"
+    }
+   }
+  ],
+  "id": "A-AA0950",
+  "sure": true
+ },
+ {
+  "source": "server",
+  "target": "dgx-1",
+  "rule": "sock-world",
+  "severity": "critical",
+  "area": "Access",
+  "title": "Every user on dgx-1 can control Docker",
+  "evidence": "The Docker socket is open to all users.",
+  "risk": "Any user or hacked web app on the server becomes root.",
+  "solution": [
+   "Give the socket back its normal rights."
+  ],
+  "fix": [
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "dgx-1",
+     "command": "sudo chmod 660 /var/run/docker.sock"
+    }
+   }
+  ],
+  "effect": "Users outside the docker group can no longer use Docker.",
+  "id": "A-D8E0C5",
+  "sure": true
+ },
+ {
+  "source": "server",
+  "target": "dgx-1",
+  "rule": "stale-lists",
+  "severity": "medium",
+  "area": "Updates",
+  "title": "dgx-1 has not looked for updates for 3456 days",
+  "evidence": "The package lists are from 2017-07-14, so this audit cannot see newer security updates either.",
+  "risk": "New flaws stay open and nobody is told.",
+  "solution": [
+   "Refresh the lists, then run the audit of this server again."
+  ],
+  "fix": [
+   {
+    "tool": "vm.ssh",
+    "args": {
+     "machine": "dgx-1",
+     "command": "sudo apt-get update"
+    }
+   }
+  ],
+  "effect": "Nothing is installed.",
+  "id": "A-9857C2",
+  "sure": true
  }
 ]

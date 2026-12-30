@@ -12,8 +12,10 @@ import { readCloud, type CloudAnswer } from "./backend-clouds";
 import { auditDns, type DnsDeps } from "./dns";
 import { auditMonitoring, type MonitoringInput } from "./monitoring";
 import { exposureFindings, type Inside } from "./ports";
+import { auditFlows, type Place, type Route } from "./flows";
 import { auditServer, type AuditedServer, type RunScript } from "./server";
-import { emptyArea, isPublicIp, ordered, plural, tally, type AreaResult, type Exposure, type Finding, type Severity, type Source } from "./types";
+import { auditWindows, type RunWindows } from "./windows";
+import { emptyArea, isPublicIp, ordered, plural, some, tally, type AreaResult, type Covered, type Exposure, type Finding, type Severity, type Source } from "./types";
 
 export type Scope = "all" | Source;
 export type AuditOptions = { scope?: string; target?: string; domain?: string; only?: string; chatId?: string; runId?: string; onProgress?: (update: { summary: string; percent: number }) => void };
@@ -22,8 +24,12 @@ export type AuditDeps = {
   cloud: (name: "aws" | "gcp") => Promise<CloudAnswer>;
   machines: () => Promise<FleetMachine[]>;
   run: RunScript;
+  /** Windows machines are opened only when this is given. */
+  runWindows?: RunWindows;
   monitoring: () => Promise<Omit<MonitoringInput, "machines">>;
   domains?: () => string[];
+  /** Public addresses of a host name. */
+  resolve?: (host: string) => Promise<string[]>;
   dns?: DnsDeps;
   save?: boolean;
   now?: number;
@@ -45,15 +51,27 @@ function add(to: AreaResult, from: AreaResult) {
   to.findings.push(...from.findings);
   to.checked.push(...from.checked);
   to.missing.push(...from.missing);
+  to.coverage.push(...from.coverage);
 }
 
 /** Why a machine of the fleet is not opened. Empty when it is. */
-function notOpened(machine: FleetMachine): string {
-  if (machine.role === "windows" || /windows/i.test(machine.azure?.os || machine.tailnet?.os || "")) return "it runs Windows, and the inside checks are for Linux";
+const isWindows = (machine: FleetMachine) => machine.role === "windows" || /windows/i.test(machine.azure?.os || machine.tailnet?.os || "");
+function notOpened(machine: FleetMachine, windows: boolean): string {
+  if (isWindows(machine) && (!windows || machine.role !== "windows")) return "it runs Windows and the agent has no sign-in for it. Add it to config/machines.json with the role windows";
   if (machine.azure && machine.azure.power && !/running/i.test(machine.azure.power)) return "it is switched off";
   if (machine.keyState === "missing" || machine.keyState === "not_mapped") return "its SSH key is not on the agent's server";
   if (machine.tailnet && !machine.tailnet.online && !machine.azure) return "it is offline on Tailscale";
   return "";
+}
+
+const AREAS: Record<Source, string> = { azure: "Azure", aws: "AWS", gcp: "Google Cloud", server: "Machines", dns: "DNS", monitoring: "Monitoring" };
+
+/** The coverage rows in a fixed order, and one line that counts them. */
+export function coverageOf(rows: Covered[]) {
+  const order = Object.keys(AREAS);
+  const sorted = [...rows].sort((a, b) => order.indexOf(a.source) - order.indexOf(b.source));
+  const count = (state: Covered["state"]) => rows.filter((row) => row.state === state).length;
+  return { rows: sorted, text: `${count("checked")} of ${plural(rows.length, "part")} fully checked, ${count("partly")} partly, ${count("not checked")} not checked.` };
 }
 
 export async function securityAudit(options: AuditOptions, deps: AuditDeps): Promise<{ ok: boolean; summary: string; findings: Finding[]; missing: string[] }> {
@@ -100,18 +118,33 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
   const opened = new Map<string, AuditedServer>();
   let done = 0;
   await pool(boxes, 5, async (machine) => {
-    const reason = notOpened(machine);
-    const result = reason || (await auditServer({ id: machine.id, publicIp: ipOf(machine) || exposures.find((item) => same(item, machine))?.ip || "" }, deps.run));
+    const reason = notOpened(machine, Boolean(deps.runWindows));
+    const box = { id: machine.id, publicIp: ipOf(machine) || exposures.find((item) => same(item, machine))?.ip || "", cloud: Boolean(machine.azure || exposures.some((item) => same(item, machine))) };
+    const result = reason || (isWindows(machine) ? await auditWindows(box, deps.runWindows!) : await auditServer(box, deps.run));
     done += 1;
     tell(`${machine.id}: ${typeof result === "string" ? "not checked" : `${plural(result.area.findings.length, "finding")}`} (${done} of ${plural(boxes.length, "server")})`, 25 + Math.round((done / boxes.length) * 45));
     if (typeof result === "string") {
+      if (wanted("server")) total.coverage.push({ source: "server", part: machine.id, count: 0, state: "not checked", note: result.replace(/\.$/, "") });
       if (wanted("server")) total.missing.push(`${machine.id} was not opened: ${result.replace(/\.$/, "")}.`);
       return;
     }
     opened.set(machine.id, result);
-    if (wanted("server")) add(total, result.area);
+    if (wanted("server")) {
+      add(total, result.area);
+      total.coverage.push({ source: "server", part: machine.id, count: result.area.findings.length, state: result.root && !result.area.missing.length ? "checked" : "partly", note: `${isWindows(machine) ? "Windows" : /dgx|gpu/.test(machine.role) ? "DGX / GPU machine" : "Linux"}, ${plural(result.listening.length, "open port")}, ${result.names.length ? `${plural(new Set(result.names.map((item) => item.name)).size, "container")}, ` : ""}${plural(result.flows.length, "kind")} of connection${result.root ? "" : ". The agent's login has no admin rights there"}` });
+    }
   });
   if (wanted("server")) total.checked.push(`the inside of ${opened.size} of ${plural(boxes.length, "server")}`);
+  let routes: Route[] = [];
+  if (wanted("server") && opened.size) {
+    const places: Place[] = fleet.map((machine) => ({ id: machine.id, env: machine.env, publicIp: ipOf(machine), addresses: [machine.azure?.privateIp, ipOf(machine), machine.tailnet?.ip, ...(machine.alsoOnTailnet || []).map((node) => node.ip)].filter((ip): ip is string => Boolean(ip)) }));
+    const flows = await auditFlows({ opened: [...opened.values()], places, inner: read.flatMap((item) => item.inner), services: read.flatMap((item) => item.services), resolve: deps.resolve });
+    routes = flows.routes;
+    add(total, flows);
+    total.coverage.push({ source: "server", part: "Traffic between machines, storage and databases, and to the outside", count: routes.length, state: "partly", note: `connections open during the audit and addresses in container settings, on ${opened.size} of ${plural(boxes.length, "machine")}. Traffic at other times is only visible with flow logs` });
+  }
+  const devices = fleet.filter((machine) => machine.role === "device" && named(machine));
+  if (wanted("server") && devices.length && !target) total.coverage.push({ source: "server", part: "Personal computers on Tailscale", count: devices.length, state: "not checked", note: `${some(devices.map((machine) => machine.id), 8)}. The agent does not open people's own computers` });
   if (scope !== "dns") {
     const inside = (exposure: Exposure): Inside | undefined => {
       const machine = fleet.find((item) => same(exposure, item));
@@ -185,11 +218,13 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
   lines.push(...listed);
   const fixable = findings.filter((item) => item.fix?.length).length;
   if (problems) lines.push("", `To fix one, write "fix finding ${findings[0].id}". ${fixable ? `For ${fixable} of them the exact steps are ready. ` : ""}Nothing runs before an admin approves the plan.`);
+  const covered = coverageOf(total.coverage);
+  if (covered.rows.length) lines.push("", `Coverage: ${covered.text}`, ...covered.rows.filter((row) => row.state !== "checked").slice(0, 30).map((row) => `- ${AREAS[row.source]}, ${row.part}: ${row.state}${row.note ? `, ${row.note}` : ""}`));
   if (missing.length) lines.push("", "Not checked", ...missing.map((line) => `- ${line}`));
 
   let pdf = "";
   if (deps.save !== false) {
-    const row = { id, run_id: options.runId || "", chat_id: options.chatId || "", scope, target, domain: options.domain || "", created_at: new Date(now).toISOString(), counts, findings_json: JSON.stringify(findings), missing_json: JSON.stringify(missing), checked_json: JSON.stringify(total.checked) };
+    const row = { id, run_id: options.runId || "", chat_id: options.chatId || "", scope, target, domain: options.domain || "", created_at: new Date(now).toISOString(), counts, findings_json: JSON.stringify(findings), missing_json: JSON.stringify(missing), checked_json: JSON.stringify(total.checked), coverage_json: JSON.stringify(covered.rows), routes_json: JSON.stringify(routes.slice(0, 1000)) };
     try {
       if (!(await patch("security_audits", { id }, row))) await insert("security_audits", row);
     } catch (err) {
@@ -198,7 +233,7 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
     try {
       const file = `security-audit-${day}-${id.slice(6)}.pdf`;
       const title = `Security audit of ${about}, ${day}`;
-      await put("reports", { id: file }, { id: file, filename: file, kind: "pdf", content_type: "application/pdf", content_b64: renderPdf(auditBlocks({ title, findings, checked: total.checked, missing }), title).toString("base64"), run_id: options.runId || "" });
+      await put("reports", { id: file }, { id: file, filename: file, kind: "pdf", content_type: "application/pdf", content_b64: renderPdf(auditBlocks({ title, findings, checked: total.checked, missing, coverage: covered.rows, routes }), title).toString("base64"), run_id: options.runId || "" });
       pdf = `/api/v1/reports/${file}`;
       lines.push("", `PDF report: ${pdf}`);
     } catch (err) {
@@ -212,6 +247,9 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
     counts,
     checked: total.checked,
     missing,
+    coverage: covered.rows,
+    routes: routes.slice(0, 120),
+    routeCount: routes.length,
     before,
     pdf,
     findings: findings.slice(0, 250).map(({ id: ref, severity, source, area, target: where, title, evidence, risk, solution, commands, effect, sure, fix }) => ({ id: ref, severity, source, area, target: where, title, evidence: evidence.slice(0, 700), risk, solution, commands: commands?.slice(0, 4), effect, sure, ready: Boolean(fix?.length) })),
@@ -221,7 +259,8 @@ export async function securityAudit(options: AuditOptions, deps: AuditDeps): Pro
   return { ok: true, summary: lines.join("\n"), findings, missing };
 }
 
-export function auditBlocks(input: { title: string; findings: Finding[]; checked: string[]; missing: string[] }): PdfBlock[] {
+export function auditBlocks(input: { title: string; findings: Finding[]; checked: string[]; missing: string[]; coverage?: Covered[]; routes?: Route[] }): PdfBlock[] {
+  const covered = coverageOf(input.coverage || []);
   const counts = tally(input.findings);
   const levels = (Object.keys(LEVEL) as Severity[]).filter((level) => counts[level]);
   return [
@@ -239,6 +278,8 @@ export function auditBlocks(input: { title: string; findings: Finding[]; checked
         ...(item.commands || []).slice(0, 6).map((line): PdfBlock => ({ kind: "bullet", text: line })),
       ]),
     ]),
+    ...(covered.rows.length ? [{ kind: "heading", text: "Coverage" } as PdfBlock, { kind: "text", text: covered.text } as PdfBlock, { kind: "table", rows: [["Where", "What", "Items", "State", "Note"], ...covered.rows.map((row) => [AREAS[row.source], row.part, String(row.count), row.state, row.note])] } as PdfBlock] : []),
+    ...(input.routes?.length ? [{ kind: "heading", text: "Who talks to whom" } as PdfBlock, { kind: "table", rows: [["From", "To", "What", "Port", "Way", "Encryption"], ...input.routes.slice(0, 400).map((row) => [row.from, row.to, row.what, String(row.port), row.path, row.crypt])] } as PdfBlock] : []),
     { kind: "heading", text: "Checked" },
     ...input.checked.map((text): PdfBlock => ({ kind: "bullet", text })),
     { kind: "heading", text: "Not checked" },

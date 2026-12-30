@@ -1,10 +1,10 @@
 /** AWS and Google Cloud. The backend holds their logins, so it does the reading (app/connectors/aws_audit.py and gcp_audit.py). */
 import { merge, type CloudAudit } from "./azure";
-import { ALLOW, emptyArea, finding, type Draft, type FixStep } from "./types";
+import { ALLOW, emptyArea, finding, type Covered, type Draft, type FixStep, type Service } from "./types";
 
 export type AwsRule = { group: string; region: string; protocol: string; from: number; to: number; cidrs: string[]; cidrs6: string[] };
-type Exposed = { machine: string; ip: string; names?: string[]; shared: string[]; rules: AwsRule[] | string[]; open?: [number, number][]; commands?: string[] };
-export type CloudAnswer = { connected?: boolean; findings?: Omit<Draft, "source">[]; checked?: string[]; missing?: string[]; exposures?: Exposed[]; ips?: string[]; ips_complete?: boolean; zones?: CloudAudit["zones"] };
+type Exposed = { machine: string; ip: string; names?: string[]; shared: string[]; rules: AwsRule[] | string[]; open?: [number, number][]; udp?: [number, number][]; commands?: string[] };
+export type CloudAnswer = { connected?: boolean; findings?: Omit<Draft, "source">[]; checked?: string[]; missing?: string[]; exposures?: Exposed[]; ips?: string[]; ips_complete?: boolean; zones?: CloudAudit["zones"]; services?: Service[]; coverage?: Omit<Covered, "source">[] };
 
 const permission = (rule: AwsRule, from: number, to: number, ranges?: string[]) => ({
   IpProtocol: "tcp",
@@ -50,11 +50,13 @@ export function readCloud(source: "aws" | "gcp", answer: CloudAnswer): CloudAudi
   if (!answer.connected) {
     area.missing.push(`${name} was not checked: no account is connected. Connect it under Settings, Accounts.`);
     // An account nobody connected is unknown, so a record that points outside is only a question.
-    return { area, exposures: [], known, zones: [] };
+    area.coverage.push({ source, part: `${name} account`, count: 0, state: "not checked", note: "no account is connected" });
+    return { area, exposures: [], known, zones: [], inner: [], services: [] };
   }
   area.findings.push(...(answer.findings || []).map((item) => finding({ ...item, source })));
   area.checked.push(...(answer.checked || []));
   area.missing.push(...(answer.missing || []));
+  area.coverage.push(...(answer.coverage || []).map((row) => ({ ...row, source })));
   const exposures = (answer.exposures || []).map((item) => {
     const aws = source === "aws" ? (item.rules as AwsRule[]) : [];
     return {
@@ -62,6 +64,7 @@ export function readCloud(source: "aws" | "gcp", answer: CloudAnswer): CloudAudi
       machine: item.machine,
       ip: item.ip,
       open: item.open || merge(aws.map((rule) => [rule.from, rule.to] as [number, number])),
+      udp: merge(item.udp || []),
       rules: item.names || (item.rules as string[]),
       shared: item.shared,
       close: (ports: number[], keepSome: boolean) => (source === "aws" ? closeAws(aws, ports, keepSome) : null),
@@ -72,5 +75,5 @@ export function readCloud(source: "aws" | "gcp", answer: CloudAnswer): CloudAudi
           .map((rule) => `aws ec2 revoke-security-group-ingress --region ${rule.region} --group-id ${rule.group} --protocol ${rule.protocol === "-1" ? "all" : "tcp"}${rule.protocol === "-1" ? "" : ` --port ${rule.from === rule.to ? rule.from : `${rule.from}-${rule.to}`}`} --cidr ${rule.cidrs[0] || rule.cidrs6[0]}`),
     };
   });
-  return { area, exposures, known, zones: answer.zones || [] };
+  return { area, exposures, known, zones: answer.zones || [], inner: [], services: answer.services || [] };
 }

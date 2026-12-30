@@ -1,10 +1,15 @@
 /** Inside each server: open services, sign-ins, containers, nginx, updates, and signs that somebody got in. One read-only script per server. */
 import { SERVER_SCRIPT } from "./server-script";
 import { finding, isPublicIp, plural, some, type AreaResult, type Draft, type FixStep } from "./types";
+import { SCHEME_PORT, serverMore } from "./server-more";
 import { PORTS, type Inside, type Listening } from "./ports";
 
 export type ServerFacts = Map<string, string[]>;
-export type AuditedServer = Inside & { area: AreaResult; metrics: boolean };
+/** One kind of connection that is open now. `port` is the one of the service: here when it comes in, over there when it goes out. */
+export type Flow = { way: "in" | "out"; by: string; port: number; remote: string; process: string; count: number };
+/** Where a container's settings say it connects. Never with a user or a password. */
+export type Link = { by: string; name: string; scheme: string; host: string; port: number; tls: "tls" | "plain" | "?" };
+export type AuditedServer = Inside & { area: AreaResult; metrics: boolean; flows: Flow[]; links: Link[]; /** Its containers by address, to name a neighbour on the same server. */ names: { name: string; ip: string }[]; root: boolean; windows?: boolean };
 export type Box = { id: string; publicIp: string };
 
 /** The script's sections, by name. Null when it did not get to its end. */
@@ -21,14 +26,14 @@ export function readFacts(text: string): { facts: ServerFacts; complete: boolean
   return { facts, complete: facts.has("end") };
 }
 
-const portOf = (text: string) => Number(text.slice(text.lastIndexOf(":") + 1));
-const hostOf = (text: string) => text.slice(0, text.lastIndexOf(":")).replace(/^\[|\]$/g, "").replace(/^::ffff:/i, "").replace(/%.*$/, "");
-const words = (lines: string[] | undefined, first: string) => (lines || []).filter((line) => line.startsWith(`${first} `)).map((line) => line.slice(first.length + 1));
-const one = (lines: string[] | undefined, first: string) => words(lines, first)[0] || "";
+export const portOf = (text: string) => Number(text.slice(text.lastIndexOf(":") + 1));
+export const hostOf = (text: string) => text.slice(0, text.lastIndexOf(":")).replace(/^\[|\]$/g, "").replace(/^::ffff:/i, "").replace(/%.*$/, "");
+export const words = (lines: string[] | undefined, first: string) => (lines || []).filter((line) => line.startsWith(`${first} `)).map((line) => line.slice(first.length + 1));
+export const one = (lines: string[] | undefined, first: string) => words(lines, first)[0] || "";
 
-function listeningOf(facts: ServerFacts): Listening[] {
+function listeningOf(facts: ServerFacts, section = "listen"): Listening[] {
   const seen = new Map<string, Listening>();
-  for (const line of facts.get("listen") || []) {
+  for (const line of facts.get(section) || []) {
     const [local, users = ""] = line.split("\t");
     const row = { port: portOf(local), address: hostOf(local), process: /\(\("([^"]+)"/.exec(users)?.[1] || "" };
     if (row.port) seen.set(`${row.address}:${row.port}`, row);
@@ -36,7 +41,7 @@ function listeningOf(facts: ServerFacts): Listening[] {
   return [...seen.values()];
 }
 
-type Container = { name: string; image: string; privileged: boolean; net: string; pid: string; user: string; caps: string[] | null; mounts: { from: string; rw: boolean }[]; ports: Record<string, { HostIp?: string; HostPort?: string }[] | null> | null; restarts: number };
+export type Container = { name: string; image: string; privileged: boolean; net: string; pid: string; user: string; caps: string[] | null; mounts: { from: string; rw: boolean }[]; ports: Record<string, { HostIp?: string; HostPort?: string }[] | null> | null; restarts: number };
 
 function containersOf(facts: ServerFacts): Container[] {
   return (facts.get("docker") || []).filter((line) => line.startsWith("{")).flatMap((line) => {
@@ -75,8 +80,21 @@ const within = (block: Block, kind: string): Block[] => block.blocks.flatMap((it
 const values = (block: Block, name: string) => block.lines.filter(([key]) => key === name).map(([, value]) => value);
 const quoted = (text: string) => /^[A-Za-z0-9_.+:~-]+$/.test(text);
 
+/** Data services and tools that answered a request without a login, on Linux and Windows alike. */
+export function noLogin(id: string, facts: ServerFacts, outward: Listening[], add: (draft: Omit<Draft, "source" | "target">) => void) {
+  const labels: Record<string, string> = { ollama: "Ollama", ray: "The Ray dashboard", jupyter: "Jupyter", models: "A model server", mlflow: "MLflow", clickhouse: "ClickHouse", elasticsearch: "Elasticsearch", qdrant: "Qdrant", prometheus: "Prometheus", loki: "Loki", grafana: "Grafana", kibana: "Kibana", docker: "The Docker API", redis: "Redis", mongodb: "MongoDB" };
+  const how: Record<string, string> = { ollama: "Ollama has no login. Set OLLAMA_HOST to the private address, or put a proxy with a login in front.", ray: "Ray has no login and runs any code it is sent. Bind it to 127.0.0.1 and open it through SSH.", jupyter: "Set a token or a password. Jupyter runs any code for whoever opens it.", models: "Start it with an API key, or put a proxy with a login in front.", mlflow: "Start it with --app-name basic-auth, or put a proxy with a login in front.", clickhouse: "Set a password for the user default and limit its networks.", elasticsearch: "Set xpack.security.enabled to true and give the apps a user.", qdrant: "Set an API key (QDRANT__SERVICE__API_KEY) and give it to the apps.", redis: "Set requirepass, or an ACL user, and give it to the apps.", mongodb: "Create an admin user, set security.authorization to enabled, and give each app its own user.", docker: "Remove the tcp:// address from the Docker settings. Use SSH to reach Docker from another machine.", loki: "Put it behind a proxy that asks for a login, or listen only on the private address.", prometheus: "Put it behind a proxy that asks for a login, or listen only on the private address.", kibana: "Turn on Elasticsearch security, which adds a sign-in to Kibana.", grafana: "Turn off anonymous access in grafana.ini." };
+  for (const line of facts.get("probes") || []) {
+    const [name, port, code, container] = line.split(" ");
+    if (code !== "200" || !labels[name]) continue;
+    const wide = outward.some((row) => row.port === Number(port));
+    const data = !["prometheus", "loki", "grafana", "models", "ollama"].includes(name);
+    add({ rule: `no-login:${name}`, severity: name === "docker" || (["ray", "jupyter"].includes(name) && wide) ? "critical" : wide ? (data ? "high" : "medium") : "low", area: "Data leak", title: `${labels[name]} on ${id} answers without a password`, evidence: `${container ? `The container ${container}` : `Port ${port}`} answered a request without a login. ${wide ? "It listens on the network, not only on the server itself." : "It can be reached only on the server itself."}`, risk: wide ? "Every machine that can reach this port can read and usually change the data. If the cloud firewall is opened by mistake, so can the internet." : "Any program or person on this server can read and change the data.", solution: [how[name], ...(wide ? ["Let it listen on the private address only, and close the port in the cloud firewall."] : [])], effect: "Apps that connect without a login stop working until they get one, so change both together.", sure: !["models", "mlflow"].includes(name) });
+  }
+}
+
 export function serverFindings(box: Box, facts: ServerFacts, now = Date.now()): AuditedServer {
-  const area: AreaResult = { findings: [], checked: [], missing: [] };
+  const area: AreaResult = { findings: [], checked: [], missing: [], coverage: [] };
   const add = (draft: Omit<Draft, "source" | "target"> & { target?: string }) => area.findings.push(finding({ source: "server", target: box.id, ...draft }));
   const ssh = (command: string, undo = ""): FixStep => ({ tool: "vm.ssh", args: { machine: box.id, command, ...(undo ? { undo } : {}) } });
   const self = facts.get("self");
@@ -85,7 +103,13 @@ export function serverFindings(box: Box, facts: ServerFacts, now = Date.now()): 
   if (one(self, "ss") === "no") area.missing.push(`${box.id}: the ss tool is missing, so its open ports could not be listed.`);
   const listening = listeningOf(facts);
   const peers = (facts.get("peers") || []).map((line) => line.split("\t")).map(([local, remote = ""]) => ({ local: portOf(local), remote: hostOf(remote) })).filter((row) => isPublicIp(row.remote));
+  const flows: Flow[] = (facts.get("flows") || []).map((line) => line.split(" ")).filter((part) => part.length === 6 && /^(in|out)$/.test(part[0])).map(([way, by, port, remote, process, count]) => ({ way: way as Flow["way"], by, port: Number(port), remote, process: process === "-" ? "" : process, count: Number(count) }));
+  const links: Link[] = words(facts.get("flows"), "link").map((line) => line.split(" ")).filter((part) => part.length === 5).map(([by, name, scheme, host, tls]) => ({ by, name, scheme, host: host.replace(/:\d+$/, ""), port: Number(/:(\d+)$/.exec(host)?.[1] || SCHEME_PORT[scheme] || 0), tls: tls as Link["tls"] }));
+  links.push(...words(facts.get("flows"), "storage").map((line) => line.split(" ")).filter((part) => part.length === 3).map(([by, name, account]) => ({ by, name, scheme: "storage key", host: `${account}.blob.core.windows.net`, port: 443, tls: "tls" as const })));
+  const inside = words(facts.get("flows"), "ip").map((line) => line.split(" ")).filter(([, ip]) => ip).map(([name, ip]) => ({ name, ip }));
   const outward = listening.filter((row) => !/^(127\.|::1$)/.test(row.address));
+
+  serverMore({ box, facts, add, ssh, listening, outward, containers: containersOf(facts), peers, flows });
 
   // Signs of an attack ----------------------------------------------------------------------------------------
   const procs = facts.get("procs");
@@ -130,15 +154,7 @@ export function serverFindings(box: Box, facts: ServerFacts, now = Date.now()): 
   if (open.length) add({ rule: "no-password-user", severity: "high", area: "Access", title: `${some(open)} on ${box.id} has an empty password`, evidence: "The account's password field is empty.", risk: "Anyone on the server can become this user, and SSH may let them in.", solution: ["Lock the password. Sign-in with a key keeps working."], ...(open.every(quoted) ? { fix: open.map((user) => ssh(`sudo passwd -l ${user}`)) } : {}) });
 
   // Data services that answer without a login -------------------------------------------------------------------
-  const labels: Record<string, string> = { elasticsearch: "Elasticsearch", qdrant: "Qdrant", prometheus: "Prometheus", loki: "Loki", grafana: "Grafana", kibana: "Kibana", docker: "The Docker API", redis: "Redis", mongodb: "MongoDB" };
-  const how: Record<string, string> = { elasticsearch: "Set xpack.security.enabled to true and give the apps a user.", qdrant: "Set an API key (QDRANT__SERVICE__API_KEY) and give it to the apps.", redis: "Set requirepass, or an ACL user, and give it to the apps.", mongodb: "Create an admin user, set security.authorization to enabled, and give each app its own user.", docker: "Remove the tcp:// address from the Docker settings. Use SSH to reach Docker from another machine.", loki: "Put it behind a proxy that asks for a login, or listen only on the private address.", prometheus: "Put it behind a proxy that asks for a login, or listen only on the private address.", kibana: "Turn on Elasticsearch security, which adds a sign-in to Kibana.", grafana: "Turn off anonymous access in grafana.ini." };
-  for (const line of facts.get("probes") || []) {
-    const [name, port, code] = line.split(" ");
-    if (code !== "200" || !labels[name]) continue;
-    const wide = outward.some((row) => row.port === Number(port));
-    const data = !["prometheus", "loki", "grafana"].includes(name);
-    add({ rule: `no-login:${name}`, severity: name === "docker" ? "critical" : wide ? (data ? "high" : "medium") : "low", area: "Data leak", title: `${labels[name]} on ${box.id} answers without a password`, evidence: `Port ${port} answered a request without a login. ${wide ? "It listens on the network, not only on the server itself." : "It listens only on the server itself."}`, risk: wide ? "Every machine that can reach this port can read and usually change the data. If the cloud firewall is opened by mistake, so can the internet." : "Any program or person on this server can read and change the data.", solution: [how[name], ...(wide ? ["Let it listen on the private address only, and close the port in the cloud firewall."] : [])], effect: "Apps that connect without a login stop working until they get one, so change both together." });
-  }
+  noLogin(box.id, facts, outward, add);
 
   // Containers ------------------------------------------------------------------------------------------------
   const containers = containersOf(facts);
@@ -163,7 +179,9 @@ export function serverFindings(box: Box, facts: ServerFacts, now = Date.now()): 
   if (Number(one(facts.get("docker"), "sock").slice(-1)) >= 6) add({ rule: "sock-world", severity: "critical", area: "Access", title: `Every user on ${box.id} can control Docker`, evidence: "The Docker socket is open to all users.", risk: "Any user or hacked web app on the server becomes root.", solution: ["Give the socket back its normal rights."], fix: [ssh("sudo chmod 660 /var/run/docker.sock")], effect: "Users outside the docker group can no longer use Docker." });
 
   // nginx -----------------------------------------------------------------------------------------------------
-  const conf = facts.get("nginx") || [];
+  const web = (conf: string[], where: string) => {
+  const host = where === box.id;
+  const put: typeof add = (draft) => add({ ...draft, target: where });
   const version = one(conf, "version");
   const tree = nginxBlocks(conf.filter((line) => !/^(version|file) /.test(line)));
   const servers = within(tree, "server").filter((server) => values(server, "listen").length || values(server, "server_name").length);
@@ -172,7 +190,7 @@ export function serverFindings(box: Box, facts: ServerFacts, now = Date.now()): 
     const list = (hit: Block[]) => some([...new Set(hit.map(nameOf))]);
     const places = (server: Block) => [server, ...within(server, "location")];
     const listing = servers.filter((server) => places(server).some((block) => values(block, "autoindex")[0] === "on"));
-    if (listing.length) add({ rule: "nginx-autoindex", severity: "high", area: "Data leak", title: `nginx on ${box.id} shows lists of files`, evidence: `autoindex is on for ${list(listing)}.`, risk: "Visitors can browse the folder and download everything in it, backups too.", solution: ["Turn autoindex off in these sites, then test and reload nginx."], effect: "Links to the folder itself show an error. Links to files keep working." });
+    if (listing.length) put({ rule: "nginx-autoindex", severity: "high", area: "Data leak", title: `nginx on ${where} shows lists of files`, evidence: `autoindex is on for ${list(listing)}.`, risk: "Visitors can browse the folder and download everything in it, backups too.", solution: ["Turn autoindex off in these sites, then test and reload nginx."], effect: "Links to the folder itself show an error. Links to files keep working." });
     const old = (value: string) => /SSLv|TLSv1(\s|$)|TLSv1\.1/.test(value);
     // Ubuntu's own nginx.conf still lists TLS 1.0. It only counts for a site that sets nothing itself; certbot's include does.
     const common = [...within(tree, "http"), tree].some((block) => values(block, "ssl_protocols").some(old));
@@ -181,24 +199,33 @@ export function serverFindings(box: Box, facts: ServerFacts, now = Date.now()): 
       const own = values(server, "ssl_protocols");
       return own.length ? own.some(old) : common && !values(server, "include").some((value) => /ssl|tls/i.test(value));
     });
-    if (weak.length) add({ rule: "nginx-tls", severity: "low", area: "Configuration", title: `nginx on ${box.id} still accepts old encryption`, evidence: `TLS 1.0 or 1.1 is on for ${list(weak)}.`, risk: "These versions are broken and fail security reviews.", solution: ["Set ssl_protocols to TLSv1.2 TLSv1.3, then test and reload nginx."], effect: "Browsers from before 2014 can no longer connect." });
+    if (weak.length) put({ rule: "nginx-tls", severity: "low", area: "Configuration", title: `nginx on ${where} still accepts old encryption`, evidence: `TLS 1.0 or 1.1 is on for ${list(weak)}.`, risk: "These versions are broken and fail security reviews.", solution: ["Set ssl_protocols to TLSv1.2 TLSv1.3, then test and reload nginx."], effect: "Browsers from before 2014 can no longer connect." });
     const plain = servers.filter((server) => {
       const listens = values(server, "listen");
       const secure = listens.some((value) => /\bssl\b|:?443\b/.test(value));
       const sends = places(server).some((block) => values(block, "return").some((value) => /^30[1278] https/.test(value)));
       return !secure && !sends && places(server).some((block) => values(block, "proxy_pass").length) && !listens.every((value) => /^(127\.|localhost|\[::1\]|unix:)/.test(value)) && values(server, "server_name").some((value) => /[a-z0-9-]+\.[a-z]{2,}/i.test(value));
     });
-    if (plain.length) add({ rule: "nginx-http", severity: "medium", area: "Configuration", title: `Sites on ${box.id} work over plain HTTP`, evidence: `No HTTPS and no redirect to it in the block for ${list(plain)}.`, risk: "Passwords and sessions can be read on the way.", solution: ["Get a certificate for the site and send HTTP on to HTTPS. This agent can do that with certbot."], sure: false });
+    if (plain.length) put({ rule: "nginx-http", severity: "medium", area: "Configuration", title: `Sites on ${where} work over plain HTTP`, evidence: `No HTTPS and no redirect to it in the block for ${list(plain)}.`, risk: "Passwords and sessions can be read on the way.", solution: ["Get a certificate for the site and send HTTP on to HTTPS. This agent can do that with certbot."], sure: false });
     const inner = servers.flatMap((server) => places(server).flatMap((block) => values(block, "proxy_pass").flatMap((value) => {
       const port = Number(/^https?:\/\/[^/:]+:(\d+)/.exec(value)?.[1] || 0);
       const kind = PORTS[port]?.kind;
       const locked = [server, block].some((item) => values(item, "auth_basic").some((text) => text !== "off") || values(item, "auth_request").length || values(item, "deny").some((text) => text === "all"));
       return (kind === "data" || kind === "metrics" || port === 5678 || port === 5601) && !locked ? [`${nameOf(server)}${block === server ? "" : ` ${block.args}`} to ${PORTS[port].name}`] : [];
     })));
-    if (inner.length) add({ rule: "nginx-inner", severity: "high", area: "Exposure", title: `nginx on ${box.id} passes the web on to internal services`, evidence: `${some([...new Set(inner)], 8)}, without a login or address list in nginx.`, risk: "Closing the port does not help while the website hands the service out.", solution: ["Allow only your VPN or office addresses in these locations, or add a login.", "Remove the location if nobody uses it."], effect: "Visitors that are not on the list get an error.", sure: false });
-    if (!conf.some((line) => /^server_tokens /.test(line)) && conf.some((line) => /^include \/etc\/nginx\/conf\.d\/\*\.conf/.test(line))) add({ rule: "nginx-version", severity: "low", area: "Data leak", title: `nginx on ${box.id} tells everyone its version`, evidence: `${version} is sent with every answer. Outside scanners match this number with known flaws.`, risk: "It tells an attacker which flaw to try.", solution: ["Turn server_tokens off."], fix: [{ tool: "vm.write_file", args: { machine: box.id, path: "/etc/nginx/conf.d/00-audit-hardening.conf", content: "# Written by the DevOps agent after the security audit.\nserver_tokens off;\n", mode: "0644" } }, ssh("sudo nginx -t && sudo systemctl reload nginx")], effect: "Nothing else changes." });
-    area.checked.push(`nginx on ${box.id} (${plural(servers.length, "site")})`);
+    if (inner.length) put({ rule: "nginx-inner", severity: "high", area: "Exposure", title: `nginx on ${where} passes the web on to internal services`, evidence: `${some([...new Set(inner)], 8)}, without a login or address list in nginx.`, risk: "Closing the port does not help while the website hands the service out.", solution: ["Allow only your VPN or office addresses in these locations, or add a login.", "Remove the location if nobody uses it."], effect: "Visitors that are not on the list get an error.", sure: false });
+    if (!conf.some((line) => /^server_tokens /.test(line)) && conf.some((line) => /^include \/etc\/nginx\/conf\.d\/\*\.conf/.test(line))) put({ rule: "nginx-version", severity: "low", area: "Data leak", title: `nginx on ${where} tells everyone its version`, evidence: `${version} is sent with every answer. Outside scanners match this number with known flaws.`, risk: "It tells an attacker which flaw to try.", solution: ["Turn server_tokens off."], ...(host ? { fix: [{ tool: "vm.write_file", args: { machine: box.id, path: "/etc/nginx/conf.d/00-audit-hardening.conf", content: "# Written by the DevOps agent after the security audit.\nserver_tokens off;\n", mode: "0644" } }, ssh("sudo nginx -t && sudo systemctl reload nginx")] } : {}), effect: "Nothing else changes." });
+    area.checked.push(`nginx on ${where} (${plural(servers.length, "site")})`);
   }
+  };
+  web(facts.get("nginx") || [], box.id);
+  const packed = new Map<string, string[]>();
+  let packedAt = "";
+  for (const line of facts.get("cnginx") || []) {
+    if (line.startsWith("container ")) packed.set((packedAt = line.slice(10)), []);
+    else packed.get(packedAt)?.push(line);
+  }
+  for (const [name, lines] of packed) web(lines, `${name} on ${box.id}`);
   for (const line of facts.get("certs") || []) {
     const [path, end = ""] = line.split("\t");
     const days = Math.floor((Date.parse(end) - now) / 86400000);
@@ -207,11 +234,11 @@ export function serverFindings(box: Box, facts: ServerFacts, now = Date.now()): 
   }
 
   // The web log -----------------------------------------------------------------------------------------------
-  const web = facts.get("weblog");
-  const served = words(web, "served").map((line) => /^(\d+) (.*)$/.exec(line)).filter((match): match is RegExpExecArray => Boolean(match));
+  const weblog = facts.get("weblog");
+  const served = words(weblog, "served").map((line) => /^(\d+) (.*)$/.exec(line)).filter((match): match is RegExpExecArray => Boolean(match));
   if (served.length) add({ rule: "sensitive-served", severity: "high", area: "Data leak", title: `${box.id} answered requests for secret files`, evidence: `Answered with 200: ${some(served.map(([, count, path]) => `${path.slice(0, 80)} (${count} times)`), 8)}.`, risk: "If the real file was sent, its passwords are known to outsiders. Many single-page apps answer 200 with their start page for every address, which is harmless.", solution: ["Open one of these addresses yourself and look at what comes back.", "If it is the real file, block it, and change every password in it today.", "Add a rule to nginx that refuses files whose name starts with a dot."], commands: ["location ~ /\\.(?!well-known) { deny all; }"], sure: false });
-  const probes = Number(one(web, "probes") || 0);
-  if (probes >= 50) add({ rule: "web-probes", severity: "low", area: "Attack signs", title: `Scanners search the websites of ${box.id} for weak spots`, evidence: `${probes} such requests in the last ${one(web, "lines")} log lines, most from ${some(words(web, "from").slice(0, 4).map((line) => line.replace(" ", " (") + ")"))}.`, risk: "Every public website sees this. It matters when one of the requests is answered.", solution: ["Limit the number of requests per address in nginx, or put a web firewall such as Cloudflare in front."] });
+  const probes = Number(one(weblog, "probes") || 0);
+  if (probes >= 50) add({ rule: "web-probes", severity: "low", area: "Attack signs", title: `Scanners search the websites of ${box.id} for weak spots`, evidence: `${probes} such requests in the last ${one(weblog, "lines")} log lines, most from ${some(words(weblog, "from").slice(0, 4).map((line) => line.replace(" ", " (") + ")"))}.`, risk: "Every public website sees this. It matters when one of the requests is answered.", solution: ["Limit the number of requests per address in nginx, or put a web firewall such as Cloudflare in front."] });
 
   // Files -----------------------------------------------------------------------------------------------------
   const readable = words(facts.get("files"), "readable");
@@ -238,7 +265,7 @@ export function serverFindings(box: Box, facts: ServerFacts, now = Date.now()): 
   if (disk >= 90) add({ rule: "disk-full", severity: disk >= 95 ? "high" : "medium", area: "Monitoring", title: `The disk of ${box.id} is ${disk}% full`, evidence: "Use of the main disk.", risk: "A full disk stops databases and also the logs that would show an attack.", solution: ["Ask this agent what uses the space, and clean that up."] });
   if (facts.has("guard") && box.publicIp && !guarded.some((name) => /auditd|wazuh|falcon|mdatp|crowdsec|fail2ban/.test(name))) add({ rule: "no-guard", severity: "low", area: "Monitoring", title: `Nothing on ${box.id} would notice a break-in`, evidence: "No auditd, Wazuh, Defender, CrowdSec or fail2ban runs on this public server.", risk: "Attacks are only found by accident.", solution: ["Turn on Defender for Servers in Azure, or install Wazuh or auditd, and send the alerts to your chat."], commands: ["sudo apt-get install -y auditd"] });
   if (containers.length) area.checked.push(`${plural(containers.length, "container")} on ${box.id}`);
-  return { machine: box.id, listening, peers, area, metrics: guarded.some((name) => /node_exporter|node-exporter|alloy/.test(name)) || containers.some((item) => /node-?exporter|cadvisor/i.test(item.name + item.image)) };
+  return { machine: box.id, listening, udp: listeningOf(facts, "udp"), peers, area, flows, links, names: inside, root, metrics: guarded.some((name) => /node_exporter|node-exporter|alloy/.test(name)) || containers.some((item) => /node-?exporter|cadvisor/i.test(item.name + item.image)) };
 }
 
 export type RunScript = (machine: string, script: string) => Promise<{ ok: boolean; summary: string }>;

@@ -80,11 +80,14 @@ export async function auditMonitoring(input: MonitoringInput): Promise<AreaResul
   const blind = input.machines.filter((machine) => !machine.metrics).map((machine) => machine.id);
   if (blind.length) add({ rule: "servers-unwatched", severity: "medium", area: "Monitoring", target: "Servers", title: `${plural(blind.length, "server")} ${blind.length === 1 ? "sends" : "send"} no metrics`, evidence: `No node exporter, cAdvisor or Alloy runs on ${some(blind, 12)}.`, risk: "A full disk, a crypto miner or an outage there is not seen.", solution: ["Install node exporter, listening on the private address only.", "Add the server to Prometheus."] });
 
+  area.coverage.push({ source: "monitoring", part: "Prometheus, Grafana and their targets and alerts", count: input.machines.length, state: !prometheus ? "not checked" : area.missing.length ? "partly" : "checked", note: prometheus ? "" : "Prometheus is not connected" });
+  if (!jenkins) area.coverage.push({ source: "monitoring", part: "Jenkins", count: 0, state: "not checked", note: "it is not connected" });
   if (jenkins) {
     const front = await ask(`${jenkins}/api/json`);
     const version = front?.headers.get("x-jenkins") || "";
     if (!front) area.missing.push("Jenkins did not answer, so it was not checked.");
     else area.checked.push("Jenkins");
+    area.coverage.push({ source: "monitoring", part: "Jenkins", count: 1, state: front ? "partly" : "not checked", note: front ? "its version and what it shows without a login. Jobs, plugins and stored passwords are not read" : "it did not answer" });
     if (front?.status === 200 && front.json) add({ rule: "jenkins-open", severity: (await isPublic(jenkins)) ? "critical" : "high", area: "Access", target: "Jenkins", title: "Jenkins shows its jobs without a login", evidence: "A request without a login returned the list of jobs.", risk: "Build logs and settings hold passwords, and Jenkins can change production.", solution: ["Under Manage Jenkins, Security, take every right away from Anonymous."], effect: "Links to builds only open after a sign-in." });
     const newest = version ? await fetchText("https://updates.jenkins.io/stable/latestCore.txt", input.ask) : "";
     // A weekly release has two numbers, a long-term one three.

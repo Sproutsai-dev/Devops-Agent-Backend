@@ -12,6 +12,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
+from app.connectors import aws_audit_more
 from app.connectors.aws_scan import Scanner, classify
 
 EVERYONE = {"0.0.0.0/0", "::/0"}
@@ -49,6 +50,10 @@ class Audit:
         self.ips: set[str] = set()
         self.ips_complete = True
         self.zones: list[dict[str, Any]] = []
+        self.services: list[dict[str, str]] = []
+        self.seen: dict[str, list[str]] = {}
+        self.inventory: dict[str, int] = {}
+        self.coverage: list[dict[str, Any]] = []
 
     # Reading ----------------------------------------------------------------------------------------------
 
@@ -86,13 +91,19 @@ class Audit:
     def add(self, **finding: Any) -> None:
         self.findings.append({k: v for k, v in finding.items() if v is not None})
 
+    def cover(self, part: str, count: Optional[int], *calls: str, note: str = "") -> None:
+        """One row of the coverage table. None, or a refused call the part needs, means it was not fully read."""
+        refused = sorted(c for c in self.refused if any(c.startswith(x) for x in calls))
+        state = "not checked" if count is None or (refused and not count) else "partly" if refused else "checked"
+        self.coverage.append({"part": part, "count": count or 0, "state": state, "note": f"AWS refused {', '.join(refused[:4])}" if refused else note if count is not None else "AWS refused the read"})
+
     # The checks -------------------------------------------------------------------------------------------
 
     def run(self) -> dict[str, Any]:
         regions, problem = self.scan.regions()
         if problem:
             self.missing.append(f"AWS: {problem}.")
-        counts = {"instances": 0, "groups": 0, "databases": 0, "balancers": 0}
+        counts = {"instances": 0, "groups": 0, "databases": 0, "balancers": 0, "networks": 0, "functions": 0, "clusters": 0, "registries": 0, "caches": 0, "search": 0, "tables": 0, "queues": 0, "secrets": 0, "warehouses": 0, "drives": 0}
         jobs = [(self._region, r) for r in regions]
         with ThreadPoolExecutor(max_workers=12) as pool:
             done = [pool.submit(work, region) for work, region in jobs]
@@ -103,10 +114,26 @@ class Audit:
             for future in rest:
                 future.result()
         self.checked.insert(0, f"{counts['instances']} EC2 instances, {counts['groups']} security groups, {counts['databases']} RDS databases and {counts['balancers']} load balancers in {len(regions)} regions")
+        aws_audit_more.account(self, counts["balancers"], len(self.exposures))
+        self._cover(counts)
         denied = sorted(call for call, code in self.refused.items())
         if denied:
             self.missing.append(f"AWS did not let the agent read {', '.join(denied[:8])}{f' and {len(denied) - 8} more' if len(denied) > 8 else ''}. The managed policy SecurityAudit on the agent's AWS login allows these reads.")
-        return {"findings": self.findings, "checked": self.checked, "missing": self.missing, "exposures": self.exposures, "ips": sorted(self.ips), "ips_complete": self.ips_complete, "zones": self.zones}
+        return {"findings": self.findings, "checked": self.checked, "missing": self.missing, "exposures": self.exposures, "ips": sorted(self.ips), "ips_complete": self.ips_complete, "zones": self.zones, "services": self.services, "coverage": self.coverage}
+
+    def _cover(self, n: dict[str, int]) -> None:
+        self.cover("EC2 servers, public addresses and disks", n["instances"], "ec2.describe_instances", "ec2.describe_addresses", "ec2.describe_network_interfaces", "ec2.describe_volumes", note="seen from the outside. The inside is listed under Servers")
+        self.cover("Security groups, networks and flow logs", n["groups"], "ec2.describe_security_groups", "ec2.describe_vpcs", "ec2.describe_flow_logs", note="incoming TCP and UDP, and outgoing")
+        self.cover("Load balancers", n["balancers"], "elbv2.")
+        self.cover("S3 buckets", len(self._names("buckets")), "s3.", "s3control.", note="public access only. File contents are never read")
+        self.cover("Databases: RDS, DynamoDB, ElastiCache, OpenSearch, Redshift", n["databases"] + n["tables"] + n["caches"] + n["search"] + n["warehouses"], "rds.", "dynamodb.", "elasticache.", "opensearch.", "redshift.", note="rows are never read")
+        self.cover("Lambda, EKS and container images", n["functions"] + n["clusters"] + n["registries"], "lambda.", "eks.", "ecr.")
+        self.cover("Queues, topics, secrets and shared drives", n["queues"] + n["secrets"] + n["drives"], "sqs.", "sns.", "secretsmanager.", "efs.", note="only names and dates of secrets")
+        self.cover("Attack detection (GuardDuty) and the activity log (CloudTrail)", 1, "guardduty.", "cloudtrail.")
+        self.cover("Route 53 zones", len(self.zones), "route53.")
+
+    def _names(self, what: str) -> list[str]:
+        return self.seen.get(what, [])
 
     def _region(self, region: str) -> dict[str, int]:
         instances = [i for r in self._read("ec2", region, "describe_instances", "Reservations") or [] for i in r.get("Instances") or [] if (i.get("State") or {}).get("Name") != "terminated"]
@@ -137,7 +164,7 @@ class Audit:
         databases = self._databases(region)
         balancers = self._balancers(region)
         self._guard_duty(region, busy=bool(instances or databases or balancers))
-        return {"instances": len(instances), "groups": len(groups), "databases": databases, "balancers": balancers}
+        return {"instances": len(instances), "groups": len(groups), "databases": databases, "balancers": balancers, **aws_audit_more.region(self, region, groups, instances)}
 
     def _open_ports(self, region: str, instances: list[dict[str, Any]], groups: list[dict[str, Any]]) -> None:
         by_id = {g["GroupId"]: g for g in groups}
@@ -148,11 +175,11 @@ class Audit:
         for i in instances:
             if not i.get("PublicIpAddress"):
                 continue
-            rules, names, shared = [], [], set()
+            rules, names, shared, udp = [], [], set(), []
             for ref in i.get("SecurityGroups") or []:
                 group = by_id.get(ref["GroupId"]) or {}
                 for perm in group.get("IpPermissions") or []:
-                    if perm.get("IpProtocol") not in {"-1", "tcp"}:
+                    if perm.get("IpProtocol") not in {"-1", "tcp", "udp"}:
                         continue
                     cidrs = [r["CidrIp"] for r in perm.get("IpRanges") or [] if r.get("CidrIp") in EVERYONE]
                     cidrs6 = [r["CidrIpv6"] for r in perm.get("Ipv6Ranges") or [] if r.get("CidrIpv6") in EVERYONE]
@@ -164,11 +191,16 @@ class Audit:
                         continue
                     whole = perm.get("IpProtocol") == "-1"
                     low, high = (0, 65535) if whole else (int(perm.get("FromPort", 0)), int(perm.get("ToPort", 65535)))
+                    if perm["IpProtocol"] in {"udp", "-1"}:
+                        udp.append([low, high])
+                    if perm["IpProtocol"] == "udp":
+                        names.append(f"security group {group.get('GroupName') or ref['GroupId']} allows UDP {low}-{high} from anywhere")
+                        continue
                     rules.append({"group": ref["GroupId"], "region": region, "protocol": perm["IpProtocol"], "from": low, "to": high, "cidrs": cidrs, "cidrs6": cidrs6})
                     names.append(f"security group {group.get('GroupName') or ref['GroupId']} allows {'every port' if whole else low if low == high else f'{low}-{high}'} from anywhere")
                     shared.update(users.get(ref["GroupId"], []))
-            if rules:
-                self.exposures.append({"machine": _name(i.get("Tags"), i["InstanceId"]), "ip": i["PublicIpAddress"], "rules": rules, "names": sorted(set(names)), "shared": sorted(shared)})
+            if rules or udp:
+                self.exposures.append({"udp": udp, "machine": _name(i.get("Tags"), i["InstanceId"]), "ip": i["PublicIpAddress"], "rules": rules, "names": sorted(set(names)), "shared": sorted(shared)})
 
     def _snapshots(self, region: str) -> None:
         for snap in self._read("ec2", region, "describe_snapshots", "Snapshots", OwnerIds=["self"], RestorableByUserIds=["all"]) or []:
@@ -185,6 +217,7 @@ class Audit:
         rows = self._read("rds", region, "describe_db_instances", "DBInstances") or []
         for db in rows:
             name = db["DBInstanceIdentifier"]
+            self.services.append({"name": name, "host": f"{name}.", "kind": "database", "source": "aws"})
 
             def change(now: dict[str, Any], back: dict[str, Any], name: str = name) -> list[dict[str, Any]]:
                 base = {"DBInstanceIdentifier": name, "ApplyImmediately": True}
@@ -236,6 +269,8 @@ class Audit:
         rows = self._read("s3", self.home, "list_buckets", "Buckets")
         if rows is None:
             return
+        self.seen["buckets"] = [b["Name"] for b in rows]
+        self.services += [{"name": b["Name"], "host": f"{b['Name']}.s3", "kind": "storage", "source": "aws"} for b in rows]
         whole = self._account_block()
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(lambda bucket: self._bucket(bucket, whole), rows[:MAX_BUCKETS]))
@@ -328,7 +363,7 @@ class Audit:
                 values = [str(r.get("Value", "")).rstrip(".") for r in row.get("ResourceRecords") or []]
                 alias = row.get("AliasTarget")
                 name = str(row.get("Name", "")).rstrip(".").replace("\\052", "*")
-                if row.get("Type") in {"A", "CNAME"} and (values or alias):
+                if row.get("Type") != "SOA" and (values or alias):
                     records.append({"name": name, "type": "ALIAS" if alias else row["Type"], "values": values or [str(alias.get("DNSName", "")).rstrip(".")]})
             self.zones.append({"zone": zone["Name"].rstrip("."), "records": records})
         if zones:

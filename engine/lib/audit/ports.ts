@@ -42,9 +42,27 @@ export const PORTS: Record<number, Known> = {
   50000: { name: "Jenkins agents", kind: "admin", severity: "high" },
 };
 
+/** AI tools of self-hosted machines. They ship without any sign-in. */
+Object.assign(PORTS, {
+  1521: { name: "Oracle", kind: "data", severity: "critical" },
+  5000: { name: "MLflow or a registry", kind: "admin", severity: "medium" },
+  5985: { name: "Windows remote management", kind: "sign-in", severity: "critical" },
+  5986: { name: "Windows remote management (TLS)", kind: "sign-in", severity: "high" },
+  7474: { name: "Neo4j", kind: "data", severity: "critical" },
+  8123: { name: "ClickHouse", kind: "data", severity: "critical" },
+  8265: { name: "Ray dashboard", kind: "admin", severity: "critical" },
+  8888: { name: "Jupyter", kind: "admin", severity: "critical" },
+  9042: { name: "Cassandra", kind: "data", severity: "critical" },
+  9092: { name: "Kafka", kind: "data", severity: "high" },
+  11434: { name: "Ollama", kind: "admin", severity: "high" },
+} satisfies Record<number, Known>);
+
+/** UDP services that answer a small forged question with a large answer. Attackers use them to flood others. */
+const LOUD: Record<number, string> = { 19: "chargen", 53: "DNS", 69: "TFTP", 111: "portmapper", 123: "NTP", 137: "NetBIOS", 161: "SNMP", 389: "LDAP", 1900: "SSDP", 5353: "mDNS", 11211: "Memcached" };
+
 export type Listening = { port: number; address: string; process: string };
 /** What runs inside a machine, by its id or its public address. */
-export type Inside = { machine: string; listening: Listening[]; peers: { local: number; remote: string }[] };
+export type Inside = { machine: string; listening: Listening[]; udp?: Listening[]; peers: { local: number; remote: string }[] };
 
 const lower: Record<Severity, Severity> = { critical: "medium", high: "low", medium: "low", low: "info", info: "info" };
 const covers = (open: [number, number][], port: number) => open.some(([from, to]) => port >= from && port <= to);
@@ -83,6 +101,9 @@ export function exposureFindings(list: Exposure[], inside: (exposure: Exposure) 
         }),
       );
     }
+    const heardUdp = new Set((seen?.udp || []).filter((row) => reachable(row.address)).map((row) => row.port));
+    const loud = Object.keys(LOUD).map(Number).filter((port) => covers(item.udp || [], port) && (!seen || heardUdp.has(port)));
+    if (loud.length && (seen || !everything(item.udp || []))) out.push(finding({ rule: "open-udp", severity: seen ? "high" : "medium", source: item.source, area: "DDoS", target: item.machine, title: `${item.machine} can be used to flood others`, evidence: `${item.ip}: ${some(loud.map((port) => `${LOUD[port]} (UDP ${port})`))} ${loud.length === 1 ? "is" : "are"} open to the internet. ${seen ? "The service listens on the server." : "The server could not be opened, so whether it listens is not known."}`, risk: "These services send large answers to small forged questions. Your server then attacks others, your traffic bill grows, and your address gets blocked.", solution: ["Close these UDP ports for the internet in the cloud firewall.", "Let the service listen on the private address only."], commands: item.byHand(loud).map((line) => line.replace("--protocol Tcp", "--protocol Udp").replace("--protocol tcp", "--protocol udp")), sure: Boolean(seen) }));
     for (const kind of ["data", "admin", "metrics", "sign-in"] as Kind[]) {
       const ports = Object.keys(PORTS).map(Number).filter((port) => PORTS[port].kind === kind && covers(item.open, port));
       // With every port open, only what really listens is worth its own finding.

@@ -27,7 +27,7 @@ CATALOG: dict[str, dict[str, Any]] = {
             "only": "optional: finding ids such as A-1B2C3D, to see whether they are fixed",
         },
         "required": [],
-        "returns": "A read-only security check of every cloud account, the inside of every server (containers, nginx, sign-ins, updates), DNS, certificates and monitoring: open ports, data leaks, weak settings and signs of an attack, each with a severity and a solution, and a PDF.",
+        "returns": "A read-only security check of every cloud account, the inside of every Linux, Windows and DGX machine (containers, databases, nginx, sign-ins, updates), the traffic between machines, storage and databases, access rights, flood (DDoS) protection, every DNS record, certificates and monitoring: open ports, data leaks, weak settings and signs of an attack, each with a severity and a solution, a table of what was and was not covered, and a PDF.",
         "use": "Any order for a security audit, scan or diagnostic, and questions about loopholes, leaks, attacks or what is open to the internet. It covers everything itself, so add no other step for it. It changes nothing.",
     },
     "azure.health": {

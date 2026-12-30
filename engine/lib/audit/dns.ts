@@ -8,7 +8,7 @@ import { emptyArea, finding, isPrivateIp, isPublicIp, plural, some, type AreaRes
 import type { Zone } from "./azure";
 
 /** Null when the name servers did not answer. An empty list means there is no such record. */
-export type Lookup = (name: string, type: string) => Promise<{ exists: boolean; values: string[] } | null>;
+export type Lookup = (name: string, type: string) => Promise<{ exists: boolean; /** The name servers it is handed to do not answer. */ broken?: boolean; values: string[] } | null>;
 export type Page = { status: number; headers: Record<string, string>; body: string; https: boolean };
 export type OpenPage = (host: string) => Promise<Page | null>;
 export type Certificate = { until: number; trusted: boolean; reason: string; issuer: string };
@@ -16,19 +16,21 @@ export type DnsDeps = { lookup?: Lookup; open?: OpenPage; certificate?: (host: s
 
 const RESOLVERS = ["https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"];
 export const lookupPublic: Lookup = async (name, type) => {
+  let broken = false;
   for (const url of RESOLVERS) {
     try {
       const res = await fetch(`${url}?name=${encodeURIComponent(name)}&type=${type}`, { headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(8000) });
       if (!res.ok) continue;
       const body = (await res.json()) as { Status?: number; Answer?: { type?: number; data?: string }[] };
+      if (body.Status === 2) broken = true;
       if (body.Status !== 0 && body.Status !== 3) continue;
-      const wanted = { A: 1, NS: 2, CNAME: 5, MX: 15, TXT: 16, DS: 43, CAA: 257 }[type];
-      return { exists: body.Status === 0, values: (body.Answer || []).filter((row) => row.type === wanted).map((row) => String(row.data || "").replace(/^"|"$/g, "").replace(/" "/g, "").replace(/\.$/, "")) };
+      const wanted = { A: 1, NS: 2, CNAME: 5, MX: 15, TXT: 16, AAAA: 28, SRV: 33, DS: 43, CAA: 257 }[type];
+      return { exists: body.Status === 0, broken: false, values: (body.Answer || []).filter((row) => row.type === wanted).map((row) => String(row.data || "").replace(/^"|"$/g, "").replace(/" "/g, "").replace(/\.$/, "")) };
     } catch {
       continue;
     }
   }
-  return null;
+  return broken ? { exists: true, broken: true, values: [] } : null;
 };
 
 const openPage: OpenPage = async (host) => {
@@ -105,6 +107,39 @@ const TAKEABLE = /\.(azurewebsites\.net|cloudapp\.azure\.com|trafficmanager\.net
 const SAFE_NAME = /^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 const TEST_NAME = /(^|[.-])(test|testing|dev|develop|staging|stage|stg|qa|uat|demo|sandbox|old|backup|temp|tmp|beta|preprod)\d*([.-]|$)/i;
 
+type Row = { name: string; zone: string; type: string; values: string[] };
+
+/** The values of the records that are not plain addresses: mail, delegations, texts, wildcards. */
+async function recordValues(c: { records: Row[]; zones: Zone[]; lookup: Lookup; add: (draft: Omit<Draft, "source">) => void; clean: (name: string) => string; area: AreaResult }) {
+  const { records, lookup, add, clean } = c;
+  const texts = records.filter((row) => row.type === "TXT" && row.values.some((value) => /(passw(or)?d|secret|api[_-]?key|private[_ -]?key|token)\s*[=:]\s*\S{6,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[A-Za-z0-9]{20,}|xox[bp]-/i.test(value) && !/^(v=|google-site|ms=|k=rsa)/i.test(value)));
+  if (texts.length) add({ rule: "dns-secret", severity: "high", area: "Data leak", target: texts[0].zone, title: "A DNS text record looks like it holds a password or key", evidence: `Records: ${some(texts.map((row) => row.name))}. The value is not repeated here.`, risk: "Everybody in the world can read DNS records.", solution: ["Take the record away and change that password or key today."], sure: false });
+  const wild = records.filter((row) => row.name.startsWith("*.") && ["A", "AAAA", "CNAME", "ALIAS"].includes(row.type));
+  if (wild.length) add({ rule: "dns-wildcard", severity: "low", area: "DNS and mail", target: wild[0].zone, title: "Every made-up name under your domain leads to your servers", evidence: some(wild.map((row) => `${row.name} to ${row.values[0]}`)), risk: "Attackers invent names that look real, and a server's default site answers for all of them.", solution: ["List the names you use one by one, and remove the wildcard.", "If you need it, let the default site of nginx refuse unknown names."], effect: "A name you forget to list stops working." });
+  await pool(records.filter((row) => row.type === "MX" || (row.type === "SRV" && row.values.length)).slice(0, 100), 8, async (row) => {
+    for (const value of row.values) {
+      const host = clean(value.split(/\s+/).pop() || "");
+      if (!SAFE_NAME.test(host)) continue;
+      const answer = await lookup(host, "A");
+      if (answer && !answer.exists) add({ rule: "dead-mail-host", severity: "high", area: "DNS and mail", target: row.name, title: `${row.type === "MX" ? `Mail for ${row.name}` : row.name} goes to a server that does not exist`, evidence: `${row.type} ${value}.`, risk: "Whoever registers that name receives the mail or the connections, password resets too.", solution: ["Remove the record, or correct the name."] });
+    }
+  });
+  await pool(records.filter((row) => row.type === "NS" && clean(row.name) !== row.zone).slice(0, 100), 8, async (row) => {
+    const answer = await lookup(row.name, "NS");
+    const gone = (await Promise.all(row.values.map((value) => lookup(clean(value), "A")))).filter((one) => one && !one.exists).length;
+    if (answer?.broken || gone) add({ rule: "dead-delegation", severity: "high", area: "DNS and mail", target: row.name, title: `A stranger may be able to take over everything under ${row.name}`, evidence: `It is handed to ${some(row.values, 4)}, and ${gone ? `${gone} of these name servers no longer exist` : "they do not answer for it"}.`, risk: "At several providers anybody can create the missing zone and then control every name in it.", solution: ["Remove the NS record if the zone is no longer used.", "Otherwise create the zone again at that provider now."], sure: Boolean(gone) });
+  });
+  for (const zone of c.zones) {
+    if (!zone.servers?.length) continue;
+    const live = await lookup(clean(zone.zone), "NS");
+    if (!live || live.broken || !live.values.length) continue;
+    if (!live.values.some((value) => zone.servers!.map(clean).includes(clean(value)))) {
+      c.area.missing.push(`${zone.zone}: the zone in your account is not the one the world uses. Its live name servers are ${some(live.values, 3)}, so the records read here may be old.`);
+      add({ rule: "stale-zone", severity: "low", area: "DNS and mail", target: zone.zone, title: `The zone ${zone.zone} in your account is not in use`, evidence: `The world asks ${some(live.values, 3)}. Your account's zone sits on ${some(zone.servers, 2)}.`, risk: "People change records here and nothing happens, or the domain is run from an account nobody remembers.", solution: ["Find out who runs the live zone, and connect that account.", "Delete the unused zone."], sure: false });
+    }
+  }
+}
+
 export async function auditDns(input: { zones: Zone[]; domains: string[]; known: Known }, deps: DnsDeps = {}): Promise<AreaResult> {
   const area = emptyArea();
   const lookup = deps.lookup || lookupPublic;
@@ -117,13 +152,15 @@ export async function auditDns(input: { zones: Zone[]; domains: string[]; known:
   const all = [...new Set([...input.zones.map((zone) => clean(zone.zone)), ...input.domains.map(clean)])].filter((name) => SAFE_NAME.test(name));
   const domains = all.filter((name) => !all.some((other) => other !== name && name.endsWith(`.${other}`)));
   if (!domains.length) {
+    area.coverage.push({ source: "dns", part: "Domains and DNS records", count: 0, state: "not checked", note: "no zone in the connected accounts and no domain named" });
     area.missing.push("DNS was not checked: no zone was found in the connected accounts. Name the domain in your question, for example \"audit the DNS of example.com\".");
     return area;
   }
 
+  const outsideNames: { name: string; zone: string }[] = [];
   for (const domain of domains) {
     const [mx, txt, dmarc, caa, ds, sts, rpt] = await Promise.all([lookup(domain, "MX"), lookup(domain, "TXT"), lookup(`_dmarc.${domain}`, "TXT"), lookup(domain, "CAA"), lookup(domain, "DS"), lookup(`_mta-sts.${domain}`, "TXT"), lookup(`_smtp._tls.${domain}`, "TXT")]);
-    if (!txt || !dmarc) {
+    if (!txt || !dmarc || txt.broken) {
       area.missing.push(`${domain}: the public name servers did not answer, so its mail and DNS rules were not checked.`);
       continue;
     }
@@ -143,13 +180,20 @@ export async function auditDns(input: { zones: Zone[]; domains: string[]; known:
     if (mail && sts && rpt && !(sts.values.length && rpt.values.length)) add({ rule: "mta-sts", severity: "low", area: "DNS and mail", target: domain, title: `Mail to ${domain} can be sent without encryption`, evidence: `${[sts.values.length ? "" : "MTA-STS", rpt.values.length ? "" : "TLS reporting"].filter(Boolean).join(" and ")} ${sts.values.length || rpt.values.length ? "is" : "are"} missing.`, risk: "Somebody on the way can read mail by blocking the encryption.", solution: [`Add the record _smtp._tls.${domain} to get reports.`, `Publish an MTA-STS policy at mta-sts.${domain}, first in testing mode.`] });
     const listed = await (deps.names || publicNames)(domain);
     if (listed) {
+      if (!input.zones.some((zone) => clean(zone.zone) === domain)) outsideNames.push(...listed.filter((name) => !name.includes("*")).map((name) => ({ name, zone: domain })));
       const telling = listed.filter((name) => TEST_NAME.test(name) || /jenkins|grafana|admin|vpn|db|mongo|elastic|kibana|qdrant|n8n|metabase|internal/i.test(name));
       add({ rule: "public-names", severity: "info", area: "DNS and mail", target: domain, title: `Everyone can list ${plural(listed.length, "host name")} of ${domain}`, evidence: `They are in the public certificate lists${telling.length ? `, among them ${some(telling, 10)}` : ""}.`, risk: "This is how outsiders find your servers: every certificate is published, DNS then gives the address, and scanners such as Shodan list the open ports of that address. None of it needs access to your accounts.", solution: ["You cannot take names off these lists. Make sure that what is behind them is closed.", "Use one wildcard certificate for internal names, so new ones are not published.", "Keep internal names in a private DNS zone or on Tailscale."] });
     } else area.missing.push(`${domain}: the public certificate list (crt.sh) did not answer, so the names outsiders can see were not counted.`);
   }
 
   // Records ---------------------------------------------------------------------------------------------------
-  const records = input.zones.flatMap((zone) => zone.records.map((row) => ({ ...row, name: clean(row.name), zone: clean(zone.zone) })));
+  // A zone the accounts do not hold is read from outside: the names on the public certificate list, one lookup each.
+  const guessed = (await pool(outsideNames.slice(0, 400), 12, async ({ name, zone }) => {
+    const alias = await lookup(name, "CNAME");
+    const list = alias?.values.length ? alias : await lookup(name, "A");
+    return list?.values.length ? [{ name, zone, type: alias?.values.length ? "CNAME" : "A", values: list.values }] : [];
+  })).flat();
+  const records = guessed.concat(input.zones.flatMap((zone) => zone.records.map((row) => ({ ...row, name: clean(row.name), zone: clean(zone.zone) }))));
   const cnames = records.filter((row) => row.type === "CNAME");
   await pool(cnames.slice(0, 600), 12, async (row) => {
     const target = clean(row.values[0] || "");
@@ -160,6 +204,7 @@ export async function auditDns(input: { zones: Zone[]; domains: string[]; known:
     const takeable = TAKEABLE.test(target);
     add({ rule: "dangling-cname", severity: takeable ? "high" : "medium", area: "DNS and mail", target: row.name, title: takeable ? `A stranger could take over ${row.name}` : `${row.name} points at a name that no longer exists`, evidence: `It is a CNAME to ${target}, which does not exist.`, risk: takeable ? "Anybody can register that name again and then show their own page under your domain, and collect passwords there." : "If the name is ever registered by somebody else, they control this address of yours.", solution: ["Check that nobody needs this name.", "Delete the record."], commands: [`dig +short ${row.name} CNAME`], effect: "The name stops existing. It does not lead anywhere today." });
   });
+  await recordValues({ records, zones: input.zones, lookup, add, clean, area });
   const addresses = records.filter((row) => row.type === "A");
   const inner = addresses.filter((row) => row.values.some(isPrivateIp));
   const byZone = <T extends { zone: string }>(rows: T[]) => [...new Set(rows.map((row) => row.zone))].map((zone) => [zone, rows.filter((row) => row.zone === zone)] as const);
@@ -201,5 +246,10 @@ export async function auditDns(input: { zones: Zone[]; domains: string[]; known:
     else if (!cert.trusted) add({ rule: "certificate-wrong", severity: "medium", area: "Configuration", target: host, title: `The certificate of ${host} is not valid for it`, evidence: cert.reason || "The name or the issuer does not match.", risk: "Visitors learn to click warnings away, and then they also do it on a fake site.", solution: ["Give the name its own certificate, or remove the DNS record."] });
   }
   area.checked.push(`${plural(domains.length, "domain")}, ${plural(records.length, "DNS record")} and ${plural(seen.length, "public host name")} that answered`);
+  const kinds = new Map<string, number>();
+  for (const row of records) kinds.set(row.type || "?", (kinds.get(row.type || "?") || 0) + 1);
+  const unread = domains.filter((name) => !input.zones.some((zone) => clean(zone.zone) === name));
+  area.coverage.push({ source: "dns", part: "Domains and every DNS record and value", count: records.length, state: unread.length ? "partly" : "checked", note: `${plural(domains.length, "domain")}: ${[...kinds].sort((a, b) => b[1] - a[1]).map(([kind, count]) => `${count} ${kind}`).join(", ") || "no records"}${unread.length ? `. The zone of ${some(unread)} is not in a connected account, so only names on public certificate lists were read. Connect its DNS provider, or name more hosts` : ""}` });
+  area.coverage.push({ source: "dns", part: "Websites and certificates behind the names", count: seen.length, state: hosts.length > LIMIT ? "partly" : "checked", note: "one plain request each. No port is scanned and no password is tried" });
   return area;
 }

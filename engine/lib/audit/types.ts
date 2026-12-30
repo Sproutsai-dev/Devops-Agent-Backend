@@ -66,9 +66,14 @@ export type AreaResult = {
   checked: string[];
   /** What could not be read, and what would make it readable. */
   missing: string[];
+  /** The same as rows: every part of the estate the audit knows of, and how far it got there. */
+  coverage: Covered[];
 };
 
-export const emptyArea = (): AreaResult => ({ findings: [], checked: [], missing: [] });
+export type CoverState = "checked" | "partly" | "not checked";
+export type Covered = { source: Source; part: string; count: number; state: CoverState; note: string };
+
+export const emptyArea = (): AreaResult => ({ findings: [], checked: [], missing: [], coverage: [] });
 
 /** A public address and the ports its cloud firewall lets the whole internet reach. */
 export type Exposure = {
@@ -77,6 +82,8 @@ export type Exposure = {
   ip: string;
   /** Every TCP port, or the listed ranges. */
   open: [number, number][];
+  /** The same for UDP, which floods and amplification attacks use. */
+  udp?: [number, number][];
   /** The rules that open them, in words. */
   rules: string[];
   /** Machines that share the firewall, this one included. A change reaches all of them. */
@@ -86,6 +93,11 @@ export type Exposure = {
   /** The same as commands for a person. */
   byHand: (ports: number[]) => string[];
 };
+
+/** A machine inside a cloud network, and the TCP ports its firewall lets every neighbour in that network reach. */
+export type Inner = { machine: string; privateIp: string; network: string; open: [number, number][] };
+/** A storage account or managed database that machines may talk to, by the start of its host name. */
+export type Service = { name: string; host: string; kind: "storage" | "database" | "vault" | "registry"; source: "azure" | "aws" | "gcp" };
 
 /** Addresses of the connected accounts, to tell a DNS record that points at something nobody owns any more. */
 export type Known = { ips: Set<string>; complete: boolean };
