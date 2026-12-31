@@ -183,6 +183,24 @@ await quiet();
 assert.deepEqual(await hook({ status: "firing", ...other }), []);
 assert.deepEqual(Object.values(globalStore.runs), [], "no investigation was started");
 
+// Muted email: the outage is a notice only, and unmuting does not send it later. The next outage is mailed again.
+const { appMute, emailMute, setAppMute, setEmailMute } = await import("../lib/mutes.ts");
+await setEmailMute(true, "U");
+world.services.worker = { gone: 600 };
+told = await pass();
+assert.deepEqual([told.notices, mails], [["worker is down on vm-a"], []]);
+// A restart of the console keeps it muted.
+delete globalThis.__opsMutes;
+assert.equal(Boolean((await emailMute()).muted_at), true);
+await setEmailMute(false, "U");
+await quiet();
+world.services.cron = { gone: 600 };
+told = await pass();
+assert.deepEqual([told.notices, told.mails.map((mail) => mail.subject)], [["cron is down on vm-a"], ["[Down] cron is down on vm-a"]]);
+// In app is one person's switch. What came while it was muted does not ring afterwards.
+await setAppMute("u", true);
+assert.deepEqual([Boolean((await appMute("u")).muted_at), Boolean((await appMute("other")).muted_at)], [true, false]);
+
 assert.equal(alertWords("KubePodOOMKilled"), "Kube pod OOM killed");
 // Saved by the version that mailed everything: a service that was down then is not mailed again.
 const saved = [{ key: "k", source: "health", rank: 2, told: true, since: 0, seen: 0 }];
@@ -219,6 +237,18 @@ assert.equal((await approveByToken(link(first), admin, "approve")).already, true
 assert.equal(run.state, "awaiting_approval");
 assert.equal((await approveByToken(link(second), admin, "approve")).already, false);
 assert.equal(loops["FX-1"].status, "running");
+// Muted email: an approval is a notice for the admins, without a mail.
+await setEmailMute(true, "U");
+mails.length = 0;
+const asked = globalStore.notifications.length;
+loops["FX-1"] = change("nginx");
+await until(() => globalStore.notifications.length > asked);
+await new Promise((resolve) => setTimeout(resolve, 300));
+assert.deepEqual(mails, []);
+const { listInbox, markReadSince } = await import("../lib/engine/runtime.ts");
+assert.ok(listInbox(admin).unread > 0);
+markReadSince(0, admin);
+assert.equal(listInbox(admin).unread, 0);
 if (process.env.MAIL_OUT) (await import("node:fs")).writeFileSync(process.env.MAIL_OUT, second.html.replace("</body>", "") + second.html);
 console.log("problem notices: ok");
 process.exit(0);

@@ -997,6 +997,12 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
 
   if (joined === "notifications" && request.method === "GET") {
     const inbox = listInbox(principal);
+    const { appMute } = await import("./lib/mutes");
+    if ((await appMute(principal.userId)).muted_at) {
+      // Muted: the bell is quiet. The notices stay on their page, and approvals on theirs.
+      inbox.unread = 0;
+      inbox.notifications = inbox.notifications.map((note) => ({ ...note, read: true }));
+    }
     const chats = await listChats(principal);
     const { mentionedService } = await import("./lib/connectors/live");
     // An investigation opens its chat. A service alert opens that service.
@@ -1043,6 +1049,40 @@ async function handle(request: Request, ctx: { params: Promise<{ path: string[] 
       });
     }
     return Response.json(data, { status: res.status, headers: NO_STORE });
+  }
+
+  if (joined === "notifications/mutes" && (request.method === "GET" || request.method === "POST")) {
+    const { appMute, emailMute, setAppMute, setEmailMute } = await import("./lib/mutes");
+    if (request.method === "POST") {
+      const body = (await request.json().catch(() => null)) as { channel?: unknown; muted?: unknown } | null;
+      if (typeof body?.muted !== "boolean" || (body.channel !== "email" && body.channel !== "app")) return jsonError("Choose email or app, and muted or not.", 400);
+      if (body.channel === "email") {
+        const denied = adminOnly(principal);
+        if (denied) return denied;
+      }
+      try {
+        if (body.channel === "email") {
+          const who = principal.name || principal.email;
+          await setEmailMute(body.muted, who);
+          const { recordHistory } = await import("./lib/engine/runtime");
+          recordHistory({ kind: "source", title: body.muted ? "All email muted" : "All email unmuted", detail: `By ${who}.`, href: "/settings?tab=notification" });
+        } else {
+          const before = await appMute(principal.userId);
+          await setAppMute(principal.userId, body.muted);
+          if (!body.muted && before.muted_at) {
+            const { markReadSince } = await import("./lib/engine/runtime");
+            markReadSince(before.muted_at, principal);
+          }
+        }
+      } catch {
+        return jsonError("This was not saved. Try again.", 503);
+      }
+    }
+    const [email, app] = await Promise.all([emailMute(), appMute(principal.userId)]);
+    return Response.json(
+      { email: { muted: Boolean(email.muted_at), by: email.muted_at ? email.by : "", at: email.muted_at, can_change: principal.role === "admin" }, app: { muted: Boolean(app.muted_at) } },
+      { headers: NO_STORE },
+    );
   }
 
   if (joined === "notifications/read-all" && request.method === "POST") {

@@ -221,6 +221,25 @@ def main():
 
         check("the agent loop reaches the engine, and a change without a grant is refused", inside)
 
+        def mutes():
+            path = "/api/v1/notifications/mutes"
+            same([web.get(path).json()[name]["muted"] for name in ("email", "app")], [False, False])
+            same([web.post(path, json=body).status_code for body in ({"channel": "email"}, {"channel": "sms", "muted": True})], [400, 400])
+            reader = httpx.Client(base_url=UI, timeout=90, trust_env=False)
+            same(reader.post("/api/v1/login", json={"username": "reader", "password": "reader-password"}).status_code, 200)
+            same(reader.post(path, json={"channel": "email", "muted": True}).status_code, 403)
+            same(web.post(path, json={"channel": "email", "muted": True}).json()["email"]["muted"], True)
+            same(web.post(path, json={"channel": "app", "muted": True}).json()["app"]["muted"], True)
+            same([reader.get(path).json()[name]["muted"] for name in ("email", "app")], [True, False])
+            # An alert while muted: listed, and the bell stays quiet for the one who muted it only.
+            alert = {"kind": "alerts", "alerts": [{"status": "firing", "labels": {"alertname": "DiskFull", "instance": "vm-z"}}]}
+            same(httpx.post("http://127.0.0.1:8852/api/v1/internal/agent-event", json=alert, headers={"x-ops-token": TOKEN}, trust_env=False).status_code, 200)
+            mine, other = web.get("/api/v1/notifications").json(), reader.get("/api/v1/notifications").json()
+            assert any("Disk full" in note["title"] for note in mine["notifications"]), mine
+            same((mine["unread"], other["unread"] > 0), (0, True))
+
+        check("muting email is for admins and for everyone, muting in app is personal", mutes)
+
         def restart():
             pid = int(subprocess.check_output(["pgrep", "-f", "engine/dist/server.mjs"], text=True).split()[0])
             os.kill(pid, signal.SIGKILL)
@@ -230,6 +249,15 @@ def main():
             same(web.get("/api/v1/me").status_code, 200)
 
         check("an engine that dies is started again, and people stay signed in", restart)
+
+        def unmute():
+            path = "/api/v1/notifications/mutes"
+            same([web.get(path).json()[name]["muted"] for name in ("email", "app")], [True, True])
+            for name in ("email", "app"):
+                same(web.post(path, json={"channel": name, "muted": False}).json()[name]["muted"], False)
+            assert not any("Disk full" in note["title"] and not note["read"] for note in web.get("/api/v1/notifications").json()["notifications"])
+
+        check("a restart keeps the mutes, and unmuting does not ring for what came meanwhile", unmute)
 
         def sign_out():
             same(web.post("/api/v1/logout").status_code, 200)

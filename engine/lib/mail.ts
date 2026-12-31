@@ -4,6 +4,7 @@ import { saveDurably } from "./durable-save.js";
 import { adminEmails, teamEmails } from "./operators";
 import { sendMail } from "./core.js";
 import { mailHtml, mailText } from "./mail-html";
+import { emailMute } from "./mutes";
 import type { Problem } from "./problems";
 import { redactSecrets } from "./redact";
 import { renderEmail } from "./templates";
@@ -69,6 +70,8 @@ async function sendSes(to: string, subject: string, text: string, html: string) 
 }
 
 async function deliver(recipients: string[], subject: string, body: string, relatedId: string, noticeIds: string[] = [], html = "", tries = 1) {
+  // Muted mail is not kept for later: unmuting must not send a pile of old alerts.
+  if ((await emailMute()).muted_at) return;
   for (const to of recipients) {
     const id = `mail-${randomBytes(6).toString("hex")}`;
     let status = "queued";

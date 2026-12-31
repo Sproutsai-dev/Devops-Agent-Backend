@@ -1682,6 +1682,9 @@ async function requestAdminApproval(run: Run, principal: Principal, origin: stri
   notify(rendered.title, [rendered.body, run.release_notice].filter(Boolean).join("\n"), run.run_id, related, { audience: "admin" });
   const { storeUpsert } = await import("../core.js");
   await storeUpsert("approvals", run.run_id, { id: run.run_id, status: "pending", related, template: rendered }).catch(() => undefined);
+  const { emailMute } = await import("../mutes");
+  // Muted: the approval still waits on the Approvals page, and no mail goes out.
+  if ((await emailMute()).muted_at) return;
   // One mail per admin with one-time approve and reject links, sent through the backend outbox.
   const { find: findRows } = await import("../db");
   const { adminEmails } = await import("../operators");
@@ -3471,6 +3474,12 @@ export function markAllNotificationsRead(principal: Principal) {
     if (markNotificationRead(id, principal)) marked += 1;
   }
   return { marked };
+}
+
+/** Notices that came while this person had the bell muted do not ring when it is turned on again. */
+export function markReadSince(since: number, principal: Principal) {
+  const ids = new Set(listInbox(principal).notifications.filter((note) => !note.read && note.ts >= since).map((note) => note.id));
+  for (const id of ids) markNotificationRead(id, principal);
 }
 
 export function markNotificationRead(id: string, principal: Principal) {
